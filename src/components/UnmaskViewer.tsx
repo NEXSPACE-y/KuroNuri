@@ -4,7 +4,7 @@ import { listen } from "@tauri-apps/api/event";
 import { UiMessages } from "../i18n/messages";
 import { VaultStatsInfo } from "../types";
 
-const VIEWER_AUTO_CLEAR_SECS = 30;
+const VIEWER_AUTO_CLEAR_SECS = 60;
 
 interface Props {
   t: UiMessages;
@@ -52,17 +52,16 @@ export default function UnmaskViewer({
   useEffect(() => {
     if (!hasViewerCountdown) return;
     const timer = window.setInterval(() => {
-      setViewerCountdown((c) => {
-        if (c <= 1) {
-          setUnmaskedText("");
-          setOneTimeConfirmed(false);
-          return 0;
-        }
-        return c - 1;
-      });
+      setViewerCountdown((c) => Math.max(0, c - 1));
     }, 1000);
     return () => window.clearInterval(timer);
   }, [hasViewerCountdown]);
+
+  useEffect(() => {
+    if (viewerCountdown === 0 && hasUnmaskedRef.current) {
+      clearViewer();
+    }
+  }, [viewerCountdown, clearViewer]);
 
   // Vault 即時消去ボタン・バックエンドクリア通知・TTL 満了時に表示平文を連動消去 (C-02 UI)
   useEffect(() => {
