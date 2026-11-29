@@ -43,6 +43,7 @@ pub struct AppState {
     pub dict: Mutex<EncryptedDictionary>,
     pub dict_path: PathBuf,
     pub dict_corrupted: Mutex<Option<String>>,
+    pub startup_warnings: Mutex<Vec<String>>,
     pub vault: Mutex<UnmaskVault>,
     pub hardening_report: Mutex<HardeningReport>,
     pub active_image: Mutex<Option<ActiveImageSession>>,
@@ -122,7 +123,21 @@ fn show_main_window_protected(app: &AppHandle, route: Option<&str>) {
     if let Some(win) = app.get_webview_window("main") {
         #[cfg(windows)]
         if let Ok(hwnd) = win.hwnd() {
-            let _ = apply_exclude_from_capture(hwnd.0 as isize);
+            let res = apply_exclude_from_capture(hwnd.0 as isize);
+            if let Ok(mut rep) = app.state::<AppState>().hardening_report.lock() {
+                match res {
+                    Ok(()) => {
+                        rep.window_capture_excluded = true;
+                    }
+                    Err(err) => {
+                        rep.window_capture_excluded = false;
+                        let note = format!("WDA_EXCLUDEFROMCAPTURE 適用失敗: {err}");
+                        if !rep.notes.contains(&note) {
+                            rep.notes.push(note);
+                        }
+                    }
+                }
+            }
         }
         let _ = win.show();
         let _ = win.unminimize();
@@ -131,6 +146,29 @@ fn show_main_window_protected(app: &AppHandle, route: Option<&str>) {
             let _ = app.emit("kuronuri://navigate", r);
         }
     }
+}
+
+fn register_app_hotkeys(app_handle: &AppHandle, cfg: &AppConfig) -> HotkeyHandle {
+    let handle_hk = app_handle.clone();
+    start_global_hotkeys(
+        &cfg.capture_hotkey,
+        &cfg.text_mask_hotkey,
+        &cfg.unmask_hotkey,
+        move |action| match action {
+            HotkeyAction::NativeCapture => {
+                if let Ok(captured) = capture_virtual_desktop() {
+                    store_new_image_session(&handle_hk, captured.image, "capture");
+                }
+            }
+            HotkeyAction::MaskClipboardText => {
+                let res = mask_clipboard_text_internal(&handle_hk);
+                let _ = handle_hk.emit("kuronuri://text-mask-toast", res.is_ok());
+            }
+            HotkeyAction::OpenUnmaskViewer => {
+                bring_main_window_to_front(&handle_hk, "unmask");
+            }
+        },
+    )
 }
 
 fn bring_main_window_to_front(app: &AppHandle, route: &str) {
@@ -230,10 +268,14 @@ fn update_config(
     new_config.validate()?;
     new_config.save_to(&state.config_path)?;
 
-    {
+    let hotkeys_changed = {
         let mut cfg = state.config.lock().map_err(|_| "設定ロック失敗".to_string())?;
+        let changed = cfg.capture_hotkey != new_config.capture_hotkey
+            || cfg.text_mask_hotkey != new_config.text_mask_hotkey
+            || cfg.unmask_hotkey != new_config.unmask_hotkey;
         *cfg = new_config.clone();
-    }
+        changed
+    };
     if let Ok(mut vault) = state.vault.lock() {
         vault.set_ttl_secs(new_config.vault_ttl_secs);
     }
@@ -242,8 +284,28 @@ fn update_config(
             w.set_enabled(new_config.snipping_watch_enabled);
         }
     }
+    if hotkeys_changed {
+        if let Ok(mut hk_slot) = state.hotkey_handle.lock() {
+            if let Some(old_hk) = hk_slot.take() {
+                old_hk.stop();
+            }
+            *hk_slot = Some(register_app_hotkeys(&app, &new_config));
+        }
+    }
+    if let Ok(mut warnings) = state.startup_warnings.lock() {
+        warnings.retain(|w| !w.contains("config.toml"));
+    }
     refresh_tray_menu(&app, new_config.language, new_config.snipping_watch_enabled);
     Ok(new_config)
+}
+
+#[tauri::command]
+fn get_startup_warnings(state: tauri::State<'_, AppState>) -> Result<Vec<String>, String> {
+    state
+        .startup_warnings
+        .lock()
+        .map(|w| w.clone())
+        .map_err(|_| "起動時警告ロック取得に失敗しました".to_string())
 }
 
 #[tauri::command]
@@ -282,9 +344,12 @@ pub struct VaultStatsInfo {
 }
 
 #[tauri::command]
-fn clear_vault_now(state: tauri::State<'_, AppState>) -> Result<(), String> {
-    let mut vault = state.vault.lock().map_err(|_| "Vaultロック失敗".to_string())?;
-    vault.clear();
+fn clear_vault_now(app: AppHandle, state: tauri::State<'_, AppState>) -> Result<(), String> {
+    {
+        let mut vault = state.vault.lock().map_err(|_| "Vaultロック失敗".to_string())?;
+        vault.clear();
+    }
+    let _ = app.emit("kuronuri://vault-cleared", true);
     Ok(())
 }
 
@@ -341,6 +406,9 @@ fn reset_corrupted_dict(state: tauri::State<'_, AppState>) -> Result<Vec<String>
             .lock()
             .map_err(|_| "辞書状態ロック失敗".to_string())?;
         *corrupt_guard = None;
+    }
+    if let Ok(mut warnings) = state.startup_warnings.lock() {
+        warnings.retain(|w| !w.contains("dictionary.enc"));
     }
 
     Ok(Vec::new())
@@ -562,17 +630,18 @@ fn commit_image_redaction(
         .active_image
         .lock()
         .map_err(|_| "画像セッションロック失敗".to_string())?;
-    let Some(mut session) = slot.take() else {
+    let Some(session) = slot.as_ref() else {
         return Err("編集中の画像セッションがありません".to_string());
     };
 
     let mut target_img = if let Some(crop) = payload.crop_rect {
         session.image.crop(crop)?
     } else {
-        std::mem::replace(
-            &mut session.image,
-            RawRgbaImage::filled(1, 1, [0, 0, 0, 255])?,
-        )
+        RawRgbaImage::from_rgba(
+            session.image.width,
+            session.image.height,
+            session.image.pixels.as_slice().to_vec(),
+        )?
     };
 
     let method = match payload.mode {
@@ -587,7 +656,8 @@ fn commit_image_redaction(
 
     target_img.apply_redactions(&payload.rects, method)?;
     write_clean_image(&target_img, &state.loop_guard)?;
-    // target_img / session はスコープ終了時に Drop され zeroize される
+    // 処理と書き込みがすべて成功した後にのみセッションを破棄・zeroize する
+    *slot = None;
     Ok(())
 }
 
@@ -650,10 +720,24 @@ pub fn run() {
     let config_path = config_dir.join("config.toml");
     let dict_path = config_dir.join("dictionary.enc");
 
-    let config = AppConfig::load_or_default(&config_path).unwrap_or_default();
+    let mut startup_warnings = Vec::new();
+    let config = match AppConfig::load_or_default(&config_path) {
+        Ok(c) => c,
+        Err(e) => {
+            startup_warnings.push(format!(
+                "config.toml 読み込み失敗のため既定値で起動しました: {e}"
+            ));
+            AppConfig::default()
+        }
+    };
     let (dict, dict_corrupted) = match EncryptedDictionary::load_encrypted(&dict_path) {
         Ok(d) => (d, None),
-        Err(e) => (EncryptedDictionary::new(), Some(e)),
+        Err(e) => {
+            startup_warnings.push(format!(
+                "dictionary.enc 復号/検証失敗のため変更を保護ロックしています: {e}"
+            ));
+            (EncryptedDictionary::new(), Some(e))
+        }
     };
     let vault = UnmaskVault::new(config.vault_ttl_secs);
     let loop_guard = Arc::new(ClipboardLoopGuard::new());
@@ -681,6 +765,7 @@ pub fn run() {
         dict: Mutex::new(dict),
         dict_path,
         dict_corrupted: Mutex::new(dict_corrupted),
+        startup_warnings: Mutex::new(startup_warnings),
         vault: Mutex::new(vault),
         hardening_report: Mutex::new(initial_hardening),
         active_image: Mutex::new(None),
@@ -738,26 +823,7 @@ pub fn run() {
             }
 
             // グローバルホットキー起動
-            let handle_hk = handle.clone();
-            let hk = start_global_hotkeys(
-                &config.capture_hotkey,
-                &config.text_mask_hotkey,
-                &config.unmask_hotkey,
-                move |action| match action {
-                    HotkeyAction::NativeCapture => {
-                        if let Ok(captured) = capture_virtual_desktop() {
-                            store_new_image_session(&handle_hk, captured.image, "capture");
-                        }
-                    }
-                    HotkeyAction::MaskClipboardText => {
-                        let res = mask_clipboard_text_internal(&handle_hk);
-                        let _ = handle_hk.emit("kuronuri://text-mask-toast", res.is_ok());
-                    }
-                    HotkeyAction::OpenUnmaskViewer => {
-                        bring_main_window_to_front(&handle_hk, "unmask");
-                    }
-                },
-            );
+            let hk = register_app_hotkeys(&handle, &config);
             if let Ok(mut slot) = handle.state::<AppState>().hotkey_handle.lock() {
                 *slot = Some(hk);
             }
@@ -823,6 +889,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_config,
             update_config,
+            get_startup_warnings,
             get_hardening_report,
             get_vault_stats,
             clear_vault_now,

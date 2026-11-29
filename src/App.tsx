@@ -35,6 +35,8 @@ export default function App() {
   const [config, setConfig] = useState<AppConfig>(DEFAULT_CONFIG);
   const [hardening, setHardening] = useState<HardeningReport | null>(null);
   const [vaultStats, setVaultStats] = useState<VaultStatsInfo | null>(null);
+  const [vaultClearSeq, setVaultClearSeq] = useState(0);
+  const [startupWarnings, setStartupWarnings] = useState<string[]>([]);
   const [activeTab, setActiveTab] = useState<RouteTab>("editor");
   const [banner, setBanner] = useState<{ text: string; isError: boolean } | null>(null);
   const [showSnippingModal, setShowSnippingModal] = useState(false);
@@ -54,10 +56,20 @@ export default function App() {
     }
   }, []);
 
+  const refreshStartupWarnings = useCallback(async () => {
+    try {
+      const warnings = await invoke<string[]>("get_startup_warnings");
+      setStartupWarnings(warnings);
+    } catch {
+      // 初期化中の場合は次回更新で取得
+    }
+  }, []);
+
   useEffect(() => {
     void invoke<AppConfig>("get_config").then(setConfig).catch(() => {});
     void invoke<HardeningReport>("get_hardening_report").then(setHardening).catch(() => {});
     void refreshVaultStats();
+    void refreshStartupWarnings();
 
     const u1 = listen<string>("kuronuri://navigate", (e) => {
       if (
@@ -72,6 +84,10 @@ export default function App() {
     const u2 = listen<boolean>("kuronuri://snipping-warning", () => {
       setShowSnippingModal(true);
     });
+    const u3 = listen<boolean>("kuronuri://vault-cleared", () => {
+      setVaultClearSeq((s) => s + 1);
+      void refreshVaultStats();
+    });
 
     const interval = window.setInterval(() => {
       void refreshVaultStats();
@@ -80,9 +96,17 @@ export default function App() {
     return () => {
       void u1.then((f) => f());
       void u2.then((f) => f());
+      void u3.then((f) => f());
       window.clearInterval(interval);
     };
-  }, [refreshVaultStats]);
+  }, [refreshVaultStats, refreshStartupWarnings]);
+
+  useEffect(() => {
+    if (activeTab === "settings") {
+      void invoke<HardeningReport>("get_hardening_report").then(setHardening).catch(() => {});
+      void refreshStartupWarnings();
+    }
+  }, [activeTab, refreshStartupWarnings]);
 
   const handleQuickToggleLang = async () => {
     const nextLang = config.language === "jp" ? "en" : "jp";
@@ -109,6 +133,7 @@ export default function App() {
   const handleClearVault = async () => {
     try {
       await invoke("clear_vault_now");
+      setVaultClearSeq((s) => s + 1);
       await refreshVaultStats();
     } catch (e) {
       showStatus(String(e), true);
@@ -189,6 +214,17 @@ export default function App() {
         </div>
       )}
 
+      {startupWarnings.length > 0 && (
+        <div className="warning-banner">
+          <strong>{t.startupWarningsTitle}</strong>
+          <ul className="notes-list">
+            {startupWarnings.map((w, idx) => (
+              <li key={idx}>{w}</li>
+            ))}
+          </ul>
+        </div>
+      )}
+
       <main className="main-content">
         {activeTab === "editor" && (
           <ImageEditor t={t} config={config} onStatusMessage={showStatus} />
@@ -203,6 +239,8 @@ export default function App() {
         {activeTab === "unmask" && (
           <UnmaskViewer
             t={t}
+            vaultStats={vaultStats}
+            vaultClearSeq={vaultClearSeq}
             onStatusMessage={showStatus}
             onVaultUpdated={() => void refreshVaultStats()}
           />
@@ -212,9 +250,11 @@ export default function App() {
             t={t}
             config={config}
             hardening={hardening}
+            startupWarnings={startupWarnings}
             onConfigUpdated={setConfig}
             onStatusMessage={showStatus}
             onShowSnippingWarning={() => setShowSnippingModal(true)}
+            onWarningsUpdated={() => void refreshStartupWarnings()}
           />
         )}
       </main>

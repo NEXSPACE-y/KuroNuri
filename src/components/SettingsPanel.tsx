@@ -7,18 +7,22 @@ interface Props {
   t: UiMessages;
   config: AppConfig;
   hardening: HardeningReport | null;
+  startupWarnings: string[];
   onConfigUpdated: (cfg: AppConfig) => void;
   onStatusMessage: (msg: string, isError?: boolean) => void;
   onShowSnippingWarning: () => void;
+  onWarningsUpdated: () => void;
 }
 
 export default function SettingsPanel({
   t,
   config,
   hardening,
+  startupWarnings,
   onConfigUpdated,
   onStatusMessage,
   onShowSnippingWarning,
+  onWarningsUpdated,
 }: Props) {
   const [draft, setDraft] = useState<AppConfig>(config);
   const [dictTerms, setDictTerms] = useState<string[]>([]);
@@ -44,6 +48,7 @@ export default function SettingsPanel({
       setDictTerms(list);
       const status = await invoke<DictStatusInfo>("get_dict_status");
       setDictStatus(status);
+      onWarningsUpdated();
       onStatusMessage(t.dictResetDoneMsg);
     } catch (e) {
       onStatusMessage(String(e), true);
@@ -54,6 +59,7 @@ export default function SettingsPanel({
     try {
       const saved = await invoke<AppConfig>("update_config", { newConfig: draft });
       onConfigUpdated(saved);
+      onWarningsUpdated();
       if (saved.snipping_watch_enabled && !saved.snipping_autosave_warned) {
         onShowSnippingWarning();
       }
@@ -87,6 +93,18 @@ export default function SettingsPanel({
 
   return (
     <section className="panel settings-grid">
+      {startupWarnings.length > 0 && (
+        <div className="panel-card full-span">
+          <div className="warning-banner">
+            <strong>{t.startupWarningsTitle}</strong>
+            <ul className="notes-list">
+              {startupWarnings.map((w, idx) => (
+                <li key={idx}>{w}</li>
+              ))}
+            </ul>
+          </div>
+        </div>
+      )}
       <div className="panel-card">
         <h3>{t.settingsGeneral}</h3>
         <div className="form-grid">
@@ -99,6 +117,33 @@ export default function SettingsPanel({
               <option value="jp">日本語 (JP)</option>
               <option value="en">English (EN)</option>
             </select>
+          </label>
+          <label>
+            <span>{t.settingsCaptureHotkey}</span>
+            <input
+              type="text"
+              className="text-input"
+              value={draft.capture_hotkey}
+              onChange={(e) => setDraft({ ...draft, capture_hotkey: e.target.value })}
+            />
+          </label>
+          <label>
+            <span>{t.settingsTextMaskHotkey}</span>
+            <input
+              type="text"
+              className="text-input"
+              value={draft.text_mask_hotkey}
+              onChange={(e) => setDraft({ ...draft, text_mask_hotkey: e.target.value })}
+            />
+          </label>
+          <label>
+            <span>{t.settingsUnmaskHotkey}</span>
+            <input
+              type="text"
+              className="text-input"
+              value={draft.unmask_hotkey}
+              onChange={(e) => setDraft({ ...draft, unmask_hotkey: e.target.value })}
+            />
           </label>
           <label>
             <span>{t.settingsVaultTtl}</span>
@@ -119,6 +164,29 @@ export default function SettingsPanel({
               value={draft.clipboard_auto_clear_secs}
               onChange={(e) =>
                 setDraft({ ...draft, clipboard_auto_clear_secs: Number(e.target.value) })
+              }
+            />
+          </label>
+          <label>
+            <span>{t.settingsAiTimeoutMs}</span>
+            <input
+              type="number"
+              min={10}
+              max={10000}
+              value={draft.ai_timeout_ms}
+              onChange={(e) => setDraft({ ...draft, ai_timeout_ms: Number(e.target.value) })}
+            />
+          </label>
+          <label>
+            <span>{t.settingsAiCautionThreshold}</span>
+            <input
+              type="number"
+              min={0.05}
+              max={1.0}
+              step={0.05}
+              value={draft.ai_caution_threshold}
+              onChange={(e) =>
+                setDraft({ ...draft, ai_caution_threshold: Number(e.target.value) })
               }
             />
           </label>

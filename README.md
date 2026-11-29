@@ -12,7 +12,7 @@
 
 ---
 
-## 進捗状況（Phase 0〜Phase 5 ＋ 外部監査改修 Phase R1〜R4 全完了）
+## 進捗状況（Phase 0〜Phase 5 ＋ 外部監査改修 Phase R1〜R5 全完了）
 
 | Phase | 内容 | 状態 | 主な成果物・実測検証 |
 | :--- | :--- | :--- | :--- |
@@ -25,7 +25,8 @@
 | **Phase R1** | 監査改修：コアセキュリティ・検知精度 | 完了 | `C-01`/`C-02(Rust)`/`C-03`/`H-02`/`H-03` 是正（`cargo test` 計19件 PASS） |
 | **Phase R2** | 監査改修：OS連携・OCR・クリップボード信頼性 | 完了 | `H-05`/`M-01`/`M-02`/`M-03`/`M-05` 是正（`cargo test` 計20件 PASS） |
 | **Phase R3** | 監査改修：UI自動消去・設定・CSP厳格化 | 完了 | `C-02(UI)`/`H-01`/`H-04`/`L-01`〜`L-04` 是正（`npm build` 成功・`cargo test` 計21件 PASS） |
-| **Phase R4** | 監査改修：T-08拡張・自己診断・本番検証 | 完了 | `M-04`・`--self-check-hardening`・全17件完了（`cargo test` 計22件 PASS） |
+| **Phase R4** | 監査改修：T-08拡張・自己診断・本番検証 | 完了 | `M-04`・`--self-check-hardening`・実機確認（`cargo test` 計22件 PASS） |
+| **Phase R5** | 監査改修：残ギャップ完全補完・全17項目100%整合 | 完了 | `H-04`/`M-04`/`C-02(UI)`/`M-05`/`H-01`/`L-01`/`L-02` 補完（`cargo test` 計22件 PASS・本番ビルド実測完了） |
 
 ---
 
@@ -42,7 +43,7 @@
 | **T-05** | `detector_ai` / `text_masker` | AI検知0件でも正規表現・辞書検知が解除されず、超長文・タイムアウト・上限超過入力で安全にフェイルクローズ（PASS） |
 | **T-06** | `unmask_vault` | `CryptProtectMemory` 暗号化格納・復元・TTL超過／手動クリア後の復元不能とゼロクリア完了を確認（PASS） |
 | **T-07** | `hardening` / `clipboard` | `LLKHF_INJECTED` / `LLMHF_INJECTED` 偽装入力拒否、および `ClipboardLoopGuard` による自アプリ書き込みループ遮断（PASS） |
-| **T-08** | `security_audit` | `Cargo.toml` および `cargo metadata --locked --filter-platform x86_64-pc-windows-msvc` による Windows 依存グラフ内の禁止クレート 0件、`TODO`/`FIXME`/`unimplemented!`/`todo!` 0件、TS側 Webストレージ参照 0件、Vault ディスク書き出し API 0件、DevTools 無効化＆CSP `connect-src 'none'` 確認（PASS） |
+| **T-08** | `security_audit` | `Cargo.toml` / `Cargo.lock`（`kuronuri` ブロック直接解析＋`reqwest` 参照元が `tauri` のみ）・Windows 依存グラフ内禁止クレート 0件、`TODO`/`FIXME`/`unimplemented!`/`todo!` 0件、Rust 通信（`std::net::`/`TcpStream`/`UdpSocket`/`TcpListener`）・`std::process::Command`・ブラー 0件、TS/TSX/CSS 通信（`fetch`/`XMLHttpRequest`/`WebSocket`）・Web ストレージ・インラインスタイル 0件、Vault ディスク書き出し API 0件、DevTools 無効化＆CSP（`connect-src 'none'`, `'unsafe-inline'` なし）＆`visible: false` 確認、辞書破損フェイルクローズ＆Vault 統合確認（2件 PASS） |
 
 > **注記（T-08 依存ロックについて）**: `tauri v2.13.0` 本体の `Cargo.toml` が Android/iOS 専用ターゲット条件付き依存として `reqwest` を定義しているため、`Cargo.lock` には非Windowsターゲット用の `reqwest` / `hyper` エントリが記録されますが、`cargo tree -i reqwest` および `cargo metadata --filter-platform x86_64-pc-windows-msvc` で Windows ビルド依存グラフには 1件も含まれないことを機械的に検証済みです。
 
@@ -91,6 +92,6 @@ $env:UV_THREADPOOL_SIZE = "4"
 npx.cmd tauri build --no-bundle
 ```
 
-* 生成バイナリ実測：`src-tauri\target\release\kuronuri.exe`（`6,795,776 bytes`）
+* 生成バイナリ実測：`src-tauri\target\release\kuronuri.exe`（`6,802,432 bytes`）
 * 要塞化自己診断（`--self-check-hardening`）：`cpu_affinity_applied: true`（`4/6 cores`）、`dynamic_code_acg: true`、`signature_policy: true`、`extension_point_disable: true`、`image_load_policy: true`、`process_dacl_hardened: true`（終了コード `0`）
 * 実機起動確認：起動後 10秒間の生存確認（`HasExited = False`）およびプロセスアフィニティ `15`（`0x0F`：6コア中4コア = 66.7%）を確認済み。

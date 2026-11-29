@@ -58,6 +58,12 @@ export interface UiMessages {
   settingsDefaultMaskMode: string;
   settingsBlockSize: string;
   settingsSnippingWatch: string;
+  settingsCaptureHotkey: string;
+  settingsTextMaskHotkey: string;
+  settingsUnmaskHotkey: string;
+  settingsAiTimeoutMs: string;
+  settingsAiCautionThreshold: string;
+  startupWarningsTitle: string;
   settingsSaveBtn: string;
   settingsSavedMsg: string;
   dictTitle: string;
@@ -138,6 +144,12 @@ const JP: UiMessages = {
   settingsDefaultMaskMode: "デフォルト画像マスク方式",
   settingsBlockSize: "ダミーモザイク ブロックサイズ",
   settingsSnippingWatch: "クリップボード画像監視 (Snipping Tool連携)",
+  settingsCaptureHotkey: "自前キャプチャ ホットキー",
+  settingsTextMaskHotkey: "クリップボード即時マスク ホットキー",
+  settingsUnmaskHotkey: "アンマスクビューア ホットキー",
+  settingsAiTimeoutMs: "判定AI タイムアウト (ms)",
+  settingsAiCautionThreshold: "判定AI Caution 閾値 (0.01〜1.0)",
+  startupWarningsTitle: "起動時の設定・辞書読み込み警告",
   settingsSaveBtn: "設定を保存",
   settingsSavedMsg: "設定を config.toml へ保存しました。",
   dictTitle: "DPAPI 暗号化カスタム辞書 (dictionary.enc)",
@@ -220,6 +232,12 @@ const EN: UiMessages = {
   settingsDefaultMaskMode: "Default Image Redaction Mode",
   settingsBlockSize: "Dummy Mosaic Block Size",
   settingsSnippingWatch: "Clipboard Image Watch (Snipping Tool)",
+  settingsCaptureHotkey: "Native Capture Hotkey",
+  settingsTextMaskHotkey: "Mask Clipboard Text Hotkey",
+  settingsUnmaskHotkey: "Unmask Viewer Hotkey",
+  settingsAiTimeoutMs: "Detector AI Timeout (ms)",
+  settingsAiCautionThreshold: "Detector AI Caution Threshold (0.01-1.0)",
+  startupWarningsTitle: "Startup Configuration / Dictionary Warnings",
   settingsSaveBtn: "Save Settings",
   settingsSavedMsg: "Saved configuration to config.toml.",
   dictTitle: "DPAPI Encrypted Dictionary (dictionary.enc)",
