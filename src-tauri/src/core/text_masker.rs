@@ -245,6 +245,7 @@ fn collect_find_at_matches<F>(
     regex: &Regex,
     category: &'static str,
     allow_symbol_prev: bool,
+    max_valid_match_bytes: Option<usize>,
     predicate: F,
     spans: &mut Vec<DetectedSpan>,
 ) where
@@ -269,7 +270,19 @@ fn collect_find_at_matches<F>(
             pos = m.end();
         } else {
             let step = text[m.start()..].chars().next().map_or(1, char::len_utf8);
-            pos = m.start() + step;
+            let mut next_pos = m.start() + step;
+            if let Some(max_len) = max_valid_match_bytes {
+                if m.len() > max_len {
+                    let mut jump = m.end().saturating_sub(max_len);
+                    while jump < text.len() && !text.is_char_boundary(jump) {
+                        jump += 1;
+                    }
+                    if jump > next_pos {
+                        next_pos = jump;
+                    }
+                }
+            }
+            pos = next_pos;
         }
     }
 }
@@ -549,6 +562,7 @@ pub fn detect_regex_spans(normalized_text: &str) -> Vec<DetectedSpan> {
         &bank.ipv6_candidate,
         "regex_ipv6",
         false,
+        Some(45),
         valid_ipv6,
         &mut spans,
     );
@@ -557,6 +571,7 @@ pub fn detect_regex_spans(normalized_text: &str) -> Vec<DetectedSpan> {
         &bank.ipv4,
         "regex_ipv4",
         false,
+        None,
         valid_ipv4,
         &mut spans,
     );
@@ -565,6 +580,7 @@ pub fn detect_regex_spans(normalized_text: &str) -> Vec<DetectedSpan> {
         &bank.phone,
         "regex_phone",
         true,
+        None,
         valid_phone,
         &mut spans,
     );
@@ -1029,6 +1045,24 @@ mod tests {
         assert!(
             safe_spans.is_empty(),
             "Basic English phrase false positive: {safe_spans:?}"
+        );
+    }
+
+    #[test]
+    fn r16_02_ipv6_pathological_colons_complete_in_linear_time() {
+        let input = format!("{}::1 / 2001:db8::1", "a:".repeat(30_000));
+        let started = std::time::Instant::now();
+        let spans = detect_regex_spans(&input);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "ipv6_candidate O(N^2) regression: elapsed={elapsed:?}"
+        );
+        assert!(
+            spans
+                .iter()
+                .any(|s| s.category == "regex_ipv6" && &input[s.start..s.end] == "2001:db8::1"),
+            "Valid IPv6 tail missed: {spans:?}"
         );
     }
 }
