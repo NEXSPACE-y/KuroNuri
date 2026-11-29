@@ -1,0 +1,17 @@
+# Rust / Tauri
+/src-tauri/target/
+/target/
+**/*.rs.bk
+
+# Node / Vite
+/node_modules/
+/dist/
+npm-debug.log*
+
+# 機密・ローカル生成物（誤コミット防止）
+dictionary.enc
+*.enc
+config.toml
+*.log
+.env
+.env.*
