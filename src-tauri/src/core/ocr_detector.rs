@@ -151,7 +151,12 @@ fn match_line_words_to_suggestions(
     let ai = BuiltinAiDetector::new();
 
     let regex_spans = detect_regex_spans(norm);
-    let dict_spans = dict.find_matches(norm);
+    let dict_spans = dict
+        .find_matches_checked(
+            norm,
+            std::time::Duration::from_millis(detector_cfg.timeout_ms),
+        )
+        .map_err(|e| format!("OCR 辞書検索フェイルクローズ: {e}"))?;
     let ai_spans = ai
         .detect_spans(norm, detector_cfg)
         .map_err(|e| format!("OCR 判定AIフェイルクローズ: {e}"))?;

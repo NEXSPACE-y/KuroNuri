@@ -1,12 +1,15 @@
-use crate::core::detector_ai::DetectedSpan;
+use crate::core::detector_ai::{DetectedSpan, DetectorError};
 use crate::core::text_masker::is_combining_cluster_continuation;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 use unicode_normalization::UnicodeNormalization;
 use zeroize::{Zeroize, Zeroizing};
+
+const MAX_DICT_MATCH_SPANS: usize = 100_000;
 
 static DICT_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -238,37 +241,111 @@ impl EncryptedDictionary {
 
     /// 正規化済みテキストから辞書エントリを大文字小文字非区別・網羅的に検知する
     pub fn find_matches(&self, normalized_text: &str) -> Vec<DetectedSpan> {
+        match self.find_matches_impl(normalized_text, None) {
+            Ok(spans) => spans,
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// タイムアウト監視およびメモリ上限付きで辞書エントリを検知する（フェイルクローズ対応）
+    pub fn find_matches_checked(
+        &self,
+        normalized_text: &str,
+        timeout: Duration,
+    ) -> Result<Vec<DetectedSpan>, DetectorError> {
+        self.find_matches_impl(normalized_text, Some(timeout))
+    }
+
+    fn find_matches_impl(
+        &self,
+        normalized_text: &str,
+        timeout: Option<Duration>,
+    ) -> Result<Vec<DetectedSpan>, DetectorError> {
+        if let Some(limit) = timeout {
+            if limit.is_zero() {
+                return Err(DetectorError::TimeoutFailClosed {
+                    elapsed_ms: 0,
+                    limit_ms: 0,
+                });
+            }
+        }
         if self.terms.is_empty() || normalized_text.is_empty() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
 
+        let started = Instant::now();
         // ASCII小文字化した文字列と元バイト位置の対応を保持（Zeroizing で自動ゼロクリア）
         let lower_text = Zeroizing::new(normalized_text.to_ascii_lowercase());
         if lower_text.len() != normalized_text.len() {
             // to_ascii_lowercase は常にバイト長不変だが念のため整合チェック
-            return Vec::new();
+            return Ok(Vec::new());
         }
 
-        let mut spans = Vec::new();
+        let mut spans: Vec<DetectedSpan> = Vec::new();
+        let mut covered: Vec<(usize, usize)> = Vec::new();
+        let mut iter_count = 0usize;
 
         for term in &self.terms {
             let pat = Zeroizing::new(term.as_str().to_ascii_lowercase());
             if pat.is_empty() {
                 continue;
             }
+            let pat_len = pat.len();
+            let mut term_ranges: Vec<(usize, usize)> = Vec::new();
             let mut search_from = 0usize;
+
             while search_from < lower_text.len() {
+                iter_count += 1;
+                if iter_count & 1023 == 0 {
+                    if let Some(limit) = timeout {
+                        let elapsed = started.elapsed();
+                        if elapsed > limit {
+                            return Err(DetectorError::TimeoutFailClosed {
+                                elapsed_ms: elapsed.as_millis(),
+                                limit_ms: limit.as_millis() as u64,
+                            });
+                        }
+                    }
+                }
+
+                // 既存のより長い一致区間に完全に包含される範囲は O(log C) でスキップ
+                let idx_cov = covered.partition_point(|&(cs, _)| cs <= search_from);
+                if idx_cov > 0 {
+                    let (_, ce) = covered[idx_cov - 1];
+                    if ce > search_from && ce.saturating_sub(search_from) >= pat_len {
+                        let mut skip_to = ce - pat_len + 1;
+                        while skip_to < lower_text.len() && !lower_text.is_char_boundary(skip_to) {
+                            skip_to += 1;
+                        }
+                        if skip_to > search_from {
+                            search_from = skip_to;
+                            continue;
+                        }
+                    }
+                }
+
                 let Some(rel_idx) = lower_text[search_from..].find(pat.as_str()) else {
                     break;
                 };
                 let start = search_from + rel_idx;
-                let end = start + pat.len();
-                if normalized_text.is_char_boundary(start) && normalized_text.is_char_boundary(end) {
+                let end = start + pat_len;
+                let contained = covered
+                    .partition_point(|&(cs, _)| cs <= start)
+                    .checked_sub(1)
+                    .is_some_and(|pos| covered[pos].1 >= end);
+                if !contained
+                    && normalized_text.is_char_boundary(start)
+                    && normalized_text.is_char_boundary(end)
+                {
                     spans.push(DetectedSpan {
                         start,
                         end,
                         category: "encrypted_dict",
                     });
+                    term_ranges.push((start, end));
+                    if spans.len() >= MAX_DICT_MATCH_SPANS {
+                        compact_dict_spans(&mut spans);
+                    }
                 }
                 let step = lower_text[start..]
                     .chars()
@@ -276,8 +353,13 @@ impl EncryptedDictionary {
                     .map_or(1, char::len_utf8);
                 search_from = start + step;
             }
+
+            if !term_ranges.is_empty() {
+                covered.extend(term_ranges);
+                merge_covered_intervals(&mut covered);
+            }
         }
-        spans
+        Ok(spans)
     }
 
     /// DPAPI (`CryptProtectData`) を用いて `dictionary.enc` へ原子的に暗号化保存する
@@ -501,6 +583,47 @@ fn dpapi_unprotect(cipher: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> {
     }
 }
 
+fn merge_covered_intervals(intervals: &mut Vec<(usize, usize)>) {
+    if intervals.len() <= 1 {
+        return;
+    }
+    intervals.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let mut write_idx = 0usize;
+    for read_idx in 1..intervals.len() {
+        let (ns, ne) = intervals[read_idx];
+        if ns <= intervals[write_idx].1 {
+            if ne > intervals[write_idx].1 {
+                intervals[write_idx].1 = ne;
+            }
+        } else {
+            write_idx += 1;
+            intervals[write_idx] = (ns, ne);
+        }
+    }
+    intervals.truncate(write_idx + 1);
+}
+
+fn compact_dict_spans(spans: &mut Vec<DetectedSpan>) {
+    if spans.len() <= 1 {
+        return;
+    }
+    spans.sort_by(|a, b| a.start.cmp(&b.start).then_with(|| b.end.cmp(&a.end)));
+    let mut write_idx = 0usize;
+    for read_idx in 1..spans.len() {
+        let s = spans[read_idx].start;
+        let e = spans[read_idx].end;
+        if s < spans[write_idx].end {
+            if e > spans[write_idx].end {
+                spans[write_idx].end = e;
+            }
+        } else {
+            write_idx += 1;
+            spans[write_idx] = spans[read_idx].clone();
+        }
+    }
+    spans.truncate(write_idx + 1);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -657,5 +780,25 @@ mod tests {
         assert!(err.contains("通常ファイル"), "err={err}");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r16_08_dict_find_matches_bounds_overlapping_memory_and_enforces_timeout() {
+        let mut dict = EncryptedDictionary::new();
+        for len in 1..=50 {
+            dict.try_add_term(&"a".repeat(len)).expect("add repeat");
+        }
+        let text = "a".repeat(1_000_000);
+        let spans = dict
+            .find_matches_checked(&text, Duration::from_secs(5))
+            .expect("bounded overlapping match");
+        assert!(!spans.is_empty());
+        assert!(spans.len() <= MAX_DICT_MATCH_SPANS);
+
+        let timeout_res = dict.find_matches_checked(&text, Duration::from_millis(0));
+        assert!(matches!(
+            timeout_res,
+            Err(DetectorError::TimeoutFailClosed { .. })
+        ));
     }
 }

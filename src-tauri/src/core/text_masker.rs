@@ -539,7 +539,9 @@ pub fn mask_text_with_detector<D: AdditiveSpanDetector>(
 
     // 3層を独立実行し、和集合（OR）で統合する（AIに解除権限は存在しない）
     let regex_spans = detect_regex_spans(norm);
-    let dict_spans = dict.find_matches(norm);
+    let dict_spans = dict
+        .find_matches_checked(norm, std::time::Duration::from_millis(detector_cfg.timeout_ms))
+        .map_err(MaskError::AiFailClosed)?;
     let ai_spans = detector
         .detect_spans(norm, detector_cfg)
         .map_err(MaskError::AiFailClosed)?;
