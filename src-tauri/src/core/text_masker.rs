@@ -215,25 +215,59 @@ pub fn is_invisible_or_zero_width(ch: char) -> bool {
     )
 }
 
-/// 日本語文字と密着した場合でも検出できるよう、ASCII 英数字のみを単語境界とみなす
-fn is_ascii_alnum_boundary(text: &str, start: usize, end: usize) -> bool {
-    let prev_ascii_alnum = if start > 0 {
-        text[..start]
+fn has_prev_ascii_alnum(text: &str, start: usize) -> bool {
+    start > 0
+        && text[..start]
             .chars()
             .next_back()
             .is_some_and(|c| c.is_ascii_alphanumeric())
-    } else {
-        false
-    };
-    let next_ascii_alnum = if end < text.len() {
-        text[end..]
+}
+
+fn has_next_ascii_alnum(text: &str, end: usize) -> bool {
+    end < text.len()
+        && text[end..]
             .chars()
             .next()
             .is_some_and(|c| c.is_ascii_alphanumeric())
-    } else {
-        false
-    };
-    !prev_ascii_alnum && !next_ascii_alnum
+}
+
+/// 日本語文字と密着した場合でも検出できるよう、ASCII 英数字のみを単語境界とみなす
+fn is_ascii_alnum_boundary(text: &str, start: usize, end: usize) -> bool {
+    !has_prev_ascii_alnum(text, start) && !has_next_ascii_alnum(text, end)
+}
+
+fn collect_find_at_matches<F>(
+    text: &str,
+    regex: &Regex,
+    category: &'static str,
+    allow_symbol_prev: bool,
+    predicate: F,
+    spans: &mut Vec<DetectedSpan>,
+) where
+    F: Fn(&str) -> bool,
+{
+    let mut pos = 0usize;
+    while pos < text.len() {
+        let Some(m) = regex.find_at(text, pos) else {
+            break;
+        };
+        let boundary_ok = if allow_symbol_prev && m.as_str().starts_with(['(', '+']) {
+            !has_next_ascii_alnum(text, m.end())
+        } else {
+            is_ascii_alnum_boundary(text, m.start(), m.end())
+        };
+        if boundary_ok && predicate(m.as_str()) {
+            spans.push(DetectedSpan {
+                start: m.start(),
+                end: m.end(),
+                category,
+            });
+            pos = m.end();
+        } else {
+            let step = text[m.start()..].chars().next().map_or(1, char::len_utf8);
+            pos = m.start() + step;
+        }
+    }
 }
 
 struct RegexBank {
@@ -393,33 +427,30 @@ pub fn detect_regex_spans(normalized_text: &str) -> Vec<DetectedSpan> {
             category: "regex_email",
         });
     }
-    for m in bank.ipv6_candidate.find_iter(normalized_text) {
-        if is_ascii_alnum_boundary(normalized_text, m.start(), m.end()) && valid_ipv6(m.as_str()) {
-            spans.push(DetectedSpan {
-                start: m.start(),
-                end: m.end(),
-                category: "regex_ipv6",
-            });
-        }
-    }
-    for m in bank.ipv4.find_iter(normalized_text) {
-        if is_ascii_alnum_boundary(normalized_text, m.start(), m.end()) && valid_ipv4(m.as_str()) {
-            spans.push(DetectedSpan {
-                start: m.start(),
-                end: m.end(),
-                category: "regex_ipv4",
-            });
-        }
-    }
-    for m in bank.phone.find_iter(normalized_text) {
-        if is_ascii_alnum_boundary(normalized_text, m.start(), m.end()) {
-            spans.push(DetectedSpan {
-                start: m.start(),
-                end: m.end(),
-                category: "regex_phone",
-            });
-        }
-    }
+    collect_find_at_matches(
+        normalized_text,
+        &bank.ipv6_candidate,
+        "regex_ipv6",
+        false,
+        valid_ipv6,
+        &mut spans,
+    );
+    collect_find_at_matches(
+        normalized_text,
+        &bank.ipv4,
+        "regex_ipv4",
+        false,
+        valid_ipv4,
+        &mut spans,
+    );
+    collect_find_at_matches(
+        normalized_text,
+        &bank.phone,
+        "regex_phone",
+        true,
+        |_| true,
+        &mut spans,
+    );
     let mut card_pos = 0usize;
     while card_pos < normalized_text.len() {
         let Some(m) = bank.card_candidate.find_at(normalized_text, card_pos) else {
@@ -745,5 +776,27 @@ mod tests {
         assert!(!res.masked_text.contains("031234-5678"), "{}", res.masked_text);
         assert!(!res.masked_text.contains("dXNlcjpzZWNyZXRwYXNz"), "{}", res.masked_text);
         assert!(!res.masked_text.contains("PGP PRIVATE KEY BLOCK"), "{}", res.masked_text);
+    }
+
+    #[test]
+    fn r16_02_catches_prefixed_ipv6_ipv4_and_symbol_prefixed_phones() {
+        let dict = EncryptedDictionary::new();
+        let mut vault = UnmaskVault::new(600);
+        let cfg = DetectorConfig::default();
+
+        let input = "id:fe80::1 / ipv6:2001:db8::1 / v4.192.168.10.25 / 999.192.168.10.25 / TEL(03)1234-5678 / TEL+81-90-1234-5678";
+        let regex_spans = detect_regex_spans(input);
+        for target in ["fe80::1", "2001:db8::1", "192.168.10.25", "(03)1234-5678", "+81-90-1234-5678"] {
+            assert!(
+                regex_spans.iter().any(|s| &input[s.start..s.end] == target),
+                "Regex missed {target}: {regex_spans:?}"
+            );
+        }
+        let res = mask_text(input, &dict, &cfg, &mut vault).expect("r16_02");
+        assert!(!res.masked_text.contains("fe80::1"), "{}", res.masked_text);
+        assert!(!res.masked_text.contains("2001:db8::1"), "{}", res.masked_text);
+        assert!(!res.masked_text.contains("192.168.10.25"), "{}", res.masked_text);
+        assert!(!res.masked_text.contains("1234-5678"), "{}", res.masked_text);
+        assert!(!res.masked_text.contains("+81-90-1234-5678"), "{}", res.masked_text);
     }
 }
