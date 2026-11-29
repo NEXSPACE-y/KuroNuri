@@ -183,6 +183,29 @@ fn atomic_replace_file(tmp_path: &Path, dst_path: &Path) -> Result<(), String> {
         .map_err(|e| format!("config.toml のリネーム置換に失敗しました: {e}"))
 }
 
+/// 破損した `config.toml` を上書き前に一意な退避ファイルへ複製して証拠・設定内容を保全する
+pub fn backup_corrupted_config(path: &Path) -> Result<Option<PathBuf>, String> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = CONFIG_TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let backup_name = format!(
+        "config.toml.corrupt.{}.{}.{}.bak",
+        nanos,
+        std::process::id(),
+        seq
+    );
+    let backup_path = path.with_file_name(backup_name);
+    fs::copy(path, &backup_path).map_err(|e| {
+        format!("破損した config.toml のバックアップ作成に失敗しました: {e}")
+    })?;
+    Ok(Some(backup_path))
+}
+
 pub fn default_config_dir() -> PathBuf {
     if let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
         return PathBuf::from(appdata).join("KuroNuri");
@@ -258,6 +281,40 @@ mod tests {
         assert!(res.is_err());
         let after = fs::read_to_string(&path).expect("read broken toml after");
         assert_eq!(after, broken);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r15_backup_corrupted_config_preserves_original_before_save() {
+        let dir = std::env::temp_dir().join(format!(
+            "kuronuri_cfg_backup_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("config.toml");
+        let broken = "vault_ttl_secs = \"broken\"\n[invalid";
+        fs::write(&path, broken).expect("write broken toml");
+
+        assert!(AppConfig::load_or_default(&path).is_err());
+        let backup = backup_corrupted_config(&path)
+            .expect("backup succeeds")
+            .expect("backup path returned");
+        assert!(backup.exists());
+        assert_eq!(
+            fs::read_to_string(&backup).expect("read backup"),
+            broken
+        );
+
+        AppConfig::default().save_to(&path).expect("save clean default");
+        assert_eq!(
+            AppConfig::load_or_default(&path).expect("load clean"),
+            AppConfig::default()
+        );
+        assert_eq!(
+            fs::read_to_string(&backup).expect("backup preserved"),
+            broken
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

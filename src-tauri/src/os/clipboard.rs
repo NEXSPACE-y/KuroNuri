@@ -323,19 +323,37 @@ fn schedule_clipboard_auto_clear(guard: Arc<ClipboardLoopGuard>, expected_seq: u
         .ok();
 }
 
-/// クリップボードから生テキストを読み取る
+fn decode_utf16_zeroizing(raw_u16: &[u16]) -> Zeroizing<String> {
+    let nul_pos = raw_u16.iter().position(|&c| c == 0).unwrap_or(raw_u16.len());
+    let used = &raw_u16[..nul_pos];
+    let mut exact_utf8_len = 0usize;
+    for r in std::char::decode_utf16(used.iter().copied()) {
+        exact_utf8_len =
+            exact_utf8_len.saturating_add(r.unwrap_or(char::REPLACEMENT_CHARACTER).len_utf8());
+    }
+    let mut out = Zeroizing::new(String::with_capacity(exact_utf8_len));
+    for r in std::char::decode_utf16(used.iter().copied()) {
+        out.push(r.unwrap_or(char::REPLACEMENT_CHARACTER));
+    }
+    out
+}
+
+/// クリップボードから生テキストを読み取る（オープン後にフォーマット確認して TOCTOU を排除）
 pub fn read_clipboard_text() -> Result<Zeroizing<String>, String> {
     #[cfg(windows)]
     unsafe {
-        if IsClipboardFormatAvailable(CF_UNICODETEXT_FMT).is_err() {
-            return Err("クリップボードにテキストデータがありません".to_string());
-        }
         open_clipboard_with_retry()?;
         let res = (|| -> Result<Zeroizing<String>, String> {
+            if IsClipboardFormatAvailable(CF_UNICODETEXT_FMT).is_err() {
+                return Err("クリップボードにテキストデータがありません".to_string());
+            }
             let handle = GetClipboardData(CF_UNICODETEXT_FMT)
                 .map_err(|e| format!("GetClipboardData 失敗: {e}"))?;
             let hmem = HGLOBAL(handle.0);
             let size = GlobalSize(hmem);
+            if size == 0 {
+                return Ok(Zeroizing::new(String::new()));
+            }
             if size > MAX_CLIPBOARD_TEXT_BYTES {
                 return Err(format!(
                     "クリップボードテキストがサイズ上限({MAX_CLIPBOARD_TEXT_BYTES} bytes)を超過しています: {size} bytes"
@@ -346,11 +364,11 @@ pub fn read_clipboard_text() -> Result<Zeroizing<String>, String> {
                 return Err("クリップボードデータのロックに失敗しました".to_string());
             }
             let u16_len = size / 2;
-            let slice = std::slice::from_raw_parts(ptr as *const u16, u16_len);
-            let nul_pos = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
-            let text = String::from_utf16_lossy(&slice[..nul_pos]);
+            let utf16_copy = Zeroizing::new(
+                std::slice::from_raw_parts(ptr as *const u16, u16_len).to_vec(),
+            );
             let _ = GlobalUnlock(hmem);
-            Ok(Zeroizing::new(text))
+            Ok(decode_utf16_zeroizing(&utf16_copy))
         })();
         let _ = CloseClipboard();
         res
@@ -640,5 +658,19 @@ mod tests {
         guard.cancel_self_write_without_seq_update();
         assert!(!guard.should_process_update(105));
         assert!(guard.should_process_update(300));
+    }
+
+    #[test]
+    fn r15_decode_utf16_zeroizing_handles_nul_surrogates_and_exact_capacity() {
+        let mut raw: Vec<u16> = "秘密🔐abc".encode_utf16().collect();
+        raw.push(0xD800); // 不正孤立サロゲート
+        raw.push(b'X' as u16);
+        raw.push(0); // NUL終端
+        raw.extend("TAIL_SECRET".encode_utf16());
+
+        let decoded = decode_utf16_zeroizing(&raw);
+        let expected = "秘密🔐abc\u{FFFD}X";
+        assert_eq!(decoded.as_str(), expected);
+        assert_eq!(decoded.capacity(), expected.len());
     }
 }

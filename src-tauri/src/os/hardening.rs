@@ -12,7 +12,9 @@ use windows::Win32::{
     },
     Graphics::Gdi::ClientToScreen,
     Security::{
-        ACL, CreateWellKnownSid, GetTokenInformation, NO_INHERITANCE, PSID, TOKEN_QUERY,
+        ACL, CreateWellKnownSid, GetLengthSid, GetTokenInformation,
+        InitializeSecurityDescriptor, NO_INHERITANCE, PSECURITY_DESCRIPTOR, PSID,
+        SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SetSecurityDescriptorDacl, TOKEN_QUERY,
         TOKEN_USER, TokenUser, WinLocalSystemSid,
     },
     Security::Authorization::{
@@ -626,7 +628,8 @@ pub fn apply_process_hardening_once(
 }
 
 #[cfg(windows)]
-unsafe fn harden_current_process_dacl(proc_handle: HANDLE) -> Result<(), String> {
+unsafe fn query_current_user_sid_bytes() -> Result<Vec<u8>, String> {
+    let proc_handle = GetCurrentProcess();
     let mut token = HANDLE::default();
     OpenProcessToken(proc_handle, TOKEN_QUERY, &mut token)
         .map_err(|e| format!("OpenProcessToken 失敗: {e}"))?;
@@ -638,28 +641,28 @@ unsafe fn harden_current_process_dacl(proc_handle: HANDLE) -> Result<(), String>
         return Err("TokenUser サイズ取得失敗".to_string());
     }
     let mut buf = vec![0u8; needed as usize];
-    if let Err(e) = GetTokenInformation(
+    let info_res = GetTokenInformation(
         token,
         TokenUser,
         Some(buf.as_mut_ptr() as *mut core::ffi::c_void),
         needed,
         &mut needed,
-    ) {
-        let _ = CloseHandle(token);
-        return Err(format!("GetTokenInformation 失敗: {e}"));
-    }
+    );
     let _ = CloseHandle(token);
+    info_res.map_err(|e| format!("GetTokenInformation 失敗: {e}"))?;
 
     let token_user = &*(buf.as_ptr() as *const TOKEN_USER);
     let user_sid: PSID = token_user.User.Sid;
+    let sid_len = GetLengthSid(user_sid) as usize;
+    if sid_len == 0 {
+        return Err("GetLengthSid が 0 を返しました".to_string());
+    }
+    Ok(std::slice::from_raw_parts(user_sid.0 as *const u8, sid_len).to_vec())
+}
 
-    // 現在ユーザーおよび SYSTEM にのみ限定権限を付与（他プロセスからのデバッグ/メモリダンプを遮断）
-    const PROCESS_QUERY_LIMITED_INFO: u32 = 0x1000;
-    const SYNCHRONIZE_RIGHT: u32 = 0x0010_0000;
-    const PROCESS_TERMINATE_RIGHT: u32 = 0x0001;
-    let restricted_rights =
-        PROCESS_QUERY_LIMITED_INFO | SYNCHRONIZE_RIGHT | PROCESS_TERMINATE_RIGHT;
-
+#[cfg(windows)]
+unsafe fn build_user_and_system_dacl(access_rights: u32) -> Result<*mut ACL, String> {
+    let mut user_sid_bytes = query_current_user_sid_bytes()?;
     let mut sys_sid_buf = [0u8; 64];
     let mut sys_sid_len = sys_sid_buf.len() as u32;
     let has_sys_sid = CreateWellKnownSid(
@@ -671,7 +674,7 @@ unsafe fn harden_current_process_dacl(proc_handle: HANDLE) -> Result<(), String>
     .is_ok();
 
     let mut entries = vec![EXPLICIT_ACCESS_W {
-        grfAccessPermissions: restricted_rights,
+        grfAccessPermissions: access_rights,
         grfAccessMode: GRANT_ACCESS,
         grfInheritance: NO_INHERITANCE,
         Trustee: TRUSTEE_W {
@@ -679,12 +682,12 @@ unsafe fn harden_current_process_dacl(proc_handle: HANDLE) -> Result<(), String>
             MultipleTrusteeOperation: windows::Win32::Security::Authorization::NO_MULTIPLE_TRUSTEE,
             TrusteeForm: TRUSTEE_IS_SID,
             TrusteeType: TRUSTEE_IS_USER,
-            ptstrName: windows::core::PWSTR(user_sid.0 as *mut u16),
+            ptstrName: windows::core::PWSTR(user_sid_bytes.as_mut_ptr() as *mut u16),
         },
     }];
     if has_sys_sid {
         entries.push(EXPLICIT_ACCESS_W {
-            grfAccessPermissions: restricted_rights,
+            grfAccessPermissions: access_rights,
             grfAccessMode: GRANT_ACCESS,
             grfInheritance: NO_INHERITANCE,
             Trustee: TRUSTEE_W {
@@ -704,6 +707,19 @@ unsafe fn harden_current_process_dacl(proc_handle: HANDLE) -> Result<(), String>
     if acl_err.0 != 0 {
         return Err(format!("SetEntriesInAclW エラー: {}", acl_err.0));
     }
+    Ok(new_dacl)
+}
+
+#[cfg(windows)]
+unsafe fn harden_current_process_dacl(proc_handle: HANDLE) -> Result<(), String> {
+    // 現在ユーザーおよび SYSTEM にのみ限定権限を付与（他プロセスからのデバッグ/メモリダンプを遮断）
+    const PROCESS_QUERY_LIMITED_INFO: u32 = 0x1000;
+    const SYNCHRONIZE_RIGHT: u32 = 0x0010_0000;
+    const PROCESS_TERMINATE_RIGHT: u32 = 0x0001;
+    let restricted_rights =
+        PROCESS_QUERY_LIMITED_INFO | SYNCHRONIZE_RIGHT | PROCESS_TERMINATE_RIGHT;
+
+    let new_dacl = build_user_and_system_dacl(restricted_rights)?;
 
     const DACL_SEC_INFO: u32 = 0x0000_0004;
     const PROTECTED_DACL_SEC_INFO: u32 = 0x8000_0000;
@@ -774,9 +790,45 @@ pub enum SingleInstanceError {
 #[cfg(windows)]
 const WM_KURONURI_ACTIVATE: u32 = WM_APP + 0x4B4E;
 #[cfg(windows)]
-const ACTIVATION_WINDOW_CLASS: PCWSTR = w!("KuroNuriActivationHost");
-#[cfg(windows)]
 static ACTIVATION_CALLBACK: Mutex<Option<Arc<dyn Fn() + Send + Sync>>> = Mutex::new(None);
+#[cfg(windows)]
+static USER_SID_HASH_HEX: OnceLock<String> = OnceLock::new();
+#[cfg(windows)]
+static ACTIVATION_CLASS_WIDE: OnceLock<Vec<u16>> = OnceLock::new();
+
+#[cfg(windows)]
+fn current_user_sid_hash_hex() -> &'static str {
+    USER_SID_HASH_HEX
+        .get_or_init(|| {
+            use sha2::{Digest, Sha256};
+            let Ok(sid_bytes) = (unsafe { query_current_user_sid_bytes() }) else {
+                return "fallback".to_string();
+            };
+            let mut hasher = Sha256::new();
+            hasher.update(b"KuroNuri-SingleInstance-v2:");
+            hasher.update(&sid_bytes);
+            let digest = hasher.finalize();
+            let mut hex = String::with_capacity(16);
+            for &b in &digest[..8] {
+                hex.push_str(&format!("{b:02x}"));
+            }
+            hex
+        })
+        .as_str()
+}
+
+#[cfg(windows)]
+fn activation_window_class_wide() -> &'static [u16] {
+    ACTIVATION_CLASS_WIDE
+        .get_or_init(|| {
+            use std::os::windows::ffi::OsStrExt;
+            let name = format!("KuroNuriActivationHost_{}", current_user_sid_hash_hex());
+            let mut wide: Vec<u16> = std::ffi::OsStr::new(&name).encode_wide().collect();
+            wide.push(0);
+            wide
+        })
+        .as_slice()
+}
 
 #[cfg(windows)]
 unsafe extern "system" fn activation_wnd_proc(
@@ -857,15 +909,16 @@ where
                 let _ = PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_NOREMOVE);
                 tid_slot.store(GetCurrentThreadId(), Ordering::SeqCst);
 
+                let class_pcwstr = PCWSTR(activation_window_class_wide().as_ptr());
                 let wc = WNDCLASSW {
                     lpfnWndProc: Some(activation_wnd_proc),
-                    lpszClassName: ACTIVATION_WINDOW_CLASS,
+                    lpszClassName: class_pcwstr,
                     ..Default::default()
                 };
                 let _ = RegisterClassW(&wc);
                 let Ok(hwnd) = CreateWindowExW(
                     Default::default(),
-                    ACTIVATION_WINDOW_CLASS,
+                    class_pcwstr,
                     w!("KuroNuriActivate"),
                     Default::default(),
                     0,
@@ -915,10 +968,11 @@ where
     }
 }
 
-/// Win32 名前付きミューテックスによるシングルインスタンス排他ガード（#27 多重起動によるVault分裂・競合防止）
+/// 排他ファイルロック＋ユーザーSID派生DACL付きミューテックスによるシングルインスタンス排他ガード（スクワッティング耐性あり）
 pub struct SingleInstanceGuard {
+    _lock_file: std::fs::File,
     #[cfg(windows)]
-    handle: HANDLE,
+    handle: Option<HANDLE>,
 }
 
 #[cfg(windows)]
@@ -930,40 +984,160 @@ impl Drop for SingleInstanceGuard {
     fn drop(&mut self) {
         #[cfg(windows)]
         unsafe {
-            if !self.handle.is_invalid() {
-                let _ = CloseHandle(self.handle);
-                self.handle = HANDLE::default();
+            if let Some(h) = self.handle.take() {
+                if !h.is_invalid() {
+                    let _ = CloseHandle(h);
+                }
             }
         }
     }
 }
 
+#[cfg(windows)]
+fn single_instance_mutex_name_wide() -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    let name = format!("Local\\KuroNuri_SI_{}", current_user_sid_hash_hex());
+    let mut wide: Vec<u16> = std::ffi::OsStr::new(&name).encode_wide().collect();
+    wide.push(0);
+    wide
+}
+
 impl SingleInstanceGuard {
     pub fn acquire() -> Result<Self, SingleInstanceError> {
+        Self::acquire_in_dir(&crate::config::default_config_dir())
+    }
+
+    pub fn acquire_in_dir(dir: &std::path::Path) -> Result<Self, SingleInstanceError> {
+        std::fs::create_dir_all(dir).map_err(|e| {
+            SingleInstanceError::OsError(format!("起動ロックディレクトリの作成に失敗しました: {e}"))
+        })?;
+        let lock_path = dir.join("instance.lock");
+        match std::fs::symlink_metadata(&lock_path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(SingleInstanceError::OsError(
+                    "instance.lock がシンボリックリンクであるため起動排他を拒否しました"
+                        .to_string(),
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(SingleInstanceError::OsError(format!(
+                    "instance.lock の状態確認に失敗しました: {e}"
+                )));
+            }
+        }
+
         #[cfg(windows)]
-        unsafe {
-            let handle = CreateMutexW(None, false, w!("Local\\KuroNuri_SingleInstance_Mutex"))
-                .map_err(|e| SingleInstanceError::OsError(format!("CreateMutexW 失敗: {e}")))?;
-            if GetLastError() == ERROR_ALREADY_EXISTS {
-                if let Ok(existing_host) = FindWindowExW(
-                    HWND_MESSAGE,
-                    HWND::default(),
-                    ACTIVATION_WINDOW_CLASS,
-                    PCWSTR::null(),
-                ) {
-                    if !existing_host.0.is_null() {
-                        let _ = PostMessageW(existing_host, WM_KURONURI_ACTIVATE, WPARAM(0), LPARAM(0));
+        let lock_file = {
+            use std::os::windows::fs::OpenOptionsExt;
+            match std::fs::OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .share_mode(0)
+                .open(&lock_path)
+            {
+                Ok(f) => f,
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::PermissionDenied
+                        || matches!(e.raw_os_error(), Some(32) | Some(33)) =>
+                {
+                    unsafe {
+                        let class_pcwstr = PCWSTR(activation_window_class_wide().as_ptr());
+                        if let Ok(existing_host) = FindWindowExW(
+                            HWND_MESSAGE,
+                            HWND::default(),
+                            class_pcwstr,
+                            PCWSTR::null(),
+                        ) {
+                            if !existing_host.0.is_null() {
+                                let _ = PostMessageW(
+                                    existing_host,
+                                    WM_KURONURI_ACTIVATE,
+                                    WPARAM(0),
+                                    LPARAM(0),
+                                );
+                            }
+                        }
+                    }
+                    return Err(SingleInstanceError::AlreadyRunning);
+                }
+                Err(e) => {
+                    return Err(SingleInstanceError::OsError(format!(
+                        "instance.lock の排他取得に失敗しました: {e}"
+                    )));
+                }
+            }
+        };
+
+        #[cfg(not(windows))]
+        let lock_file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .map_err(|e| {
+                SingleInstanceError::OsError(format!("instance.lock 作成失敗: {e}"))
+            })?;
+
+        // 排他ファイルロック取得後、防御深化としてユーザーSID派生＋DACL保護ミューテックスを生成
+        // （既存ミューテックスがスクワッティングされていても instance.lock 保持により起動阻害されない）
+        #[cfg(windows)]
+        let handle = unsafe {
+            let mutex_wide = single_instance_mutex_name_wide();
+            const MUTEX_ALL_ACCESS_RIGHT: u32 = 0x001F_0001;
+            let mut dacl_ptr: *mut ACL = std::ptr::null_mut();
+            let mut sd = SECURITY_DESCRIPTOR::default();
+            let sa;
+            let sa_opt = if let Ok(dacl) = build_user_and_system_dacl(MUTEX_ALL_ACCESS_RIGHT) {
+                let p_sd = PSECURITY_DESCRIPTOR(&mut sd as *mut _ as *mut core::ffi::c_void);
+                if InitializeSecurityDescriptor(p_sd, 1).is_ok()
+                    && SetSecurityDescriptorDacl(p_sd, true, Some(dacl), false).is_ok()
+                {
+                    dacl_ptr = dacl;
+                    sa = SECURITY_ATTRIBUTES {
+                        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                        lpSecurityDescriptor: p_sd.0,
+                        bInheritHandle: false.into(),
+                    };
+                    Some(&sa as *const SECURITY_ATTRIBUTES)
+                } else {
+                    if !dacl.is_null() {
+                        let _ = windows::Win32::Foundation::LocalFree(
+                            windows::Win32::Foundation::HLOCAL(dacl as *mut core::ffi::c_void),
+                        );
+                    }
+                    None
+                }
+            } else {
+                None
+            };
+
+            let mutex_res = CreateMutexW(sa_opt, false, PCWSTR(mutex_wide.as_ptr()));
+            if !dacl_ptr.is_null() {
+                let _ = windows::Win32::Foundation::LocalFree(
+                    windows::Win32::Foundation::HLOCAL(dacl_ptr as *mut core::ffi::c_void),
+                );
+            }
+            match mutex_res {
+                Ok(h) => {
+                    if GetLastError() == ERROR_ALREADY_EXISTS {
+                        let _ = CloseHandle(h);
+                        None
+                    } else {
+                        Some(h)
                     }
                 }
-                let _ = CloseHandle(handle);
-                return Err(SingleInstanceError::AlreadyRunning);
+                Err(_) => None,
             }
-            Ok(Self { handle })
-        }
-        #[cfg(not(windows))]
-        {
-            Ok(Self {})
-        }
+        };
+
+        Ok(Self {
+            _lock_file: lock_file,
+            #[cfg(windows)]
+            handle,
+        })
     }
 }
 
@@ -1053,5 +1227,44 @@ mod tests {
         assert_eq!(compute_80_percent_core_cap(6), 4);
         assert_eq!(compute_80_percent_core_cap(8), 6);
         assert_eq!(compute_80_percent_core_cap(1), 1);
+    }
+
+    #[test]
+    fn r15_single_instance_blocks_second_acquire_and_survives_mutex_squatting() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "kuronuri_si_test_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+
+        let g1 = SingleInstanceGuard::acquire_in_dir(&dir).expect("first instance succeeds");
+        assert!(matches!(
+            SingleInstanceGuard::acquire_in_dir(&dir),
+            Err(SingleInstanceError::AlreadyRunning)
+        ));
+        drop(g1);
+
+        // 先行プロセスがミューテックス名だけを先取り（スクワッティング）していても
+        // instance.lock を排他取得できれば正当インスタンスが DoS されないこと
+        #[cfg(windows)]
+        {
+            let mutex_wide = single_instance_mutex_name_wide();
+            let squatter = unsafe {
+                CreateMutexW(None, false, PCWSTR(mutex_wide.as_ptr())).expect("squatter mutex")
+            };
+            let g2 = SingleInstanceGuard::acquire_in_dir(&dir)
+                .expect("legitimate instance must survive mutex squatting");
+            assert!(g2.handle.is_none());
+            drop(g2);
+            unsafe {
+                let _ = CloseHandle(squatter);
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

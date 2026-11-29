@@ -12,7 +12,7 @@
 
 ---
 
-## 進捗状況（Phase 0〜Phase 5 ＋ 外部監査改修 Phase R1〜R14 完了）
+## 進捗状況（Phase 0〜Phase 5 ＋ 外部監査改修 Phase R1〜R15 完了）
 
 | Phase | 内容 | 状態 | 主な成果物・実測検証 |
 | :--- | :--- | :--- | :--- |
@@ -36,12 +36,13 @@
 | **Phase R12** | 再監査改修：UI非同期競合・直接コピー遮断・世代検証・最終リリース | 完了 | Rust/UI世代必須検証・`UnmaskViewer`直接コピー禁止＆非同期/隠蔽消去・`ImageEditor`キャンバス解放/ウィンドウ外ドラッグ/高DPIクリック/誤Enter抑止・`SecureInput`/`SettingsPanel`隠蔽時消去＆数値検証・トレイ設定同期（`cargo test` 計30件 PASS・`npm run build` / `tauri build --no-bundle` 成功） |
 | **Phase R13** | 最終差分再検証改修：監視終了デッドロック・Seqlock・失敗保護・破棄世代検証 | 完了 | クリップボード監視コールバック非同期オフロード＆終了時Mutex解放順序是正・`PhysicalInputGuard` Seqlockメモリオーダリング＆枯渇時フェイルクローズ・クリップボード未開錠時外部シーケンス保護・`discard_image_session`世代検証＆確定/破棄後次世代保護（`cargo test` 計30件 PASS・`tauri build --no-bundle` 成功） |
 | **Phase R14** | コアセキュリティ強化：Vault上限/増幅防止・検知境界・OCR縮小・画像/設定/辞書検証 | 完了 | Vaultエントリ/総容量/展開増幅・トークン衝突上限設定、`Basic`/PGP/`IPv6`/括弧・単一ハイフン電話番号検知強化、AI URLクエリ区切り・スペース区切り氏名/節境界クリア・特徴量計算タイムアウト監視、OCR自動縮小＆座標逆算＆`SoftwareBitmap::Close()`解放、画像事前寸法上限検証・不透明アルファ検証・辞書上限`try_add_term`実装（`cargo test` 計36件 PASS・`npm run build` 成功） |
+| **Phase R15** | OS要塞化・フェイルクローズ統合・最終リリース検証 | 完了 | `dict_corrupted` 時マスク/OCRフェイルクローズ、`capture_in_progress` RAII排他制御、`backup_corrupted_config` 破損設定退避、トレイ即時マスク非同期オフロード、`instance.lock` + SID派生DACLミューテックスによるスクワッティング耐性、`read_clipboard_text` オープン先行TOCTOU排除＆UTF-16 `Zeroizing` 復号、IPC不透明/辞書検証結合（`cargo test` 計40件 PASS・`tauri build --no-bundle` 成功） |
 
 ---
 
 ## 検収テスト実測結果（T-01〜T-08）
 
-`cargo test --manifest-path src-tauri\Cargo.toml -- --nocapture` 実行結果：**36 passed / 0 failed / 0 ignored**（ライブラリ単体 34件 ＋ 統合監査 2件）
+`cargo test --manifest-path src-tauri\Cargo.toml -- --nocapture` 実行結果：**40 passed / 0 failed / 0 ignored**（ライブラリ単体 38件 ＋ 統合監査 2件）
 
 | テストID | 対象 | 検証内容と実測結果 |
 | :--- | :--- | :--- |
@@ -101,7 +102,7 @@ $env:UV_THREADPOOL_SIZE = "4"
 npx.cmd tauri build --no-bundle
 ```
 
-* 生成バイナリ実測：`src-tauri\target\release\kuronuri.exe`（`6,909,440 bytes`）
+* 生成バイナリ実測：`src-tauri\target\release\kuronuri.exe`（`6,964,224 bytes`）
 * 要塞化自己診断（`--self-check-hardening`）：`cpu_affinity_applied: true`（`4/6 cores`）、`dynamic_code_acg: true`、`signature_policy: true`、`extension_point_disable: true`、`image_load_policy: true`、`process_dacl_hardened: true`、`d3d11_after_hardening_ok: true`（2アダプタ）、`ocr_after_hardening_ok: true`、`vault_lock_after_hardening_ok: true`、`notes: []`（終了コード `0`）
   * ※ `capture_after_hardening_ok` は非対話シェル環境ではデスクトップセッション権限により DXGI `DuplicateOutput` / GDI `BitBlt` ともに `0x80070005`（アクセス拒否）となる制約を確認済み（通常デスクトップセッションでの起動・キャプチャは対話確認対象）。
 * 実機確認：単一リリースバイナリの `--self-check-hardening` 実行後残存プロセス `0`、および通常起動時のプロセスアフィニティ `15`（`0x0F`：6コア中4コア = 66.7%）・多重起動抑止を確認済み。

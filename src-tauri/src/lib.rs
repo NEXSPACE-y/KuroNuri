@@ -41,6 +41,7 @@ pub struct ActiveImageSession {
 pub struct AppState {
     pub config: Mutex<AppConfig>,
     pub config_path: PathBuf,
+    pub config_corrupted: Mutex<bool>,
     pub dict: Mutex<EncryptedDictionary>,
     pub dict_path: PathBuf,
     pub dict_corrupted: Mutex<Option<String>>,
@@ -49,6 +50,7 @@ pub struct AppState {
     pub hardening_report: Mutex<HardeningReport>,
     pub active_image: Mutex<Option<ActiveImageSession>>,
     pub image_generation: std::sync::atomic::AtomicU64,
+    pub capture_in_progress: std::sync::atomic::AtomicBool,
     pub loop_guard: Arc<ClipboardLoopGuard>,
     pub watch_handle: Mutex<Option<ClipboardWatchHandle>>,
     pub hotkey_handle: Mutex<Option<HotkeyHandle>>,
@@ -222,44 +224,7 @@ fn register_app_hotkeys(app_handle: &AppHandle, cfg: &AppConfig) -> HotkeyHandle
                     });
                 }
                 HotkeyAction::MaskClipboardText => {
-                    tauri::async_runtime::spawn(async move {
-                        let app_bg = app.clone();
-                        let res = tauri::async_runtime::spawn_blocking(move || {
-                            mask_clipboard_text_internal(&app_bg)
-                        })
-                        .await;
-                        match res {
-                            Ok(Ok(masked)) => {
-                                emit_operation_alert(
-                                    &app,
-                                    false,
-                                    format!(
-                                        "クリップボードのテキストを不可逆マスクしました（置換 {} 件）",
-                                        masked.masked_count
-                                    ),
-                                    false,
-                                );
-                            }
-                            Ok(Err(err)) => {
-                                emit_operation_alert(
-                                    &app,
-                                    true,
-                                    format!(
-                                        "クリップボードテキストのマスクに失敗しました（生データが残留している可能性があります）: {err}"
-                                    ),
-                                    true,
-                                );
-                            }
-                            Err(e) => {
-                                emit_operation_alert(
-                                    &app,
-                                    true,
-                                    format!("テキストマスクタスク実行に失敗しました: {e}"),
-                                    true,
-                                );
-                            }
-                        }
-                    });
+                    spawn_mask_clipboard_text(app);
                 }
                 HotkeyAction::OpenUnmaskViewer => {
                     tauri::async_runtime::spawn(async move {
@@ -271,7 +236,98 @@ fn register_app_hotkeys(app_handle: &AppHandle, cfg: &AppConfig) -> HotkeyHandle
     )
 }
 
+struct CaptureLockGuard<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl Drop for CaptureLockGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+fn ensure_dict_not_corrupted(state: &AppState) -> Result<(), String> {
+    if let Some(err) = state
+        .dict_corrupted
+        .lock()
+        .map_err(|_| "辞書状態ロック失敗".to_string())?
+        .as_ref()
+    {
+        return Err(format!(
+            "暗号化辞書が破損状態のためマスク処理を安全側で停止しました（先に初期化リセットを実行してください）: {err}"
+        ));
+    }
+    Ok(())
+}
+
+fn save_config_with_corrupt_backup(state: &AppState, cfg: &AppConfig) -> Result<(), String> {
+    let mut corrupted = state
+        .config_corrupted
+        .lock()
+        .map_err(|_| "設定破損状態ロック失敗".to_string())?;
+    if *corrupted {
+        config::backup_corrupted_config(&state.config_path)?;
+    }
+    cfg.save_to(&state.config_path)?;
+    *corrupted = false;
+    Ok(())
+}
+
+fn spawn_mask_clipboard_text(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        let app_bg = app.clone();
+        let res = tauri::async_runtime::spawn_blocking(move || {
+            mask_clipboard_text_internal(&app_bg)
+        })
+        .await;
+        match res {
+            Ok(Ok(masked)) => {
+                emit_operation_alert(
+                    &app,
+                    false,
+                    format!(
+                        "クリップボードのテキストを不可逆マスクしました（置換 {} 件）",
+                        masked.masked_count
+                    ),
+                    false,
+                );
+            }
+            Ok(Err(err)) => {
+                emit_operation_alert(
+                    &app,
+                    true,
+                    format!(
+                        "クリップボードテキストのマスクに失敗しました（生データが残留している可能性があります）: {err}"
+                    ),
+                    true,
+                );
+            }
+            Err(e) => {
+                emit_operation_alert(
+                    &app,
+                    true,
+                    format!("テキストマスクタスク実行に失敗しました: {e}"),
+                    true,
+                );
+            }
+        }
+    });
+}
+
 fn capture_virtual_desktop_hiding_main(app: &AppHandle) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    if state
+        .capture_in_progress
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+        )
+        .is_err()
+    {
+        return Err("画面キャプチャが既に実行中です".to_string());
+    }
+    let _capture_guard = CaptureLockGuard(&state.capture_in_progress);
+
     let was_visible = app
         .get_webview_window("main")
         .and_then(|w| w.is_visible().ok())
@@ -324,6 +380,7 @@ fn store_new_image_session(app: &AppHandle, image: RawRgbaImage, source: &str) {
 
 fn mask_clipboard_text_internal(app: &AppHandle) -> Result<TextMaskResponse, String> {
     let state = app.state::<AppState>();
+    ensure_dict_not_corrupted(&state)?;
     let raw = read_clipboard_text()?;
     let cfg = state
         .config
@@ -453,7 +510,7 @@ fn update_config(
             *hk_slot = Some(new_hk);
         }
 
-        if let Err(err) = new_config.save_to(&state.config_path) {
+        if let Err(err) = save_config_with_corrupt_backup(&state, &new_config) {
             if hotkeys_changed {
                 if let Ok(mut hk_slot) = state.hotkey_handle.lock() {
                     if let Some(cur_hk) = hk_slot.take() {
@@ -636,8 +693,9 @@ fn add_dict_entry(
     }
     let mut dict = state.dict.lock().map_err(|_| "辞書ロック失敗".to_string())?;
     let snapshot = dict.clone_protected();
-    let added = dict.add_term(&term);
+    let added_res = dict.try_add_term(&term);
     term.zeroize();
+    let added = added_res?;
     if added {
         if let Err(err) = dict.save_encrypted(&state.dict_path) {
             *dict = snapshot;
@@ -683,6 +741,7 @@ fn mask_text_direct(
     raw_text: String,
     copy_to_clipboard: bool,
 ) -> Result<TextMaskResponse, String> {
+    ensure_dict_not_corrupted(&state)?;
     let raw_wrapped = Zeroizing::new(raw_text);
     let cfg = state
         .config
@@ -853,6 +912,7 @@ async fn run_local_ocr_suggestions(
     crop_rect: Option<RedactRect>,
     expected_generation: u64,
 ) -> Result<Vec<OcrSuggestion>, String> {
+    ensure_dict_not_corrupted(&state)?;
     let cfg = state
         .config
         .lock()
@@ -952,9 +1012,15 @@ fn commit_image_redaction(
     };
 
     let method = match payload.mode {
-        ImageMaskMode::Solid => RedactMethod::SolidFill {
-            rgba: payload.solid_rgba.unwrap_or(cfg.solid_fill_rgba),
-        },
+        ImageMaskMode::Solid => {
+            let rgba = payload.solid_rgba.unwrap_or(cfg.solid_fill_rgba);
+            if rgba[3] != 255 {
+                return Err(
+                    "塗りつぶし色のアルファ値は 255（完全不透明）である必要があります".to_string(),
+                );
+            }
+            RedactMethod::SolidFill { rgba }
+        }
         ImageMaskMode::DummyMosaic => RedactMethod::DestructiveDummyMosaic {
             block_size: payload.block_size.unwrap_or(cfg.dummy_mosaic_block_size),
             seed: None,
@@ -993,7 +1059,7 @@ fn toggle_snipping_watch(
         let mut cfg = state.config.lock().map_err(|_| "設定ロック失敗".to_string())?;
         let mut next_cfg = cfg.clone();
         next_cfg.snipping_watch_enabled = enabled;
-        next_cfg.save_to(&state.config_path)?;
+        save_config_with_corrupt_backup(&state, &next_cfg)?;
         *cfg = next_cfg.clone();
         (enabled && !cfg.snipping_autosave_warned, next_cfg)
     };
@@ -1019,7 +1085,7 @@ fn acknowledge_snipping_warning(
         let mut cfg = state.config.lock().map_err(|_| "設定ロック失敗".to_string())?;
         let mut next_cfg = cfg.clone();
         next_cfg.snipping_autosave_warned = true;
-        next_cfg.save_to(&state.config_path)?;
+        save_config_with_corrupt_backup(&state, &next_cfg)?;
         *cfg = next_cfg.clone();
         next_cfg
     };
@@ -1116,13 +1182,13 @@ pub fn run() {
     let dict_path = config_dir.join("dictionary.enc");
 
     let mut startup_warnings = Vec::new();
-    let config = match AppConfig::load_or_default(&config_path) {
-        Ok(c) => c,
+    let (config, config_corrupted) = match AppConfig::load_or_default(&config_path) {
+        Ok(c) => (c, false),
         Err(e) => {
             startup_warnings.push(format!(
                 "config.toml 読み込み失敗のため既定値で起動しました: {e}"
             ));
-            AppConfig::default()
+            (AppConfig::default(), true)
         }
     };
     let (dict, dict_corrupted) = match EncryptedDictionary::load_encrypted(&dict_path) {
@@ -1157,6 +1223,7 @@ pub fn run() {
     let app_state = AppState {
         config: Mutex::new(config.clone()),
         config_path,
+        config_corrupted: Mutex::new(config_corrupted),
         dict: Mutex::new(dict),
         dict_path,
         dict_corrupted: Mutex::new(dict_corrupted),
@@ -1165,6 +1232,7 @@ pub fn run() {
         hardening_report: Mutex::new(initial_hardening),
         active_image: Mutex::new(None),
         image_generation: std::sync::atomic::AtomicU64::new(0),
+        capture_in_progress: std::sync::atomic::AtomicBool::new(false),
         loop_guard: loop_guard.clone(),
         watch_handle: Mutex::new(None),
         hotkey_handle: Mutex::new(None),
@@ -1295,29 +1363,9 @@ pub fn run() {
                             }
                         });
                     }
-                    MENU_MASK_TEXT_NOW => match mask_clipboard_text_internal(app_h) {
-                        Ok(res) => {
-                            emit_operation_alert(
-                                app_h,
-                                false,
-                                format!(
-                                    "クリップボードのテキストを不可逆マスクしました（置換 {} 件）",
-                                    res.masked_count
-                                ),
-                                false,
-                            );
-                        }
-                        Err(err) => {
-                            emit_operation_alert(
-                                app_h,
-                                true,
-                                format!(
-                                    "クリップボードテキストのマスクに失敗しました（生データが残留している可能性があります）: {err}"
-                                ),
-                                true,
-                            );
-                        }
-                    },
+                    MENU_MASK_TEXT_NOW => {
+                        spawn_mask_clipboard_text(app_h.clone());
+                    }
                     MENU_OPEN_UNMASK => {
                         bring_main_window_to_front(app_h, "unmask");
                     }
@@ -1386,4 +1434,27 @@ pub fn run() {
             cleanup_on_exit(app_handle);
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn r15_capture_lock_guard_releases_on_drop_and_early_error() {
+        let in_progress = AtomicBool::new(false);
+        let res: Result<(), &str> = (|| {
+            assert!(in_progress
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok());
+            let _guard = CaptureLockGuard(&in_progress);
+            assert!(in_progress
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_err());
+            Err("simulated capture error")
+        })();
+        assert!(res.is_err());
+        assert!(!in_progress.load(Ordering::SeqCst));
+    }
 }
