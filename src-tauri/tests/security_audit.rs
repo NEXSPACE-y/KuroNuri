@@ -148,6 +148,7 @@ fn t08_security_audit_passes_all_static_checks() {
         .expect("Cargo.lock package array");
     let mut found_kuronuri_pkg = false;
     let mut reqwest_dependents: Vec<String> = Vec::new();
+    let mut hyper_dependents: Vec<String> = Vec::new();
     for pkg in lock_packages {
         let Some(pkg_name) = pkg.get("name").and_then(|v| v.as_str()) else {
             continue;
@@ -174,6 +175,8 @@ fn t08_security_audit_passes_all_static_checks() {
                 let dep_name = dep_str.split_whitespace().next().unwrap_or(dep_str);
                 if dep_name == "reqwest" {
                     reqwest_dependents.push(pkg_name.to_string());
+                } else if dep_name == "hyper" {
+                    hyper_dependents.push(pkg_name.to_string());
                 }
             }
         }
@@ -186,6 +189,13 @@ fn t08_security_audit_passes_all_static_checks() {
         !reqwest_dependents.is_empty() && reqwest_dependents.iter().all(|n| n == "tauri"),
         "Cargo.lock で reqwest を参照しているパッケージが tauri 以外に含まれています: {:?}",
         reqwest_dependents
+    );
+    assert!(
+        hyper_dependents
+            .iter()
+            .all(|n| n != "kuronuri" && !windows_resolved_names.contains(n.as_str())),
+        "Cargo.lock で hyper を参照しているパッケージに Windows ビルド対象が含まれています: {:?}",
+        hyper_dependents
     );
 
     // 4. 全ソースコード（Rust + TS）に TODO / FIXME / unimplemented! / todo! が 0件であること
@@ -275,8 +285,15 @@ fn t08_security_audit_passes_all_static_checks() {
         "tauri.conf.json の CSP に connect-src 'none' が設定されていません"
     );
     assert!(
-        !csp.contains("'unsafe-inline'"),
-        "tauri.conf.json の CSP に 'unsafe-inline' が残存しています"
+        !csp.contains("'unsafe-inline'") && !csp.contains("'unsafe-eval'"),
+        "tauri.conf.json の CSP に安全でないディレクティブ('unsafe-inline'/'unsafe-eval')が残存しています"
+    );
+    assert_ne!(
+        tauri_conf_json
+            .pointer("/app/security/dangerousDisableAssetCspModification")
+            .and_then(|v| v.as_bool()),
+        Some(true),
+        "tauri.conf.json で dangerousDisableAssetCspModification が有効化されています"
     );
     let visible = tauri_conf_json
         .pointer("/app/windows/0/visible")
@@ -287,10 +304,46 @@ fn t08_security_audit_passes_all_static_checks() {
         "tauri.conf.json のメインウィンドウ初期状態が visible: false になっていません"
     );
 
-    // 8. UI (src/ および index.html) にインラインスタイルが 0件であること (L-03)
+    // 7b. capabilities/default.json 最小権限検証（core:default や外部アクセス権限禁止）
+    let cap_raw = fs::read_to_string(manifest_dir.join("capabilities/default.json"))
+        .expect("read capabilities/default.json");
+    let cap_json: serde_json::Value =
+        serde_json::from_str(&cap_raw).expect("parse capabilities/default.json");
+    let permissions = cap_json
+        .get("permissions")
+        .and_then(|v| v.as_array())
+        .expect("capabilities permissions array");
+    assert!(!permissions.is_empty(), "capabilities permissions が空です");
+    for perm in permissions {
+        let p = perm.as_str().expect("permission string");
+        assert!(
+            matches!(p, "core:event:allow-listen" | "core:event:allow-unlisten"),
+            "過剰または未許可の capability 権限 '{p}' が設定されています"
+        );
+    }
+
+    // 8. UI (src/ および index.html) にインラインスタイル・外部URL読込が 0件であること (L-03 / R11)
     let mut ui_files = Vec::new();
     collect_files(&repo_root.join("src"), &["ts", "tsx", "html"], &mut ui_files);
-    ui_files.push(repo_root.join("index.html"));
+    let index_html_path = repo_root.join("index.html");
+    let index_html = fs::read_to_string(&index_html_path).expect("read index.html");
+    let index_lower = index_html.to_ascii_lowercase();
+    for ext_ref in [
+        "src=\"http",
+        "src='http",
+        "src=\"//",
+        "src='//",
+        "href=\"http",
+        "href='http",
+        "href=\"//",
+        "href='//",
+    ] {
+        assert!(
+            !index_lower.contains(ext_ref),
+            "index.html に外部リソース参照 '{ext_ref}' が含まれています"
+        );
+    }
+    ui_files.push(index_html_path);
     for path in &ui_files {
         let content = fs::read_to_string(path).expect("read ui file");
         assert!(
@@ -312,9 +365,13 @@ fn t08_security_audit_passes_all_static_checks() {
         "encrypted_dict.rs にアトミック置換保存が実装されていません"
     );
 
-    // 10. Rust ソース全体の通信 API・外部コマンド呼び出し・ブラー画像処理の完全禁止 (M-04)
+    // 10. Rust ソース全体(build.rs含む)の通信 API・外部コマンド呼び出し・ブラー画像処理の完全禁止 (M-04 / R11)
     let mut rust_files = Vec::new();
     collect_files(&manifest_dir.join("src"), &["rs"], &mut rust_files);
+    let build_rs_path = manifest_dir.join("build.rs");
+    if build_rs_path.exists() {
+        rust_files.push(build_rs_path);
+    }
     assert!(!rust_files.is_empty(), "Rust ソースファイルが走査されていません");
     for path in &rust_files {
         let content = fs::read_to_string(path).expect("read rust source");
@@ -325,10 +382,16 @@ fn t08_security_audit_passes_all_static_checks() {
             }
             for forbidden_rust in [
                 "std::net::",
+                "use std::net",
                 "TcpStream",
                 "UdpSocket",
                 "TcpListener",
                 "std::process::Command",
+                "use std::process",
+                "WinHttp",
+                "WinInet",
+                "WinSock",
+                "Win32_Networking",
             ] {
                 assert!(
                     !trimmed.contains(forbidden_rust),
@@ -349,7 +412,7 @@ fn t08_security_audit_passes_all_static_checks() {
         }
     }
 
-    // 11. TS/TSX/CSS ソースの通信 API（fetch / XMLHttpRequest / WebSocket）およびブラー描画禁止 (M-04)
+    // 11. TS/TSX/CSS ソースの通信・直接クリップボード API（fetch / XMLHttpRequest / WebSocket / sendBeacon / EventSource / navigator.clipboard）およびブラー描画禁止
     let mut web_files = Vec::new();
     collect_files(&repo_root.join("src"), &["ts", "tsx", "css"], &mut web_files);
     assert!(!web_files.is_empty(), "Web ソースファイルが走査されていません");
@@ -362,10 +425,17 @@ fn t08_security_audit_passes_all_static_checks() {
                 continue;
             }
             if !is_css {
-                for forbidden_net in ["fetch(", "XMLHttpRequest", "WebSocket"] {
+                for forbidden_net in [
+                    "fetch(",
+                    "XMLHttpRequest",
+                    "WebSocket",
+                    "sendBeacon",
+                    "EventSource",
+                    "navigator.clipboard",
+                ] {
                     assert!(
                         !trimmed.contains(forbidden_net),
-                        "禁止 Web 通信 API '{forbidden_net}' が {}:{} に存在します",
+                        "禁止 Web API '{forbidden_net}' が {}:{} に存在します",
                         path.display(),
                         line_idx + 1
                     );

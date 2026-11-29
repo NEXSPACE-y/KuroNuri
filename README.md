@@ -12,7 +12,7 @@
 
 ---
 
-## 進捗状況（Phase 0〜Phase 5 ＋ 外部監査改修 Phase R1〜R10 完了）
+## 進捗状況（Phase 0〜Phase 5 ＋ 外部監査改修 Phase R1〜R11 完了）
 
 | Phase | 内容 | 状態 | 主な成果物・実測検証 |
 | :--- | :--- | :--- | :--- |
@@ -32,6 +32,7 @@
 | **Phase R8** | OS保護・画像/OCR安全化・多重起動排他制御 | 完了 | DXGI全モニター検証・`CF_DIB`上限/`BI_BITFIELDS`・OCR MTA分離/3pxパディング・クリップボード上限/CAS消去・ホットキー競合ロールバック・`SingleInstanceGuard`（`cargo test` 計25件 PASS） |
 | **Phase R9** | UI安全性・通知改善・要塞化下実動作自己診断 | 完了 | `ImageEditor`再描画競合/ドラッグ解放是正・`SecureInput`自動消去/手動クリア・`SettingsPanel`インラインスタイル完全撤廃・`kuronuri://operation-alert`異常通知・D3D11/OCR/Vault要塞化下自己診断（`cargo test` 計25件 PASS） |
 | **Phase R10** | 再監査改修：検出精度・NFKC正規化・メモリ安全性強化 | 完了 | 結合クラスタ単位NFKC・不可視文字先行除外・カード短縮検知・JSON/URI/`氏名`検知是正・Vault 2パス確保・`image_redactor`/OCR `Zeroizing`化・OCR記号連結・辞書部分重複/破損JSON拒否（`cargo test` 計30件 PASS） |
+| **Phase R11** | 再監査改修：OS要塞化・デッドロック・最小権限・監査強化 | 完了 | クリップボード保護フラグ先入れ/ロールバック/TOCTOU根絶・AB-BAデッドロック解消・ライブWDA検証・単調時計/Seqlock/クライアント領域＆Zオーダー認証・DXGI形式/RowPitch検証・最小権限capability化・T-08抜け穴閉鎖（`cargo test` 計30件 PASS） |
 
 ---
 

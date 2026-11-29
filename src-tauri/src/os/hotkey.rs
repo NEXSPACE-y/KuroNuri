@@ -52,6 +52,12 @@ pub fn parse_hotkey_spec(spec: &str) -> Result<ParsedHotkey, String> {
     }
 
     let key_code = vk.ok_or_else(|| format!("ホットキー指定 '{spec}' に主キーがありません"))?;
+    let is_fn_or_prtsc = (0x70..=0x87).contains(&key_code) || key_code == 0x2C;
+    if mods == 0 && !is_fn_or_prtsc {
+        return Err(format!(
+            "通常キー '{spec}' には Ctrl / Alt / Shift / Win のいずれかの修飾キーが必要です"
+        ));
+    }
     Ok(ParsedHotkey {
         modifiers: mods | 0x4000, // MOD_NOREPEAT
         vk: key_code,
@@ -84,6 +90,7 @@ fn parse_vk(key: &str) -> Result<u32, String> {
 
 pub struct HotkeyHandle {
     stop_flag: Arc<AtomicBool>,
+    ready: Arc<AtomicBool>,
     registered_count: Arc<AtomicUsize>,
     failed_specs: Arc<Mutex<Vec<String>>>,
     #[cfg(windows)]
@@ -95,6 +102,12 @@ pub struct HotkeyHandle {
 impl HotkeyHandle {
     pub fn registered_count(&self) -> usize {
         self.registered_count.load(Ordering::SeqCst)
+    }
+
+    pub fn is_all_registered(&self) -> bool {
+        self.ready.load(Ordering::SeqCst)
+            && self.registered_count() == 3
+            && self.failed_specs().is_empty()
     }
 
     pub fn failed_specs(&self) -> Vec<String> {
@@ -137,6 +150,7 @@ where
     F: Fn(HotkeyAction) + Send + Sync + 'static,
 {
     let stop_flag = Arc::new(AtomicBool::new(false));
+    let ready = Arc::new(AtomicBool::new(false));
     let registered_count = Arc::new(AtomicUsize::new(0));
     let failed_specs = Arc::new(Mutex::new(Vec::new()));
     #[cfg(windows)]
@@ -152,6 +166,7 @@ where
     #[cfg(windows)]
     let join_handle = {
         let stop = stop_flag.clone();
+        let ready_slot = ready.clone();
         let tid_slot = thread_id.clone();
         let reg_count_slot = registered_count.clone();
         let failed_slot = failed_specs.clone();
@@ -199,11 +214,17 @@ where
                 if let Ok(mut fslot) = failed_slot.lock() {
                     *fslot = failed;
                 }
+                ready_slot.store(true, Ordering::SeqCst);
                 let _ = ready_tx.send(());
 
-                while !stop.load(Ordering::SeqCst)
-                    && GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool()
-                {
+                loop {
+                    if stop.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let ret = GetMessageW(&mut msg, HWND::default(), 0, 0).0;
+                    if ret <= 0 {
+                        break;
+                    }
                     if msg.message == WM_HOTKEY {
                         match msg.wParam.0 as i32 {
                             1 => on_action(HotkeyAction::NativeCapture),
@@ -239,10 +260,12 @@ where
     #[cfg(not(windows))]
     {
         let _ = (parsed_capture, parsed_mask, parsed_unmask, on_action);
+        ready.store(true, Ordering::SeqCst);
     }
 
     HotkeyHandle {
         stop_flag,
+        ready,
         registered_count,
         failed_specs,
         #[cfg(windows)]
@@ -262,6 +285,13 @@ mod tests {
         assert_eq!(hk.vk, b'S' as u32);
         assert_eq!(hk.modifiers, 0x0002 | 0x0004 | 0x4000);
         assert!(parse_hotkey_spec("Ctrl+").is_err());
+
+        // R11: 修飾キーなしの通常キーを拒否し、ファンクション/PrintScreenのみ単独許可
+        assert!(parse_hotkey_spec("A").is_err());
+        assert!(parse_hotkey_spec("Space").is_err());
+        assert!(parse_hotkey_spec("Enter").is_err());
+        assert!(parse_hotkey_spec("F8").is_ok());
+        assert!(parse_hotkey_spec("PrintScreen").is_ok());
     }
 
     #[cfg(windows)]
@@ -273,6 +303,7 @@ mod tests {
             "Ctrl+Alt+Shift+F21",
             |_| {},
         );
+        assert!(h1.is_all_registered());
         assert_eq!(h1.registered_count(), 3);
         h1.stop();
 
@@ -283,6 +314,7 @@ mod tests {
             "Ctrl+Alt+Shift+F21",
             |_| {},
         );
+        assert!(h2.is_all_registered());
         assert_eq!(h2.registered_count(), 3);
         h2.stop();
     }
