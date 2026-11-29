@@ -130,21 +130,7 @@ impl AppConfig {
             seq
         );
         let tmp_path = path.with_file_name(tmp_name);
-        {
-            let mut f = OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .open(&tmp_path)
-                .map_err(|e| format!("config.toml 一時ファイル作成に失敗しました: {e}"))?;
-            if let Err(e) = f.write_all(serialized.as_bytes()) {
-                let _ = fs::remove_file(&tmp_path);
-                return Err(format!("config.toml 一時書き込みに失敗しました: {e}"));
-            }
-            if let Err(e) = f.sync_all() {
-                let _ = fs::remove_file(&tmp_path);
-                return Err(format!("config.toml の sync_all に失敗しました: {e}"));
-            }
-        }
+        write_new_file_atomically(&tmp_path, serialized.as_bytes(), "config.toml 一時")?;
         if let Err(err) = atomic_replace_file(&tmp_path, path) {
             let _ = fs::remove_file(&tmp_path);
             return Err(err);
@@ -197,11 +183,30 @@ fn check_regular_file_or_missing(path: &Path, label: &str) -> Result<Option<fs::
     }
 }
 
-/// 破損した `config.toml` を上書き前に一意な退避ファイルへ複製して証拠・設定内容を保全する
+fn write_new_file_atomically(path: &Path, bytes: &[u8], label: &str) -> Result<(), String> {
+    let mut f = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(path)
+        .map_err(|e| format!("{label}ファイル作成に失敗しました: {e}"))?;
+    if let Err(e) = f.write_all(bytes) {
+        let _ = fs::remove_file(path);
+        return Err(format!("{label}書き込みに失敗しました: {e}"));
+    }
+    if let Err(e) = f.sync_all() {
+        let _ = fs::remove_file(path);
+        return Err(format!("{label} の sync_all に失敗しました: {e}"));
+    }
+    Ok(())
+}
+
+/// 破損した `config.toml` を上書き前に一意な退避ファイルへ原子的 (`create_new`) に書き出して保全する
 pub fn backup_corrupted_config(path: &Path) -> Result<Option<PathBuf>, String> {
     if check_regular_file_or_missing(path, "config.toml")?.is_none() {
         return Ok(None);
     }
+    let bytes = fs::read(path)
+        .map_err(|e| format!("破損した config.toml の読み込みに失敗しました: {e}"))?;
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -214,9 +219,7 @@ pub fn backup_corrupted_config(path: &Path) -> Result<Option<PathBuf>, String> {
         seq
     );
     let backup_path = path.with_file_name(backup_name);
-    fs::copy(path, &backup_path).map_err(|e| {
-        format!("破損した config.toml のバックアップ作成に失敗しました: {e}")
-    })?;
+    write_new_file_atomically(&backup_path, &bytes, "破損 config.toml バックアップ")?;
     Ok(Some(backup_path))
 }
 
@@ -355,6 +358,29 @@ mod tests {
         assert!(err_load.contains("通常ファイル"), "err={err_load}");
         let err_bak = backup_corrupted_config(&dir).expect_err("dir backup must fail");
         assert!(err_bak.contains("通常ファイル"), "err={err_bak}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r16_17_backup_corrupted_config_writes_atomically_with_create_new() {
+        let dir = std::env::temp_dir().join(format!(
+            "kuronuri_cfg_r16_17_{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("config.toml");
+        let broken = b"broken = [";
+        fs::write(&path, broken).expect("write broken");
+
+        let bak = backup_corrupted_config(&path)
+            .expect("atomic backup succeeds")
+            .expect("backup path returned");
+        assert_eq!(fs::read(&bak).expect("read bak"), broken);
+
+        // 既存ファイルへの create_new 上書きが拒否され内容が保護されること
+        assert!(write_new_file_atomically(&bak, b"OVERWRITE", "test").is_err());
+        assert_eq!(fs::read(&bak).expect("bak untouched"), broken);
 
         let _ = fs::remove_dir_all(&dir);
     }
