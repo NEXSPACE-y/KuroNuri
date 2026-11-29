@@ -3,6 +3,8 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+const MAX_CONFIG_FILE_BYTES: u64 = 1024 * 1024;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Language {
@@ -100,8 +102,14 @@ impl AppConfig {
     }
 
     pub fn load_or_default(path: &Path) -> Result<Self, String> {
-        if check_regular_file_or_missing(path, "config.toml")?.is_none() {
+        let Some(meta) = check_regular_file_or_missing(path, "config.toml")? else {
             return Ok(Self::default());
+        };
+        if meta.len() > MAX_CONFIG_FILE_BYTES {
+            return Err(format!(
+                "config.toml のファイルサイズが上限 ({MAX_CONFIG_FILE_BYTES} バイト) を超えています: {} バイト",
+                meta.len()
+            ));
         }
         let raw = fs::read_to_string(path)
             .map_err(|e| format!("config.toml の読み込みに失敗しました: {e}"))?;
@@ -381,6 +389,25 @@ mod tests {
         // 既存ファイルへの create_new 上書きが拒否され内容が保護されること
         assert!(write_new_file_atomically(&bak, b"OVERWRITE", "test").is_err());
         assert_eq!(fs::read(&bak).expect("bak untouched"), broken);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r16_23_load_or_default_rejects_oversized_config_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "kuronuri_cfg_r16_23_{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("config.toml");
+        let oversized = vec![b'#'; 1024 * 1024 + 1];
+        fs::write(&path, &oversized).expect("write oversized config");
+
+        let err = AppConfig::load_or_default(&path)
+            .err()
+            .expect("oversized config.toml must be rejected");
+        assert!(err.contains("上限"), "err={err}");
 
         let _ = fs::remove_dir_all(&dir);
     }
