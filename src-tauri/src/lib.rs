@@ -532,13 +532,17 @@ fn update_config(
             }
         }
         if let Ok(mut warnings) = state.startup_warnings.lock() {
-            warnings.retain(|w| !w.contains("config.toml") && !w.contains("ホットキー"));
+            prune_startup_warnings_on_config_update(&mut warnings, hotkeys_changed);
         }
     }
 
     refresh_tray_menu(&app, new_config.language, new_config.snipping_watch_enabled);
     let _ = app.emit("kuronuri://config-updated", &new_config);
     Ok(new_config)
+}
+
+fn prune_startup_warnings_on_config_update(warnings: &mut Vec<String>, hotkeys_changed: bool) {
+    warnings.retain(|w| !w.contains("config.toml") && (!hotkeys_changed || !w.contains("ホットキー")));
 }
 
 #[tauri::command]
@@ -1456,5 +1460,19 @@ mod tests {
         })();
         assert!(res.is_err());
         assert!(!in_progress.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn r17_32_update_config_preserves_hotkey_warning_when_hotkeys_unchanged() {
+        let mut warnings = vec![
+            "config.toml が破損していたため既定値で起動しました".to_string(),
+            "一部のグローバルホットキー登録に失敗しました".to_string(),
+        ];
+        prune_startup_warnings_on_config_update(&mut warnings, false);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("ホットキー"));
+
+        prune_startup_warnings_on_config_update(&mut warnings, true);
+        assert!(warnings.is_empty());
     }
 }
