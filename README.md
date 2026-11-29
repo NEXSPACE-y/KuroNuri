@@ -21,7 +21,8 @@
 | **Phase 2** | 画像破壊コア | 完了 | `image_redactor.rs`（T-01 / T-02 / T-03 PASS） |
 | **Phase 3** | OS要塞化＆クリップボード基盤 | 完了 | `hardening.rs`, `clipboard.rs`, `hotkey.rs`, `capture.rs`, `tray.rs`（T-07 PASS） |
 | **Phase 4** | Tauri v2 UI結合＆ローカルOCR | 完了 | `ocr_detector.rs`, `lib.rs` 統合, React UI 一式（`npm.cmd run build` 成功） |
-| **Phase 5** | 最終監査＆リリースビルド | 完了 | `tests/security_audit.rs`（T-08 PASS）、計17件全PASS、単一リリースバイナリ実機起動確認済み |
+| **Phase 5** | 最終監査＆リリースビルド | 完了 | `tests/security_audit.rs`（T-08 PASS）、単一リリースバイナリ実機起動確認済み |
+| **Phase R1** | 監査改修：コアセキュリティ・検知精度 | 完了 | `C-01`/`C-02(Rust)`/`C-03`/`H-02`/`H-03` 是正（`cargo test` 計19件 PASS） |
 
 ---
 

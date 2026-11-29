@@ -311,6 +311,7 @@ fn mask_clipboard_text_now(app: AppHandle) -> Result<TextMaskResponse, String> {
 
 #[tauri::command]
 fn unmask_text_in_viewer(
+    app: AppHandle,
     state: tauri::State<'_, AppState>,
     masked_text: String,
     one_time_confirmed: bool,
@@ -318,15 +319,27 @@ fn unmask_text_in_viewer(
     if !one_time_confirmed {
         return Err("ワンタイム確認が選択されていません".to_string());
     }
-    // 物理マウス／物理キーボードの直前操作確認（LLKHF_INJECTED 偽装入力は完全拒否）
-    state.physical_guard.consume_physical_confirmation(8_000)?;
+    if let Some(win) = app.get_webview_window("main") {
+        #[cfg(windows)]
+        if let Ok(hwnd) = win.hwnd() {
+            if !os::hardening::is_window_foreground(hwnd.0 as isize) {
+                return Err("KuroNuri ウィンドウがアクティブではないためアンマスクを拒否しました".to_string());
+            }
+        }
+    }
+    // 物理クリックの直前操作確認（WM_MOUSEMOVE / LLKHF_INJECTED は完全拒否、フック未稼働時はフェイルクローズ）
+    state
+        .physical_guard
+        .consume_physical_confirmation(2_000, true)?;
 
     let mut vault = state.vault.lock().map_err(|_| "Vaultロック失敗".to_string())?;
-    vault.unmask_text(&masked_text)
+    let restored = vault.unmask_text(&masked_text)?;
+    Ok(restored.as_str().to_string())
 }
 
 #[tauri::command]
 fn copy_unmasked_with_auto_clear(
+    app: AppHandle,
     state: tauri::State<'_, AppState>,
     masked_text: String,
     one_time_confirmed: bool,
@@ -334,7 +347,17 @@ fn copy_unmasked_with_auto_clear(
     if !one_time_confirmed {
         return Err("ワンタイム確認が選択されていません".to_string());
     }
-    state.physical_guard.consume_physical_confirmation(8_000)?;
+    if let Some(win) = app.get_webview_window("main") {
+        #[cfg(windows)]
+        if let Ok(hwnd) = win.hwnd() {
+            if !os::hardening::is_window_foreground(hwnd.0 as isize) {
+                return Err("KuroNuri ウィンドウがアクティブではないためコピーを拒否しました".to_string());
+            }
+        }
+    }
+    state
+        .physical_guard
+        .consume_physical_confirmation(2_000, true)?;
 
     let auto_clear_secs = state
         .config
@@ -344,7 +367,7 @@ fn copy_unmasked_with_auto_clear(
 
     let restored = {
         let mut vault = state.vault.lock().map_err(|_| "Vaultロック失敗".to_string())?;
-        Zeroizing::new(vault.unmask_text(&masked_text)?)
+        vault.unmask_text(&masked_text)?
     };
 
     write_protected_text(&restored, &state.loop_guard, Some(auto_clear_secs))?;

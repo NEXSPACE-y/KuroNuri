@@ -4,8 +4,10 @@ use crate::core::detector_ai::{
 use crate::core::unmask_vault::UnmaskVault;
 use crate::storage::encrypted_dict::EncryptedDictionary;
 use regex::Regex;
+use std::collections::HashMap;
 use std::sync::OnceLock;
 use unicode_normalization::UnicodeNormalization;
+use zeroize::Zeroizing;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MaskError {
@@ -31,37 +33,64 @@ pub struct MaskResult {
     pub categories: Vec<String>,
 }
 
-/// NFKC正規化＋不可視制御文字除去後の文字列と、元文字列への正確なUTF-8バイト写像
+/// NFKC正規化＋不可視制御文字除去＋ダッシュ正規化後の文字列と、元文字列への正確なUTF-8バイト写像
 pub struct NormalizedMapping {
     pub normalized: String,
-    /// normalized の各バイト位置に対応する元テキスト開始バイト位置（長さ = normalized.len() + 1）
     byte_start_map: Vec<usize>,
-    /// normalized の各バイト位置に対応する元テキスト終了バイト位置（長さ = normalized.len() + 1）
     byte_end_map: Vec<usize>,
 }
 
 impl NormalizedMapping {
     pub fn build(original: &str) -> Self {
+        let chars: Vec<(usize, char)> = original.char_indices().collect();
         let mut normalized = String::with_capacity(original.len());
         let mut byte_start_map = Vec::with_capacity(original.len() + 1);
         let mut byte_end_map = Vec::with_capacity(original.len() + 1);
 
-        for (orig_start, ch) in original.char_indices() {
+        for (idx, &(orig_start, ch)) in chars.iter().enumerate() {
             let orig_end = orig_start + ch.len_utf8();
             if is_invisible_or_zero_width(ch) {
                 continue;
             }
-            for norm_ch in std::iter::once(ch).nfkc() {
+
+            // 数字に挟まれた全角長音 'ー' / 'ｰ' やマイナス記号類を ASCII '-' へ正規化（電話番号すり抜け対策）
+            let mapped_ch = if matches!(
+                ch,
+                '\u{2212}' | '\u{2010}'..='\u{2015}' | '\u{FF0D}' | '\u{FE63}'
+            ) {
+                '-'
+            } else if matches!(ch, '\u{30FC}' | '\u{FF70}') {
+                let prev_is_digit = idx > 0 && is_ascii_or_fullwidth_digit(chars[idx - 1].1);
+                let next_is_digit =
+                    idx + 1 < chars.len() && is_ascii_or_fullwidth_digit(chars[idx + 1].1);
+                if prev_is_digit && next_is_digit {
+                    '-'
+                } else {
+                    ch
+                }
+            } else {
+                ch
+            };
+
+            for norm_ch in std::iter::once(mapped_ch).nfkc() {
                 if is_invisible_or_zero_width(norm_ch) {
                     continue;
                 }
+                let norm_mapped = if matches!(
+                    norm_ch,
+                    '\u{2212}' | '\u{2010}'..='\u{2015}' | '\u{FF0D}' | '\u{FE63}'
+                ) {
+                    '-'
+                } else {
+                    norm_ch
+                };
                 let mut buf = [0u8; 4];
-                let encoded = norm_ch.encode_utf8(&mut buf);
+                let encoded = norm_mapped.encode_utf8(&mut buf);
                 for _ in encoded.as_bytes() {
                     byte_start_map.push(orig_start);
                     byte_end_map.push(orig_end);
                 }
-                normalized.push(norm_ch);
+                normalized.push(norm_mapped);
             }
         }
         byte_start_map.push(original.len());
@@ -75,7 +104,12 @@ impl NormalizedMapping {
     }
 
     /// 正規化後バイト範囲 [norm_start, norm_end) を元文字列の有効な UTF-8 境界範囲へ変換する
-    pub fn to_original_span(&self, original: &str, norm_start: usize, norm_end: usize) -> Option<(usize, usize)> {
+    pub fn to_original_span(
+        &self,
+        original: &str,
+        norm_start: usize,
+        norm_end: usize,
+    ) -> Option<(usize, usize)> {
         if norm_start >= norm_end || norm_end > self.normalized.len() {
             return None;
         }
@@ -93,7 +127,11 @@ impl NormalizedMapping {
     }
 }
 
-fn is_invisible_or_zero_width(ch: char) -> bool {
+fn is_ascii_or_fullwidth_digit(ch: char) -> bool {
+    ch.is_ascii_digit() || ('０'..='９').contains(&ch)
+}
+
+pub fn is_invisible_or_zero_width(ch: char) -> bool {
     matches!(
         ch,
         '\u{00AD}'
@@ -107,12 +145,33 @@ fn is_invisible_or_zero_width(ch: char) -> bool {
     )
 }
 
+/// 日本語文字と密着した場合でも検出できるよう、ASCII 英数字のみを単語境界とみなす
+fn is_ascii_alnum_boundary(text: &str, start: usize, end: usize) -> bool {
+    let prev_ascii_alnum = if start > 0 {
+        text[..start]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
+    } else {
+        false
+    };
+    let next_ascii_alnum = if end < text.len() {
+        text[end..]
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
+    } else {
+        false
+    };
+    !prev_ascii_alnum && !next_ascii_alnum
+}
+
 struct RegexBank {
     pem_key: Regex,
     jwt: Regex,
     api_secret: Regex,
     email: Regex,
-    ipv6: Regex,
+    ipv6_candidate: Regex,
     ipv4: Regex,
     phone: Regex,
     card_candidate: Regex,
@@ -127,30 +186,30 @@ fn regex_bank() -> &'static RegexBank {
             r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
         )
         .expect("pem regex"),
-        jwt: Regex::new(r"\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\b")
+        jwt: Regex::new(r"eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}")
             .expect("jwt regex"),
         api_secret: Regex::new(
             r"(?x)
             (?:Bearer\s+[A-Za-z0-9._~+/=-]{16,})
-            | (?:\bsk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{16,}\b)
-            | (?:\bgh[pousr]_[A-Za-z0-9]{20,}\b)
-            | (?:\bgithub_pat_[A-Za-z0-9_]{20,}\b)
-            | (?:\bAKIA[0-9A-Z]{16}\b)
-            | (?:\bAIza[0-9A-Za-z_-]{30,}\b)
+            | (?:sk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{16,})
+            | (?:gh[pousr]_[A-Za-z0-9]{20,})
+            | (?:github_pat_[A-Za-z0-9_]{20,})
+            | (?:AKIA[0-9A-Z]{16})
+            | (?:AIza[0-9A-Za-z_-]{30,})
             ",
         )
         .expect("api_secret regex"),
         email: Regex::new(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
             .expect("email regex"),
-        ipv6: Regex::new(r"\b(?:[0-9A-Fa-f]{1,4}:){2,7}[0-9A-Fa-f]{1,4}\b").expect("ipv6 regex"),
-        ipv4: Regex::new(r"\b(?:\d{1,3}\.){3}\d{1,3}\b").expect("ipv4 regex"),
+        ipv6_candidate: Regex::new(r"(?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4}")
+            .expect("ipv6 regex"),
+        ipv4: Regex::new(r"(?:\d{1,3}\.){3}\d{1,3}").expect("ipv4 regex"),
         phone: Regex::new(
-            r"(?:\+\d{1,3}[-\s]?\d{1,4}[-\s]?\d{1,4}[-\s]?\d{3,4})|(?:\b0\d{1,4}-\d{1,4}-\d{3,4}\b)|(?:\b0[5789]0\d{8}\b)|(?:\b0\d{9}\b)",
+            r"(?:\+\d{1,3}[-\s]?\d{1,4}[-\s]?\d{1,4}[-\s]?\d{3,4})|(?:0\d{1,4}-\d{1,4}-\d{3,4})|(?:0[5789]0\d{8})|(?:0\d{9})",
         )
         .expect("phone regex"),
-        card_candidate: Regex::new(r"\b(?:\d[ -]?){13,19}\b").expect("card regex"),
-        mynumber_candidate: Regex::new(r"\b(?:\d{12}|\d{4}-\d{4}-\d{4})\b")
-            .expect("mynumber regex"),
+        card_candidate: Regex::new(r"(?:\d[ -]?){13,19}").expect("card regex"),
+        mynumber_candidate: Regex::new(r"(?:\d{12}|\d{4}-\d{4}-\d{4})").expect("mynumber regex"),
     })
 }
 
@@ -180,7 +239,48 @@ fn valid_ipv4(candidate: &str) -> bool {
     parts.len() == 4 && parts.iter().all(|p| p.parse::<u8>().is_ok())
 }
 
-/// 1. 正規表現層（NFKC正規化済みテキストに対して実行）
+/// std::net に依存せず純文字列構文で IPv6（フル表記および `::` 圧縮表記）を厳密検証する
+fn valid_ipv6(candidate: &str) -> bool {
+    if candidate.len() < 3 || candidate.matches(':').count() < 2 {
+        return false;
+    }
+    let double_colon_count = candidate.matches("::").count();
+    if double_colon_count > 1 {
+        return false;
+    }
+    // `::` を含まない場合は厳密に 8 グループ必須（時刻 `12:34:56` の誤爆防止）
+    if double_colon_count == 0 {
+        let groups: Vec<&str> = candidate.split(':').collect();
+        return groups.len() == 8
+            && groups
+                .iter()
+                .all(|g| !g.is_empty() && g.len() <= 4 && g.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    // `::` を 1 つ含む場合：左右合計が 7 グループ以下（`::1` 等も有効）
+    let Some((left, right)) = candidate.split_once("::") else {
+        return false;
+    };
+    let left_groups: Vec<&str> = if left.is_empty() {
+        Vec::new()
+    } else {
+        left.split(':').collect()
+    };
+    let right_groups: Vec<&str> = if right.is_empty() {
+        Vec::new()
+    } else {
+        right.split(':').collect()
+    };
+    if left_groups.len() + right_groups.len() > 7 {
+        return false;
+    }
+    left_groups
+        .iter()
+        .chain(right_groups.iter())
+        .all(|g| !g.is_empty() && g.len() <= 4 && g.chars().all(|c| c.is_ascii_hexdigit()))
+}
+
+/// 1. 正規表現層（NFKC正規化済みテキストに対して実行・日本語密着境界対応）
 pub fn detect_regex_spans(normalized_text: &str) -> Vec<DetectedSpan> {
     let bank = regex_bank();
     let mut spans = Vec::new();
@@ -193,18 +293,22 @@ pub fn detect_regex_spans(normalized_text: &str) -> Vec<DetectedSpan> {
         });
     }
     for m in bank.jwt.find_iter(normalized_text) {
-        spans.push(DetectedSpan {
-            start: m.start(),
-            end: m.end(),
-            category: "regex_jwt",
-        });
+        if is_ascii_alnum_boundary(normalized_text, m.start(), m.end()) {
+            spans.push(DetectedSpan {
+                start: m.start(),
+                end: m.end(),
+                category: "regex_jwt",
+            });
+        }
     }
     for m in bank.api_secret.find_iter(normalized_text) {
-        spans.push(DetectedSpan {
-            start: m.start(),
-            end: m.end(),
-            category: "regex_api_secret",
-        });
+        if is_ascii_alnum_boundary(normalized_text, m.start(), m.end()) {
+            spans.push(DetectedSpan {
+                start: m.start(),
+                end: m.end(),
+                category: "regex_api_secret",
+            });
+        }
     }
     for m in bank.email.find_iter(normalized_text) {
         spans.push(DetectedSpan {
@@ -213,15 +317,17 @@ pub fn detect_regex_spans(normalized_text: &str) -> Vec<DetectedSpan> {
             category: "regex_email",
         });
     }
-    for m in bank.ipv6.find_iter(normalized_text) {
-        spans.push(DetectedSpan {
-            start: m.start(),
-            end: m.end(),
-            category: "regex_ipv6",
-        });
+    for m in bank.ipv6_candidate.find_iter(normalized_text) {
+        if is_ascii_alnum_boundary(normalized_text, m.start(), m.end()) && valid_ipv6(m.as_str()) {
+            spans.push(DetectedSpan {
+                start: m.start(),
+                end: m.end(),
+                category: "regex_ipv6",
+            });
+        }
     }
     for m in bank.ipv4.find_iter(normalized_text) {
-        if valid_ipv4(m.as_str()) {
+        if is_ascii_alnum_boundary(normalized_text, m.start(), m.end()) && valid_ipv4(m.as_str()) {
             spans.push(DetectedSpan {
                 start: m.start(),
                 end: m.end(),
@@ -230,29 +336,37 @@ pub fn detect_regex_spans(normalized_text: &str) -> Vec<DetectedSpan> {
         }
     }
     for m in bank.phone.find_iter(normalized_text) {
-        spans.push(DetectedSpan {
-            start: m.start(),
-            end: m.end(),
-            category: "regex_phone",
-        });
+        if is_ascii_alnum_boundary(normalized_text, m.start(), m.end()) {
+            spans.push(DetectedSpan {
+                start: m.start(),
+                end: m.end(),
+                category: "regex_phone",
+            });
+        }
     }
     for m in bank.card_candidate.find_iter(normalized_text) {
-        let trimmed = m.as_str().trim();
+        let trimmed = m.as_str().trim_matches(|c: char| c == ' ' || c == '-');
+        if trimmed.is_empty() {
+            continue;
+        }
         let offset = trimmed.as_ptr() as usize - normalized_text.as_ptr() as usize;
-        if luhn_valid(trimmed) {
+        let end = offset + trimmed.len();
+        if is_ascii_alnum_boundary(normalized_text, offset, end) && luhn_valid(trimmed) {
             spans.push(DetectedSpan {
                 start: offset,
-                end: offset + trimmed.len(),
+                end,
                 category: "regex_credit_card",
             });
         }
     }
     for m in bank.mynumber_candidate.find_iter(normalized_text) {
-        spans.push(DetectedSpan {
-            start: m.start(),
-            end: m.end(),
-            category: "regex_mynumber",
-        });
+        if is_ascii_alnum_boundary(normalized_text, m.start(), m.end()) {
+            spans.push(DetectedSpan {
+                start: m.start(),
+                end: m.end(),
+                category: "regex_mynumber",
+            });
+        }
     }
 
     spans
@@ -272,6 +386,14 @@ pub fn mask_text_with_detector<D: AdditiveSpanDetector>(
             masked_count: 0,
             categories: Vec::new(),
         });
+    }
+
+    // H-02是正: 前処理(NFKC/Regex/辞書)の前にサイズ上限を検証してリソース枯渇を遮断
+    if raw_text.len() > detector_cfg.max_input_bytes {
+        return Err(MaskError::AiFailClosed(DetectorError::InputTooLarge {
+            bytes: raw_text.len(),
+            limit: detector_cfg.max_input_bytes,
+        }));
     }
 
     let mapping = NormalizedMapping::build(raw_text);
@@ -322,13 +444,20 @@ pub fn mask_text_with_detector<D: AdditiveSpanDetector>(
     let mut out = String::with_capacity(raw_text.len());
     let mut cursor = 0usize;
     let mut categories = Vec::new();
+    let mut token_cache: HashMap<&str, String> = HashMap::new();
 
     for (s, e, cat) in &merged {
         out.push_str(&raw_text[cursor..*s]);
         let secret_slice = &raw_text[*s..*e];
-        let token = vault
-            .store_or_get_token(secret_slice)
-            .map_err(MaskError::VaultError)?;
+        let token = if let Some(cached) = token_cache.get(secret_slice) {
+            cached.clone()
+        } else {
+            let t = vault
+                .store_or_get_token(secret_slice)
+                .map_err(MaskError::VaultError)?;
+            token_cache.insert(secret_slice, t.clone());
+            t
+        };
         out.push_str(&token);
         if !categories.iter().any(|c| c == cat) {
             categories.push((*cat).to_string());
@@ -336,6 +465,7 @@ pub fn mask_text_with_detector<D: AdditiveSpanDetector>(
         cursor = *e;
     }
     out.push_str(&raw_text[cursor..]);
+    let _ = Zeroizing::new(token_cache.drain().map(|(_, v)| v).collect::<Vec<_>>());
 
     Ok(MaskResult {
         masked_text: out,
@@ -398,7 +528,6 @@ mod tests {
         assert!(!res.masked_text.contains(ctx_secret));
         assert!(res.masked_count >= 6);
 
-        // [KN:xxxxxx] トークン抽出と同一語(taro@example.co.jp)のトークン一致検証
         let tok_re = Regex::new(r"\[KN:[0-9a-f]{6}\]").unwrap();
         let tokens: Vec<&str> = tok_re.find_iter(&res.masked_text).map(|m| m.as_str()).collect();
         assert_eq!(
@@ -408,9 +537,26 @@ mod tests {
             res.masked_text,
             res.categories
         );
-        // 同一内容(taro@example.co.jp)を再入力した際も同じトークンが割り当てられること
         let res2 = mask_text(normal_email, &dict, &cfg, &mut vault).expect("re-mask email");
         assert_eq!(res2.masked_text, tokens[2]);
+    }
+
+    #[test]
+    fn t04_ext_catches_japanese_adjacent_secrets_unicode_minus_and_compressed_ipv6() {
+        let dict = EncryptedDictionary::new();
+        let mut vault = UnmaskVault::new(600);
+        let cfg = DetectorConfig::default();
+
+        // 日本語密着・全角マイナス(U+2212)・圧縮IPv6・通常時刻誤爆なし
+        let raw = "電話０９０\u{2212}９８７６\u{30FC}５４３２です。番号123456789012、キーsk-proj-Z9y8X7w6V5u4T3s2R1、接続2001:db8::1とIP192.168.10.25、時刻は12:34:56です。";
+        let res = mask_text(raw, &dict, &cfg, &mut vault).expect("mask adjacent");
+        assert!(!res.masked_text.contains("９８７６"));
+        assert!(!res.masked_text.contains("123456789012"));
+        assert!(!res.masked_text.contains("sk-proj-Z9y8X7w6V5u4T3s2R1"));
+        assert!(!res.masked_text.contains("2001:db8::1"));
+        assert!(!res.masked_text.contains("192.168.10.25"));
+        // 時刻 12:34:56 は誤マスクされないこと
+        assert!(res.masked_text.contains("12:34:56"));
     }
 
     #[test]
