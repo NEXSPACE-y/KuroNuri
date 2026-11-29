@@ -28,7 +28,15 @@ export interface HardeningReport {
   extension_point_disable: boolean;
   image_load_policy: boolean;
   process_dacl_hardened: boolean;
+  window_capture_excluded: boolean;
+  physical_hooks_active: boolean;
   notes: string[];
+}
+
+export interface DictStatusInfo {
+  corrupted: boolean;
+  error: string | null;
+  entry_count: number;
 }
 
 export interface VaultStatsInfo {

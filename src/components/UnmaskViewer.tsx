@@ -1,6 +1,9 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { UiMessages } from "../i18n/messages";
+
+const VIEWER_AUTO_CLEAR_SECS = 30;
 
 interface Props {
   t: UiMessages;
@@ -12,8 +15,15 @@ export default function UnmaskViewer({ t, onStatusMessage, onVaultUpdated }: Pro
   const [maskedInput, setMaskedInput] = useState("");
   const [oneTimeConfirmed, setOneTimeConfirmed] = useState(false);
   const [unmaskedText, setUnmaskedText] = useState("");
+  const [viewerCountdown, setViewerCountdown] = useState<number>(0);
   const [countdown, setCountdown] = useState<number>(0);
   const [busy, setBusy] = useState(false);
+
+  const clearViewer = useCallback(() => {
+    setUnmaskedText("");
+    setViewerCountdown(0);
+    setOneTimeConfirmed(false);
+  }, []);
 
   useEffect(() => {
     if (countdown <= 0) return;
@@ -22,6 +32,49 @@ export default function UnmaskViewer({ t, onStatusMessage, onVaultUpdated }: Pro
     }, 1000);
     return () => window.clearInterval(timer);
   }, [countdown]);
+
+  useEffect(() => {
+    if (viewerCountdown <= 0) {
+      if (unmaskedText) {
+        setUnmaskedText("");
+        setOneTimeConfirmed(false);
+      }
+      return;
+    }
+    const timer = window.setInterval(() => {
+      setViewerCountdown((c) => {
+        if (c <= 1) {
+          setUnmaskedText("");
+          setOneTimeConfirmed(false);
+          return 0;
+        }
+        return c - 1;
+      });
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [viewerCountdown, unmaskedText]);
+
+  useEffect(() => {
+    const onBlur = () => clearViewer();
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "hidden") {
+        clearViewer();
+      }
+    };
+    window.addEventListener("blur", onBlur);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    const unlistenPromise = listen<boolean>("kuronuri://window-hidden", () => {
+      clearViewer();
+    });
+    return () => {
+      window.removeEventListener("blur", onBlur);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      void unlistenPromise.then((fn) => fn());
+      setUnmaskedText("");
+      setViewerCountdown(0);
+      setOneTimeConfirmed(false);
+    };
+  }, [clearViewer]);
 
   const handleReveal = async () => {
     if (!maskedInput.trim() || !oneTimeConfirmed || busy) return;
@@ -32,10 +85,11 @@ export default function UnmaskViewer({ t, onStatusMessage, onVaultUpdated }: Pro
         oneTimeConfirmed,
       });
       setUnmaskedText(restored);
+      setViewerCountdown(VIEWER_AUTO_CLEAR_SECS);
       setOneTimeConfirmed(false);
       onVaultUpdated();
     } catch (e) {
-      setUnmaskedText("");
+      clearViewer();
       onStatusMessage(String(e), true);
     } finally {
       setBusy(false);
@@ -110,8 +164,18 @@ export default function UnmaskViewer({ t, onStatusMessage, onVaultUpdated }: Pro
 
       {unmaskedText && (
         <div className="result-card fortified-viewer">
-          <div className="result-meta">
+          <div className="result-meta result-meta-row">
             <strong>{t.unmaskViewerLabel}</strong>
+            <div className="action-row">
+              {viewerCountdown > 0 && (
+                <span className="badge-countdown">
+                  {t.unmaskViewerAutoClearCountdown}: {viewerCountdown}s
+                </span>
+              )}
+              <button className="btn btn-secondary btn-sm" onClick={clearViewer}>
+                {t.unmaskClearViewerBtn}
+              </button>
+            </div>
           </div>
           <pre className="viewer-pre">{unmaskedText}</pre>
         </div>

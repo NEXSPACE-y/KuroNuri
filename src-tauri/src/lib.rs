@@ -118,7 +118,7 @@ fn detector_cfg_from(cfg: &AppConfig) -> DetectorConfig {
     }
 }
 
-fn bring_main_window_to_front(app: &AppHandle, route: &str) {
+fn show_main_window_protected(app: &AppHandle, route: Option<&str>) {
     if let Some(win) = app.get_webview_window("main") {
         #[cfg(windows)]
         if let Ok(hwnd) = win.hwnd() {
@@ -127,8 +127,14 @@ fn bring_main_window_to_front(app: &AppHandle, route: &str) {
         let _ = win.show();
         let _ = win.unminimize();
         let _ = win.set_focus();
-        let _ = app.emit("kuronuri://navigate", route);
+        if let Some(r) = route {
+            let _ = app.emit("kuronuri://navigate", r);
+        }
     }
+}
+
+fn bring_main_window_to_front(app: &AppHandle, route: &str) {
+    show_main_window_protected(app, Some(route));
 }
 
 fn store_new_image_session(app: &AppHandle, image: RawRgbaImage, source: &str) {
@@ -788,14 +794,18 @@ pub fn run() {
                     }
                     _ => {}
                 },
+                move |app_h| {
+                    show_main_window_protected(app_h, None);
+                },
             )?;
 
             Ok(())
         })
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
-                // ×ボタン押下時は常駐を維持してトレイへ格納
+                // ×ボタン押下時は常駐を維持してトレイへ格納し、画面上の一時機密表示を消去通知
                 api.prevent_close();
+                let _ = window.app_handle().emit("kuronuri://window-hidden", true);
                 let _ = window.hide();
             }
         })

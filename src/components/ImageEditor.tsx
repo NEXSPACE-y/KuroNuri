@@ -116,17 +116,52 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
     }
   }, [preview, cropRect, rects, ocrSuggestions, dragStart, dragCurrent, mode, solidColorHex, tool]);
 
+  const releasePreviewImage = useCallback(() => {
+    if (loadedImgRef.current) {
+      loadedImgRef.current.onload = null;
+      loadedImgRef.current.src = "";
+      loadedImgRef.current = null;
+    }
+    setPreview(null);
+    setRects([]);
+    setCropRect(null);
+    setOcrSuggestions([]);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      releasePreviewImage();
+    };
+  }, [releasePreviewImage]);
+
   useEffect(() => {
     if (!preview) {
-      loadedImgRef.current = null;
+      if (loadedImgRef.current) {
+        loadedImgRef.current.onload = null;
+        loadedImgRef.current.src = "";
+        loadedImgRef.current = null;
+      }
       return;
     }
+    let cancelled = false;
     const img = new Image();
     img.onload = () => {
+      if (cancelled) {
+        img.src = "";
+        return;
+      }
       loadedImgRef.current = img;
       drawCanvas();
     };
     img.src = preview.png_data_url;
+    return () => {
+      cancelled = true;
+      img.onload = null;
+      img.src = "";
+      if (loadedImgRef.current === img) {
+        loadedImgRef.current = null;
+      }
+    };
   }, [preview, drawCanvas]);
 
   useEffect(() => {
@@ -201,14 +236,11 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
   const handleDiscard = useCallback(async () => {
     try {
       await invoke("discard_image_session");
-      setPreview(null);
-      setRects([]);
-      setCropRect(null);
-      setOcrSuggestions([]);
+      releasePreviewImage();
     } catch (e) {
       onStatusMessage(String(e), true);
     }
-  }, [onStatusMessage]);
+  }, [onStatusMessage, releasePreviewImage]);
 
   const parseHexRgba = (hex: string): [number, number, number, number] => {
     const clean = hex.replace("#", "");
@@ -232,17 +264,25 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
           block_size: config.dummy_mosaic_block_size,
         },
       });
-      setPreview(null);
-      setRects([]);
-      setCropRect(null);
-      setOcrSuggestions([]);
+      releasePreviewImage();
       onStatusMessage(t.editorCommittedMsg);
     } catch (e) {
       onStatusMessage(String(e), true);
     } finally {
       setBusy(false);
     }
-  }, [preview, busy, cropRect, rects, mode, solidColorHex, config.dummy_mosaic_block_size, onStatusMessage, t.editorCommittedMsg]);
+  }, [
+    preview,
+    busy,
+    cropRect,
+    rects,
+    mode,
+    solidColorHex,
+    config.dummy_mosaic_block_size,
+    onStatusMessage,
+    releasePreviewImage,
+    t.editorCommittedMsg,
+  ]);
 
   const handleRunOcr = async () => {
     if (!preview || busy) return;

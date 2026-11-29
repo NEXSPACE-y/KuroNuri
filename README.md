@@ -24,12 +24,13 @@
 | **Phase 5** | 最終監査＆リリースビルド | 完了 | `tests/security_audit.rs`（T-08 PASS）、単一リリースバイナリ実機起動確認済み |
 | **Phase R1** | 監査改修：コアセキュリティ・検知精度 | 完了 | `C-01`/`C-02(Rust)`/`C-03`/`H-02`/`H-03` 是正（`cargo test` 計19件 PASS） |
 | **Phase R2** | 監査改修：OS連携・OCR・クリップボード信頼性 | 完了 | `H-05`/`M-01`/`M-02`/`M-03`/`M-05` 是正（`cargo test` 計20件 PASS） |
+| **Phase R3** | 監査改修：UI自動消去・設定・CSP厳格化 | 完了 | `C-02(UI)`/`H-01`/`H-04`/`L-01`〜`L-04` 是正（`npm build` 成功・`cargo test` 計21件 PASS） |
 
 ---
 
 ## 検収テスト実測結果（T-01〜T-08）
 
-`cargo test --manifest-path src-tauri\Cargo.toml -- --nocapture` 実行結果：**20 passed / 0 failed / 0 ignored**（ライブラリ単体 19件 ＋ 統合監査 1件）
+`cargo test --manifest-path src-tauri\Cargo.toml -- --nocapture` 実行結果：**21 passed / 0 failed / 0 ignored**（ライブラリ単体 20件 ＋ 統合監査 1件）
 
 | テストID | 対象 | 検証内容と実測結果 |
 | :--- | :--- | :--- |

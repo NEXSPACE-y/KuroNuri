@@ -45,6 +45,8 @@ export interface UiMessages {
   unmaskRevealBtn: string;
   unmaskCopyBtn: string;
   unmaskViewerLabel: string;
+  unmaskClearViewerBtn: string;
+  unmaskViewerAutoClearCountdown: string;
   unmaskAutoClearCountdown: string;
   unmaskWarningBanner: string;
   // Settings & Dictionary
@@ -63,6 +65,9 @@ export interface UiMessages {
   dictPlaceholder: string;
   dictAddBtn: string;
   dictDeleteBtn: string;
+  dictCorruptBanner: string;
+  dictResetCorruptBtn: string;
+  dictResetDoneMsg: string;
   hardeningTitle: string;
   hardeningCpuCap: string;
   hardeningDacl: string;
@@ -70,6 +75,8 @@ export interface UiMessages {
   hardeningImageLoad: string;
   hardeningSignature: string;
   hardeningAcg: string;
+  hardeningWindowCapture: string;
+  hardeningPhysicalHooks: string;
   snippingModalTitle: string;
   snippingModalBody: string;
   snippingModalAck: string;
@@ -119,6 +126,8 @@ const JP: UiMessages = {
   unmaskRevealBtn: "専用ビューア内で復元表示",
   unmaskCopyBtn: "明示コピー（履歴除外＋自動消去）",
   unmaskViewerLabel: "復元結果（原則クリップボード非書き込み・画面キャプチャ不可視）",
+  unmaskClearViewerBtn: "表示を即時消去",
+  unmaskViewerAutoClearCountdown: "表示自動消去まで",
   unmaskAutoClearCountdown: "クリップボード自動消去まで",
   unmaskWarningBanner: "セキュリティ警告: ソフトウェア合成入力（SendInput等）は OS フックで即時遮断されます。",
   settingsTitle: "設定・DPAPI暗号化辞書・要塞化状態",
@@ -136,6 +145,10 @@ const JP: UiMessages = {
   dictPlaceholder: "保護したい固有名詞を入力...",
   dictAddBtn: "暗号化辞書へ追加",
   dictDeleteBtn: "削除",
+  dictCorruptBanner:
+    "暗号化辞書 (dictionary.enc) の復号または整合性検証に失敗したため、既存データの誤上書きを防ぐ目的で追加・削除を停止しています。",
+  dictResetCorruptBtn: "破損ファイルを退避して初期化",
+  dictResetDoneMsg: "破損した辞書ファイルをバックアップ退避し、空の暗号化辞書で再初期化しました。",
   hardeningTitle: "OS 要塞化・CPU上限制御ステータス",
   hardeningCpuCap: "CPU リソース 80% 上限制御",
   hardeningDacl: "プロセス DACL 強化",
@@ -143,6 +156,8 @@ const JP: UiMessages = {
   hardeningImageLoad: "イメージロード保護",
   hardeningSignature: "署名強制ポリシー",
   hardeningAcg: "動的コード生成禁止 (ACG)",
+  hardeningWindowCapture: "画面キャプチャ除外 (WDA)",
+  hardeningPhysicalHooks: "物理入力監視フック",
   snippingModalTitle: "Snipping Tool 自動保存オフのお願い",
   snippingModalBody:
     "Windows 標準 Snipping Tool 側の「スクリーンショットを自動的に保存」が ON だと、マスク前の生画像がピクチャフォルダへ自動保存されてしまいます。ゼロリーク運用を徹底するため、Snipping Tool の設定で自動保存を OFF にしてください（または自前キャプチャ Ctrl+Shift+S を推奨します）。",
@@ -193,6 +208,8 @@ const EN: UiMessages = {
   unmaskRevealBtn: "Reveal in Protected Viewer",
   unmaskCopyBtn: "Explicit Copy (No History + Auto-Clear)",
   unmaskViewerLabel: "Unmasked Output (Capture-Excluded Viewer)",
+  unmaskClearViewerBtn: "Clear Viewer Now",
+  unmaskViewerAutoClearCountdown: "Viewer auto-clear in",
   unmaskAutoClearCountdown: "Clipboard auto-clear in",
   unmaskWarningBanner: "Security Notice: Synthetic input (SendInput/keybd_event) is rejected at OS hook level.",
   settingsTitle: "Settings, DPAPI Dictionary & Hardening",
@@ -210,6 +227,10 @@ const EN: UiMessages = {
   dictPlaceholder: "Add confidential term...",
   dictAddBtn: "Add Encrypted Term",
   dictDeleteBtn: "Remove",
+  dictCorruptBanner:
+    "Encrypted dictionary (dictionary.enc) failed decryption/integrity verification. Modifications are blocked fail-closed to protect existing data.",
+  dictResetCorruptBtn: "Backup Corrupted & Reset",
+  dictResetDoneMsg: "Backed up corrupted dictionary file and re-initialized an empty encrypted dictionary.",
   hardeningTitle: "OS Hardening & CPU Cap Status",
   hardeningCpuCap: "CPU 80% Affinity Cap",
   hardeningDacl: "Process DACL Hardened",
@@ -217,6 +238,8 @@ const EN: UiMessages = {
   hardeningImageLoad: "Image Load Policy",
   hardeningSignature: "Signature Policy",
   hardeningAcg: "Dynamic Code Prohibited (ACG)",
+  hardeningWindowCapture: "Capture Excluded (WDA)",
+  hardeningPhysicalHooks: "Physical Input Hooks",
   snippingModalTitle: "Disable Snipping Tool Auto-Save",
   snippingModalBody:
     "If Windows Snipping Tool auto-save is ON, unmasked raw screenshots are written to disk automatically. Turn OFF auto-save in Snipping Tool settings, or use KuroNuri Native Capture (Ctrl+Shift+S) for zero disk exposure.",
