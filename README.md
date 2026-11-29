@@ -20,7 +20,7 @@
 | **Phase 1** | テキスト＆非言語判定AIコア | 完了 | `detector_ai.rs`, `text_masker.rs`, `encrypted_dict.rs`, `unmask_vault.rs`（`cargo test` 8件 PASS：T-04 / T-05 / T-06 含む） |
 | **Phase 2** | 画像破壊コア | 完了 | `image_redactor.rs`（`cargo test` 11件 PASS：T-01 / T-02 / T-03 含む） |
 | **Phase 3** | OS要塞化＆クリップボード基盤 | 完了 | `hardening.rs`, `clipboard.rs`, `hotkey.rs`, `capture.rs`, `tray.rs`（`cargo test` 15件 PASS：T-07 含む） |
-| **Phase 4** | Tauri v2 UI結合＆ローカルOCR | 未着手 | `ocr_detector.rs`, React UI 一式 |
+| **Phase 4** | Tauri v2 UI結合＆ローカルOCR | 完了 | `ocr_detector.rs`, `lib.rs` 統合, React UI 一式（`npm run build` 成功・`cargo test` 16件 PASS） |
 | **Phase 5** | 最終監査＆リリースビルド | 未着手 | `security_audit.rs`（T-08）, リリースバイナリ検証 |
 
 ---
