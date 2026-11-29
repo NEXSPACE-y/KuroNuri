@@ -356,14 +356,22 @@ impl EncryptedDictionary {
             if payload.version != 1 {
                 return Err(format!("未対応の辞書フォーマットバージョン: {}", payload.version));
             }
+            let mut load_err: Option<String> = None;
             for mut term in payload.terms.drain(..) {
-                dict.add_term(&term);
+                if load_err.is_none() {
+                    if let Err(err) = dict.try_add_term(&term) {
+                        load_err = Some(err);
+                    }
+                }
                 term.zeroize();
+            }
+            if let Some(err) = load_err {
+                return Err(err);
             }
         } else {
             // 旧改行フォーマットへの後方互換フォールバック
             for line in text.lines() {
-                dict.add_term(line);
+                dict.try_add_term(line)?;
             }
         }
         Ok(dict)
@@ -566,5 +574,47 @@ mod tests {
             assert_eq!(dict.try_add_term(&format!("term-{i:04}")), Ok(true));
         }
         assert!(dict.try_add_term("term-overflow").is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn r16_04_load_encrypted_fails_closed_on_oversized_or_excess_entries() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "kuronuri_dict_r16_04_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("dictionary.enc");
+
+        // 1. 256B超の単語を含む既存辞書はサイレント欠落させずフェイルクローズ
+        let oversized_term = "A".repeat(MAX_DICT_TERM_BYTES + 1);
+        let payload_over = DictPayloadV1 {
+            version: 1,
+            terms: vec![oversized_term],
+        };
+        let cipher_over =
+            dpapi_protect(&serde_json::to_vec(&payload_over).unwrap()).expect("dpapi over");
+        fs::write(&path, cipher_over).expect("write over");
+        assert!(EncryptedDictionary::load_encrypted(&path).is_err());
+
+        // 2. 2000件超の単語を含む既存辞書もフェイルクローズ
+        let excess_terms: Vec<String> = (0..=MAX_DICT_ENTRIES)
+            .map(|i| format!("excess-{i:04}"))
+            .collect();
+        let payload_excess = DictPayloadV1 {
+            version: 1,
+            terms: excess_terms,
+        };
+        let cipher_excess =
+            dpapi_protect(&serde_json::to_vec(&payload_excess).unwrap()).expect("dpapi excess");
+        fs::write(&path, cipher_excess).expect("write excess");
+        assert!(EncryptedDictionary::load_encrypted(&path).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
