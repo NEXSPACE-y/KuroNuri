@@ -312,7 +312,7 @@ fn regex_bank() -> &'static RegexBank {
             ",
         )
         .expect("api_secret regex"),
-        basic_auth: Regex::new(r"(?i:\bBasic)\s+([A-Za-z0-9+/]{8,}={0,2})")
+        basic_auth: Regex::new(r"(?i:\bBasic)\s+([A-Za-z0-9+/_-]{6,}={0,2})")
             .expect("basic_auth regex"),
         email: Regex::new(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
             .expect("email regex"),
@@ -353,53 +353,84 @@ fn luhn_valid(digits: &str) -> bool {
 
 fn valid_basic_auth_b64(token: &str) -> bool {
     let bytes = token.as_bytes();
-    if bytes.len() < 8 || bytes.len() % 4 != 0 {
+    if bytes.len() < 8 {
         return false;
     }
+    let data_bytes = if bytes.contains(&b'=') {
+        if bytes.len() % 4 != 0 {
+            return false;
+        }
+        let eq_count = if bytes.ends_with(b"==") {
+            2usize
+        } else if bytes.ends_with(b"=") {
+            1usize
+        } else {
+            return false;
+        };
+        let body = &bytes[..bytes.len() - eq_count];
+        if body.contains(&b'=') {
+            return false;
+        }
+        body
+    } else {
+        if bytes.len() % 4 == 1 {
+            return false;
+        }
+        bytes
+    };
     let val = |b: u8| -> Option<u32> {
         match b {
             b'A'..=b'Z' => Some((b - b'A') as u32),
             b'a'..=b'z' => Some((b - b'a' + 26) as u32),
             b'0'..=b'9' => Some((b - b'0' + 52) as u32),
-            b'+' => Some(62),
-            b'/' => Some(63),
+            b'+' | b'-' => Some(62),
+            b'/' | b'_' => Some(63),
             _ => None,
         }
     };
-    let mut decoded = Zeroizing::new(Vec::with_capacity((bytes.len() / 4) * 3));
-    for (ci, chunk) in bytes.chunks_exact(4).enumerate() {
-        let is_last = ci + 1 == bytes.len() / 4;
-        let pad = if is_last && chunk[2] == b'=' && chunk[3] == b'=' {
-            2
-        } else if is_last && chunk[3] == b'=' {
-            1
-        } else {
-            0
-        };
-        if chunk.contains(&b'=') && pad == 0 {
-            return false;
-        }
-        let (Some(a), Some(b)) = (val(chunk[0]), val(chunk[1])) else {
+    let mut decoded = Zeroizing::new(Vec::with_capacity(data_bytes.len().div_ceil(4) * 3));
+    let full_chunks = data_bytes.len() / 4;
+    for chunk in data_bytes[..full_chunks * 4].chunks_exact(4) {
+        let (Some(a), Some(b), Some(c), Some(d)) =
+            (val(chunk[0]), val(chunk[1]), val(chunk[2]), val(chunk[3]))
+        else {
             return false;
         };
-        let c = if pad == 2 { 0 } else { match val(chunk[2]) { Some(v) => v, None => return false } };
-        let d = if pad >= 1 { 0 } else { match val(chunk[3]) { Some(v) => v, None => return false } };
         let n = (a << 18) | (b << 12) | (c << 6) | d;
         decoded.push((n >> 16) as u8);
-        if pad < 2 {
+        decoded.push(((n >> 8) & 0xFF) as u8);
+        decoded.push((n & 0xFF) as u8);
+    }
+    let rem = &data_bytes[full_chunks * 4..];
+    match rem.len() {
+        0 => {}
+        2 => {
+            let (Some(a), Some(b)) = (val(rem[0]), val(rem[1])) else {
+                return false;
+            };
+            let n = (a << 18) | (b << 12);
+            decoded.push((n >> 16) as u8);
+        }
+        3 => {
+            let (Some(a), Some(b), Some(c)) = (val(rem[0]), val(rem[1]), val(rem[2])) else {
+                return false;
+            };
+            let n = (a << 18) | (b << 12) | (c << 6);
+            decoded.push((n >> 16) as u8);
             decoded.push(((n >> 8) & 0xFF) as u8);
         }
-        if pad == 0 {
-            decoded.push((n & 0xFF) as u8);
-        }
+        _ => return false,
     }
     let Ok(text) = std::str::from_utf8(&decoded) else {
         return false;
     };
+    if text.chars().any(|c| c.is_control()) {
+        return false;
+    }
     let Some((user, pass)) = text.split_once(':') else {
         return false;
     };
-    !user.is_empty() && !pass.is_empty()
+    !user.is_empty() || !pass.is_empty()
 }
 
 fn valid_phone(candidate: &str) -> bool {
@@ -959,5 +990,45 @@ mod tests {
         let prose = "Basic authentication and Basic configuration";
         let res_prose = mask_text(prose, &dict, &cfg, &mut vault).expect("r16_18 prose");
         assert_eq!(res_prose.masked_count, 0, "False positive: {}", res_prose.masked_text);
+    }
+
+    #[test]
+    fn r16_18_handles_8char_padded_single_sided_and_unpadded_basic_auth() {
+        let cases = [
+            ("Authorization: Basic dTpwdw==", "dTpwdw=="),
+            ("Authorization: Basic YTpiY2Q=", "YTpiY2Q="),
+            (
+                "Authorization: Basic c2tfbGl2ZV8xMjM0NTY3ODkwOg==",
+                "c2tfbGl2ZV8xMjM0NTY3ODkwOg==",
+            ),
+            (
+                "Authorization: Basic OnBlcnNvbmFsX2FjY2Vzc190b2tlbg==",
+                "OnBlcnNvbmFsX2FjY2Vzc190b2tlbg==",
+            ),
+            (
+                "Authorization: Basic c2tfbGl2ZV8xMjM0NTY3ODkwOg",
+                "c2tfbGl2ZV8xMjM0NTY3ODkwOg",
+            ),
+            (
+                "Authorization: Basic YWJjPj8_Ol9f",
+                "YWJjPj8_Ol9f",
+            ),
+        ];
+        for (input, token) in cases {
+            let spans = detect_regex_spans(input);
+            assert!(
+                spans
+                    .iter()
+                    .any(|s| s.category == "regex_api_secret" && input[s.start..s.end].contains(token)),
+                "Basic auth missed for {input}: {spans:?}"
+            );
+        }
+
+        let safe_words = "Basic authentication Basic configuration Basic authorization Basic credentials Basic information";
+        let safe_spans = detect_regex_spans(safe_words);
+        assert!(
+            safe_spans.is_empty(),
+            "Basic English phrase false positive: {safe_spans:?}"
+        );
     }
 }
