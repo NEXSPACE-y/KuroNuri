@@ -321,7 +321,8 @@ fn get_hardening_report(state: tauri::State<'_, AppState>) -> Result<HardeningRe
 
 #[tauri::command]
 fn get_vault_stats(state: tauri::State<'_, AppState>) -> Result<VaultStatsInfo, String> {
-    let vault = state.vault.lock().map_err(|_| "Vaultロック失敗".to_string())?;
+    let mut vault = state.vault.lock().map_err(|_| "Vaultロック失敗".to_string())?;
+    vault.purge_if_expired();
     let s: VaultStats = vault.stats();
     Ok(VaultStatsInfo {
         entry_count: s.entry_count,

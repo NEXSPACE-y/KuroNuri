@@ -261,6 +261,11 @@ impl UnmaskVault {
         out
     }
 
+    /// TTL 満了時に格納スロットを物理ゼロクリア・解放する（定期統計取得等から呼び出し可能）
+    pub fn purge_if_expired(&mut self) -> bool {
+        self.purge_if_expired_at(Instant::now())
+    }
+
     fn purge_if_expired_at(&mut self, now: Instant) -> bool {
         if now.duration_since(self.last_activity) >= self.ttl {
             if !self.token_to_slot.is_empty() {
@@ -432,6 +437,14 @@ mod tests {
         assert_eq!(vault.stats().entry_count, 0);
         assert_eq!(vault.stats().virtual_locked_count, 0);
         assert!(vault.stats().wiped_generation >= 1);
+
+        // 再格納 → unmask を呼ばずとも purge_if_expired_at のみで TTL 満了時に物理解放されること
+        let _tok_ttl = vault.store_or_get_token("AutoPurgeSecret!456").expect("store ttl");
+        let gen_before = vault.stats().wiped_generation;
+        assert!(vault.purge_if_expired_at(Instant::now() + Duration::from_secs(601)));
+        assert_eq!(vault.stats().entry_count, 0);
+        assert_eq!(vault.stats().virtual_locked_count, 0);
+        assert!(vault.stats().wiped_generation > gen_before);
 
         // 再格納 → 手動クリア後の復元不能とゼロクリア確認
         let tok3 = vault.store_or_get_token("AnotherSecret!123").expect("re-store");

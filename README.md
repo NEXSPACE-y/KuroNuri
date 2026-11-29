@@ -12,7 +12,7 @@
 
 ---
 
-## 進捗状況（Phase 0〜Phase 5 ＋ 外部監査改修 Phase R1〜R5 全完了）
+## 進捗状況（Phase 0〜Phase 5 ＋ 外部監査改修 Phase R1〜R6 全完了）
 
 | Phase | 内容 | 状態 | 主な成果物・実測検証 |
 | :--- | :--- | :--- | :--- |
@@ -27,12 +27,13 @@
 | **Phase R3** | 監査改修：UI自動消去・設定・CSP厳格化 | 完了 | `C-02(UI)`/`H-01`/`H-04`/`L-01`〜`L-04` 是正（`npm build` 成功・`cargo test` 計21件 PASS） |
 | **Phase R4** | 監査改修：T-08拡張・自己診断・本番検証 | 完了 | `M-04`・`--self-check-hardening`・実機確認（`cargo test` 計22件 PASS） |
 | **Phase R5** | 監査改修：残ギャップ完全補完・全17項目100%整合 | 完了 | `H-04`/`M-04`/`C-02(UI)`/`M-05`/`H-01`/`L-01`/`L-02` 補完（`cargo test` 計22件 PASS・本番ビルド実測完了） |
+| **Phase R6** | 実運用競合解消・TTL自動解放・ビューア60秒化 | 完了 | ホットキー同期再登録・Vault TTL自動ゼロクリア・`UnmaskViewer` 純粋状態更新/60秒化（`cargo test` 計23件 PASS） |
 
 ---
 
 ## 検収テスト実測結果（T-01〜T-08）
 
-`cargo test --manifest-path src-tauri\Cargo.toml -- --nocapture` 実行結果：**22 passed / 0 failed / 0 ignored**（ライブラリ単体 20件 ＋ 統合監査 2件）
+`cargo test --manifest-path src-tauri\Cargo.toml -- --nocapture` 実行結果：**23 passed / 0 failed / 0 ignored**（ライブラリ単体 21件 ＋ 統合監査 2件）
 
 | テストID | 対象 | 検証内容と実測結果 |
 | :--- | :--- | :--- |
@@ -92,6 +93,6 @@ $env:UV_THREADPOOL_SIZE = "4"
 npx.cmd tauri build --no-bundle
 ```
 
-* 生成バイナリ実測：`src-tauri\target\release\kuronuri.exe`（`6,802,432 bytes`）
+* 生成バイナリ実測：`src-tauri\target\release\kuronuri.exe`（`6,805,504 bytes`）
 * 要塞化自己診断（`--self-check-hardening`）：`cpu_affinity_applied: true`（`4/6 cores`）、`dynamic_code_acg: true`、`signature_policy: true`、`extension_point_disable: true`、`image_load_policy: true`、`process_dacl_hardened: true`（終了コード `0`）
 * 実機起動確認：起動後 10秒間の生存確認（`HasExited = False`）およびプロセスアフィニティ `15`（`0x0F`：6コア中4コア = 66.7%）を確認済み。

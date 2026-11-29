@@ -1,5 +1,5 @@
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 #[cfg(windows)]
 use windows::Win32::{
@@ -9,8 +9,8 @@ use windows::Win32::{
         RegisterHotKey, UnregisterHotKey,
     },
     UI::WindowsAndMessaging::{
-        DispatchMessageW, GetMessageW, MSG, PostThreadMessageW, TranslateMessage, WM_HOTKEY,
-        WM_QUIT,
+        DispatchMessageW, GetMessageW, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW,
+        TranslateMessage, WM_HOTKEY, WM_QUIT,
     },
 };
 
@@ -84,19 +84,35 @@ fn parse_vk(key: &str) -> Result<u32, String> {
 
 pub struct HotkeyHandle {
     stop_flag: Arc<AtomicBool>,
+    registered_count: Arc<AtomicUsize>,
     #[cfg(windows)]
     thread_id: Arc<std::sync::atomic::AtomicU32>,
+    #[cfg(windows)]
+    join_handle: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 impl HotkeyHandle {
+    pub fn registered_count(&self) -> usize {
+        self.registered_count.load(Ordering::SeqCst)
+    }
+
     pub fn stop(&self) {
         self.stop_flag.store(true, Ordering::SeqCst);
         #[cfg(windows)]
         {
             let tid = self.thread_id.load(Ordering::SeqCst);
             if tid != 0 {
-                unsafe {
-                    let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
+                for _ in 0..10 {
+                    let posted = unsafe { PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0)) };
+                    if posted.is_ok() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            }
+            if let Ok(mut slot) = self.join_handle.lock() {
+                if let Some(jh) = slot.take() {
+                    let _ = jh.join();
                 }
             }
         }
@@ -113,6 +129,7 @@ where
     F: Fn(HotkeyAction) + Send + Sync + 'static,
 {
     let stop_flag = Arc::new(AtomicBool::new(false));
+    let registered_count = Arc::new(AtomicUsize::new(0));
     #[cfg(windows)]
     let thread_id = Arc::new(std::sync::atomic::AtomicU32::new(0));
 
@@ -121,13 +138,18 @@ where
     let parsed_unmask = parse_hotkey_spec(unmask_spec).ok();
 
     #[cfg(windows)]
-    {
+    let join_handle = {
         let stop = stop_flag.clone();
         let tid_slot = thread_id.clone();
-        std::thread::Builder::new()
+        let reg_count_slot = registered_count.clone();
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let jh = std::thread::Builder::new()
             .name("kuronuri-hotkeys".to_string())
             .spawn(move || unsafe {
                 let tid = windows::Win32::System::Threading::GetCurrentThreadId();
+                // メッセージキューを事前に生成してから tid を公開し、WM_QUIT 取りこぼしを防止
+                let mut msg = MSG::default();
+                let _ = PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_NOREMOVE);
                 tid_slot.store(tid, Ordering::SeqCst);
 
                 let register = |id: i32, p: Option<ParsedHotkey>| -> bool {
@@ -148,8 +170,10 @@ where
                 let r1 = register(HotkeyAction::NativeCapture as i32, parsed_capture);
                 let r2 = register(HotkeyAction::MaskClipboardText as i32, parsed_mask);
                 let r3 = register(HotkeyAction::OpenUnmaskViewer as i32, parsed_unmask);
+                let count = (r1 as usize) + (r2 as usize) + (r3 as usize);
+                reg_count_slot.store(count, Ordering::SeqCst);
+                let _ = ready_tx.send(());
 
-                let mut msg = MSG::default();
                 while !stop.load(Ordering::SeqCst)
                     && GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool()
                 {
@@ -179,7 +203,11 @@ where
                 }
             })
             .ok();
-    }
+        if jh.is_some() {
+            let _ = ready_rx.recv_timeout(std::time::Duration::from_millis(500));
+        }
+        Mutex::new(jh)
+    };
 
     #[cfg(not(windows))]
     {
@@ -188,8 +216,11 @@ where
 
     HotkeyHandle {
         stop_flag,
+        registered_count,
         #[cfg(windows)]
         thread_id,
+        #[cfg(windows)]
+        join_handle,
     }
 }
 
@@ -203,5 +234,28 @@ mod tests {
         assert_eq!(hk.vk, b'S' as u32);
         assert_eq!(hk.modifiers, 0x0002 | 0x0004 | 0x4000);
         assert!(parse_hotkey_spec("Ctrl+").is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn hotkey_stop_waits_for_unregister_and_allows_immediate_reregister() {
+        let h1 = start_global_hotkeys(
+            "Ctrl+Alt+Shift+F19",
+            "Ctrl+Alt+Shift+F20",
+            "Ctrl+Alt+Shift+F21",
+            |_| {},
+        );
+        assert_eq!(h1.registered_count(), 3);
+        h1.stop();
+
+        // stop() の完了後に同一キーで即座に再登録しても UnregisterHotKey 済みで全件成功すること
+        let h2 = start_global_hotkeys(
+            "Ctrl+Alt+Shift+F19",
+            "Ctrl+Alt+Shift+F20",
+            "Ctrl+Alt+Shift+F21",
+            |_| {},
+        );
+        assert_eq!(h2.registered_count(), 3);
+        h2.stop();
     }
 }
