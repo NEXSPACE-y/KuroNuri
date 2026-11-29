@@ -1,17 +1,26 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { UiMessages } from "../i18n/messages";
+import { VaultStatsInfo } from "../types";
 
 const VIEWER_AUTO_CLEAR_SECS = 30;
 
 interface Props {
   t: UiMessages;
+  vaultStats: VaultStatsInfo | null;
+  vaultClearSeq: number;
   onStatusMessage: (msg: string, isError?: boolean) => void;
   onVaultUpdated: () => void;
 }
 
-export default function UnmaskViewer({ t, onStatusMessage, onVaultUpdated }: Props) {
+export default function UnmaskViewer({
+  t,
+  vaultStats,
+  vaultClearSeq,
+  onStatusMessage,
+  onVaultUpdated,
+}: Props) {
   const [maskedInput, setMaskedInput] = useState("");
   const [oneTimeConfirmed, setOneTimeConfirmed] = useState(false);
   const [unmaskedText, setUnmaskedText] = useState("");
@@ -19,28 +28,29 @@ export default function UnmaskViewer({ t, onStatusMessage, onVaultUpdated }: Pro
   const [countdown, setCountdown] = useState<number>(0);
   const [busy, setBusy] = useState(false);
 
+  const lastWipedGenRef = useRef<number | null>(null);
+  const prevClearSeqRef = useRef<number>(vaultClearSeq);
+  const hasUnmaskedRef = useRef<boolean>(false);
+  hasUnmaskedRef.current = Boolean(unmaskedText);
+
   const clearViewer = useCallback(() => {
     setUnmaskedText("");
     setViewerCountdown(0);
     setOneTimeConfirmed(false);
   }, []);
 
+  const hasClipCountdown = countdown > 0;
   useEffect(() => {
-    if (countdown <= 0) return;
+    if (!hasClipCountdown) return;
     const timer = window.setInterval(() => {
       setCountdown((c) => Math.max(0, c - 1));
     }, 1000);
     return () => window.clearInterval(timer);
-  }, [countdown]);
+  }, [hasClipCountdown]);
 
+  const hasViewerCountdown = viewerCountdown > 0;
   useEffect(() => {
-    if (viewerCountdown <= 0) {
-      if (unmaskedText) {
-        setUnmaskedText("");
-        setOneTimeConfirmed(false);
-      }
-      return;
-    }
+    if (!hasViewerCountdown) return;
     const timer = window.setInterval(() => {
       setViewerCountdown((c) => {
         if (c <= 1) {
@@ -52,7 +62,31 @@ export default function UnmaskViewer({ t, onStatusMessage, onVaultUpdated }: Pro
       });
     }, 1000);
     return () => window.clearInterval(timer);
-  }, [viewerCountdown, unmaskedText]);
+  }, [hasViewerCountdown]);
+
+  // Vault 即時消去ボタン・バックエンドクリア通知・TTL 満了時に表示平文を連動消去 (C-02 UI)
+  useEffect(() => {
+    if (vaultClearSeq !== prevClearSeqRef.current) {
+      prevClearSeqRef.current = vaultClearSeq;
+      clearViewer();
+    }
+  }, [vaultClearSeq, clearViewer]);
+
+  useEffect(() => {
+    if (!vaultStats) return;
+    const wipedIncreased =
+      lastWipedGenRef.current !== null &&
+      vaultStats.wiped_generation > lastWipedGenRef.current;
+    lastWipedGenRef.current = vaultStats.wiped_generation;
+
+    if (
+      wipedIncreased ||
+      (hasUnmaskedRef.current &&
+        (vaultStats.entry_count === 0 || vaultStats.remaining_ttl_secs === 0))
+    ) {
+      clearViewer();
+    }
+  }, [vaultStats, clearViewer]);
 
   useEffect(() => {
     const onBlur = () => clearViewer();
@@ -63,13 +97,17 @@ export default function UnmaskViewer({ t, onStatusMessage, onVaultUpdated }: Pro
     };
     window.addEventListener("blur", onBlur);
     document.addEventListener("visibilitychange", onVisibilityChange);
-    const unlistenPromise = listen<boolean>("kuronuri://window-hidden", () => {
+    const unlistenHidden = listen<boolean>("kuronuri://window-hidden", () => {
+      clearViewer();
+    });
+    const unlistenVaultCleared = listen<boolean>("kuronuri://vault-cleared", () => {
       clearViewer();
     });
     return () => {
       window.removeEventListener("blur", onBlur);
       document.removeEventListener("visibilitychange", onVisibilityChange);
-      void unlistenPromise.then((fn) => fn());
+      void unlistenHidden.then((fn) => fn());
+      void unlistenVaultCleared.then((fn) => fn());
       setUnmaskedText("");
       setViewerCountdown(0);
       setOneTimeConfirmed(false);

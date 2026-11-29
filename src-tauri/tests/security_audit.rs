@@ -126,9 +126,10 @@ fn t08_security_audit_passes_all_static_checks() {
         );
     }
 
-    // 3. Cargo.lock 検査:
-    //    Tauri v2 本体 (Android/iOS条件付き依存) による reqwest/hyper 以外の全禁止クレートは Cargo.lock 全体で 0件、
-    //    かつ kuronuri 自体の直接依存にも一切存在しないこと
+    // 3. Cargo.lock 直接構造解析:
+    //    (a) reqwest/hyper 以外の全禁止クレートは Cargo.lock 全体で 0件
+    //    (b) Cargo.lock の name = "kuronuri" パッケージの dependencies に禁止クレートが 0件
+    //    (c) Cargo.lock 内で reqwest を参照するパッケージは "tauri" のみ
     for crate_name in forbidden_crates {
         if matches!(crate_name, "reqwest" | "hyper") {
             continue;
@@ -139,6 +140,53 @@ fn t08_security_audit_passes_all_static_checks() {
             "Cargo.lock に禁止クレート '{crate_name}' が含まれています"
         );
     }
+
+    let lock_toml: toml::Value = toml::from_str(&cargo_lock).expect("parse Cargo.lock as TOML");
+    let lock_packages = lock_toml
+        .get("package")
+        .and_then(|v| v.as_array())
+        .expect("Cargo.lock package array");
+    let mut found_kuronuri_pkg = false;
+    let mut reqwest_dependents: Vec<String> = Vec::new();
+    for pkg in lock_packages {
+        let Some(pkg_name) = pkg.get("name").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let deps = pkg
+            .get("dependencies")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        if pkg_name == "kuronuri" {
+            found_kuronuri_pkg = true;
+            for dep_val in &deps {
+                if let Some(dep_str) = dep_val.as_str() {
+                    let dep_name = dep_str.split_whitespace().next().unwrap_or(dep_str);
+                    assert!(
+                        !forbidden_crates.contains(&dep_name),
+                        "Cargo.lock の kuronuri 直接依存に禁止クレート '{dep_name}' が含まれています"
+                    );
+                }
+            }
+        }
+        for dep_val in &deps {
+            if let Some(dep_str) = dep_val.as_str() {
+                let dep_name = dep_str.split_whitespace().next().unwrap_or(dep_str);
+                if dep_name == "reqwest" {
+                    reqwest_dependents.push(pkg_name.to_string());
+                }
+            }
+        }
+    }
+    assert!(
+        found_kuronuri_pkg,
+        "Cargo.lock に name = \"kuronuri\" ブロックが見つかりません"
+    );
+    assert!(
+        !reqwest_dependents.is_empty() && reqwest_dependents.iter().all(|n| n == "tauri"),
+        "Cargo.lock で reqwest を参照しているパッケージが tauri 以外に含まれています: {:?}",
+        reqwest_dependents
+    );
 
     // 4. 全ソースコード（Rust + TS）に TODO / FIXME / unimplemented! / todo! が 0件であること
     let mut source_files = Vec::new();
@@ -263,6 +311,77 @@ fn t08_security_audit_passes_all_static_checks() {
         dict_src.contains("MoveFileExW") || dict_src.contains("atomic_replace_file"),
         "encrypted_dict.rs にアトミック置換保存が実装されていません"
     );
+
+    // 10. Rust ソース全体の通信 API・外部コマンド呼び出し・ブラー画像処理の完全禁止 (M-04)
+    let mut rust_files = Vec::new();
+    collect_files(&manifest_dir.join("src"), &["rs"], &mut rust_files);
+    assert!(!rust_files.is_empty(), "Rust ソースファイルが走査されていません");
+    for path in &rust_files {
+        let content = fs::read_to_string(path).expect("read rust source");
+        for (line_idx, raw_line) in content.lines().enumerate() {
+            let trimmed = raw_line.trim_start();
+            if trimmed.starts_with("//") {
+                continue;
+            }
+            for forbidden_rust in [
+                "std::net::",
+                "TcpStream",
+                "UdpSocket",
+                "TcpListener",
+                "std::process::Command",
+            ] {
+                assert!(
+                    !trimmed.contains(forbidden_rust),
+                    "禁止 Rust API '{forbidden_rust}' が {}:{} に存在します",
+                    path.display(),
+                    line_idx + 1
+                );
+            }
+            let lower = trimmed.to_ascii_lowercase();
+            for forbidden_blur in ["blur", "gaussian"] {
+                assert!(
+                    !lower.contains(forbidden_blur),
+                    "禁止画像処理キーワード '{forbidden_blur}' が {}:{} に存在します",
+                    path.display(),
+                    line_idx + 1
+                );
+            }
+        }
+    }
+
+    // 11. TS/TSX/CSS ソースの通信 API（fetch / XMLHttpRequest / WebSocket）およびブラー描画禁止 (M-04)
+    let mut web_files = Vec::new();
+    collect_files(&repo_root.join("src"), &["ts", "tsx", "css"], &mut web_files);
+    assert!(!web_files.is_empty(), "Web ソースファイルが走査されていません");
+    for path in &web_files {
+        let content = fs::read_to_string(path).expect("read web source");
+        let is_css = path.extension().and_then(|e| e.to_str()) == Some("css");
+        for (line_idx, raw_line) in content.lines().enumerate() {
+            let trimmed = raw_line.trim_start();
+            if trimmed.starts_with("//") || trimmed.starts_with("/*") || trimmed.starts_with('*') {
+                continue;
+            }
+            if !is_css {
+                for forbidden_net in ["fetch(", "XMLHttpRequest", "WebSocket"] {
+                    assert!(
+                        !trimmed.contains(forbidden_net),
+                        "禁止 Web 通信 API '{forbidden_net}' が {}:{} に存在します",
+                        path.display(),
+                        line_idx + 1
+                    );
+                }
+            }
+            let lower = trimmed.to_ascii_lowercase();
+            for forbidden_blur in ["blur(", "gaussian", "ctx.filter"] {
+                assert!(
+                    !lower.contains(forbidden_blur),
+                    "禁止画像処理パターン '{forbidden_blur}' が {}:{} に存在します",
+                    path.display(),
+                    line_idx + 1
+                );
+            }
+        }
+    }
 }
 
 #[test]

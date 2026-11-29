@@ -16,10 +16,20 @@ interface Props {
   onStatusMessage: (msg: string, isError?: boolean) => void;
 }
 
+function rgbaToHex(rgba: [number, number, number, number]): string {
+  const toHex = (n: number) =>
+    Math.max(0, Math.min(255, Math.round(n)))
+      .toString(16)
+      .padStart(2, "0");
+  return `#${toHex(rgba[0])}${toHex(rgba[1])}${toHex(rgba[2])}`;
+}
+
 export default function ImageEditor({ t, config, onStatusMessage }: Props) {
   const [preview, setPreview] = useState<ImagePreviewResponse | null>(null);
   const [mode, setMode] = useState<ImageMaskMode>(config.default_image_mask_mode);
-  const [solidColorHex, setSolidColorHex] = useState<string>("#000000");
+  const [solidColorHex, setSolidColorHex] = useState<string>(() =>
+    rgbaToHex(config.solid_fill_rgba)
+  );
   const [tool, setTool] = useState<"redact" | "crop">("redact");
   const [cropRect, setCropRect] = useState<RedactRect | null>(null);
   const [rects, setRects] = useState<RedactRect[]>([]);
@@ -46,6 +56,10 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
   useEffect(() => {
     setMode(config.default_image_mask_mode);
   }, [config.default_image_mask_mode]);
+
+  useEffect(() => {
+    setSolidColorHex(rgbaToHex(config.solid_fill_rgba));
+  }, [config.solid_fill_rgba]);
 
   useEffect(() => {
     void loadActivePreview();
@@ -373,7 +387,14 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
               {t.editorToolCrop}
             </button>
             {cropRect && (
-              <button className="btn btn-secondary" onClick={() => setCropRect(null)}>
+              <button
+                className="btn btn-secondary"
+                onClick={() => {
+                  setCropRect(null);
+                  setRects([]);
+                  setOcrSuggestions([]);
+                }}
+              >
                 {t.editorResetCrop}
               </button>
             )}
