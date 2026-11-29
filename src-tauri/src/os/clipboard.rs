@@ -1,7 +1,7 @@
 use crate::core::image_redactor::RawRgbaImage;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
 #[cfg(windows)]
@@ -28,17 +28,59 @@ const CF_UNICODETEXT_FMT: u32 = 13;
 const MAX_CLIPBOARD_TEXT_BYTES: usize = 40 * 1024 * 1024;
 const MAX_CLIPBOARD_IMAGE_BYTES: usize = 128 * 1024 * 1024;
 
+#[derive(Clone, Copy)]
+struct PendingAutoClear {
+    expected_seq: u32,
+    deadline: Instant,
+    generation: u64,
+}
+
+#[derive(Default)]
+struct AutoClearState {
+    generation: u64,
+    pending: Option<PendingAutoClear>,
+    shutdown: bool,
+    last_error: Option<String>,
+}
+
+struct AutoClearInner {
+    state: Mutex<AutoClearState>,
+    cv: Condvar,
+}
+
 /// 自アプリ書き込み時の WM_CLIPBOARDUPDATE 無限ループを完全に遮断するガード
 pub struct ClipboardLoopGuard {
     active_writes: AtomicUsize,
     last_self_sequence: AtomicU32,
     pending_auto_clear_seq: AtomicU32,
     write_mutex: Mutex<()>,
+    auto_clear: Arc<AutoClearInner>,
+    auto_clear_worker: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 impl Default for ClipboardLoopGuard {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl Drop for ClipboardLoopGuard {
+    fn drop(&mut self) {
+        {
+            let mut st = self
+                .auto_clear
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            st.shutdown = true;
+            st.pending = None;
+        }
+        self.auto_clear.cv.notify_all();
+        if let Ok(mut slot) = self.auto_clear_worker.lock() {
+            if let Some(jh) = slot.take() {
+                let _ = jh.join();
+            }
+        }
     }
 }
 
@@ -49,6 +91,11 @@ impl ClipboardLoopGuard {
             last_self_sequence: AtomicU32::new(0),
             pending_auto_clear_seq: AtomicU32::new(0),
             write_mutex: Mutex::new(()),
+            auto_clear: Arc::new(AutoClearInner {
+                state: Mutex::new(AutoClearState::default()),
+                cv: Condvar::new(),
+            }),
+            auto_clear_worker: Mutex::new(None),
         }
     }
 
@@ -96,25 +143,105 @@ impl ClipboardLoopGuard {
         );
     }
 
-    pub fn clear_pending_if_still_active(&self) {
-        let target_seq = self.pending_auto_clear_seq.swap(0, Ordering::SeqCst);
-        if target_seq != 0 {
-            #[cfg(windows)]
-            unsafe {
-                let _lock = self.write_mutex.lock().unwrap_or_else(|e| e.into_inner());
-                if GetClipboardSequenceNumber() == target_seq && open_clipboard_with_retry().is_ok()
+    /// 単一の自動消去ワーカーへ新世代の消去予約を通知する（旧世代の予約は即キャンセル）
+    pub fn schedule_auto_clear(self: &Arc<Self>, expected_seq: u32, secs: u64) {
+        let deadline = Instant::now() + Duration::from_secs(secs.max(1));
+        {
+            let mut st = self
+                .auto_clear
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            st.generation = st.generation.saturating_add(1);
+            let generation = st.generation;
+            st.pending = Some(PendingAutoClear {
+                expected_seq,
+                deadline,
+                generation,
+            });
+            st.last_error = None;
+        }
+        self.set_pending_auto_clear_seq(expected_seq);
+        self.auto_clear.cv.notify_all();
+
+        #[cfg(windows)]
+        {
+            let mut slot = self
+                .auto_clear_worker
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if slot.is_none() {
+                let inner = self.auto_clear.clone();
+                let guard_weak = Arc::downgrade(self);
+                match std::thread::Builder::new()
+                    .name("kuronuri-clip-clear".to_string())
+                    .spawn(move || run_auto_clear_worker(inner, guard_weak))
                 {
-                    if GetClipboardSequenceNumber() == target_seq {
-                        self.begin_self_write();
-                        let _ = EmptyClipboard();
-                        let seq = GetClipboardSequenceNumber();
-                        let _ = CloseClipboard();
-                        self.end_self_write(seq);
-                    } else {
-                        let _ = CloseClipboard();
+                    Ok(jh) => {
+                        *slot = Some(jh);
+                    }
+                    Err(e) => {
+                        let mut st = self
+                            .auto_clear
+                            .state
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        st.last_error = Some(format!(
+                            "クリップボード自動消去ワーカーの起動に失敗しました: {e}"
+                        ));
                     }
                 }
             }
+        }
+    }
+
+    fn clear_pending_with<F>(&self, mut try_clear: F) -> Result<bool, String>
+    where
+        F: FnMut(u32) -> Result<bool, String>,
+    {
+        let target_seq = self.pending_auto_clear_seq.load(Ordering::SeqCst);
+        if target_seq == 0 {
+            return Ok(false);
+        }
+        match try_clear(target_seq) {
+            Ok(cleared) => {
+                self.clear_pending_seq_if_matches(target_seq);
+                let mut st = self
+                    .auto_clear
+                    .state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if st.pending.is_some_and(|p| p.expected_seq == target_seq) {
+                    st.pending = None;
+                }
+                st.last_error = None;
+                Ok(cleared)
+            }
+            Err(err) => {
+                let mut st = self
+                    .auto_clear
+                    .state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                st.last_error = Some(err.clone());
+                Err(err)
+            }
+        }
+    }
+
+    pub fn clear_pending_if_still_active(&self) {
+        if let Err(_recorded) = self.clear_pending_with(|target_seq| {
+            #[cfg(windows)]
+            {
+                unsafe { try_clear_clipboard_seq(self, target_seq) }
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = target_seq;
+                Ok(false)
+            }
+        }) {
+            // 失敗理由を auto_clear.state.last_error に記録し、pending_auto_clear_seq は保持する
         }
     }
 }
@@ -219,8 +346,7 @@ pub fn write_protected_text(
             Ok(seq) => {
                 guard.end_self_write(seq);
                 if let Some(secs) = auto_clear_secs {
-                    guard.set_pending_auto_clear_seq(seq);
-                    schedule_clipboard_auto_clear(guard.clone(), seq, secs);
+                    guard.schedule_auto_clear(seq, secs);
                 }
                 Ok(())
             }
@@ -298,29 +424,108 @@ pub fn write_clean_image(
 }
 
 #[cfg(windows)]
-fn schedule_clipboard_auto_clear(guard: Arc<ClipboardLoopGuard>, expected_seq: u32, secs: u64) {
-    std::thread::Builder::new()
-        .name("kuronuri-clip-clear".to_string())
-        .spawn(move || {
-            std::thread::sleep(Duration::from_secs(secs.max(1)));
-            unsafe {
-                let _lock = guard.write_mutex.lock().unwrap_or_else(|e| e.into_inner());
-                if GetClipboardSequenceNumber() == expected_seq && open_clipboard_with_retry().is_ok()
-                {
-                    if GetClipboardSequenceNumber() == expected_seq {
-                        guard.begin_self_write();
-                        let _ = EmptyClipboard();
-                        let seq = GetClipboardSequenceNumber();
-                        let _ = CloseClipboard();
-                        guard.end_self_write(seq);
-                    } else {
-                        let _ = CloseClipboard();
+unsafe fn try_clear_clipboard_seq(
+    guard: &ClipboardLoopGuard,
+    expected_seq: u32,
+) -> Result<bool, String> {
+    if GetClipboardSequenceNumber() != expected_seq {
+        return Ok(false);
+    }
+    let _lock = guard.write_mutex.lock().unwrap_or_else(|e| e.into_inner());
+    if GetClipboardSequenceNumber() != expected_seq {
+        return Ok(false);
+    }
+    open_clipboard_with_retry()?;
+    if GetClipboardSequenceNumber() == expected_seq {
+        guard.begin_self_write();
+        let empty_res = EmptyClipboard();
+        let seq = GetClipboardSequenceNumber();
+        let _ = CloseClipboard();
+        guard.end_self_write(seq);
+        empty_res.map_err(|e| format!("クリップボード自動消去(EmptyClipboard) 失敗: {e}"))?;
+        Ok(true)
+    } else {
+        let _ = CloseClipboard();
+        Ok(false)
+    }
+}
+
+#[cfg(windows)]
+fn run_auto_clear_worker(inner: Arc<AutoClearInner>, guard_weak: Weak<ClipboardLoopGuard>) {
+    loop {
+        let target = {
+            let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if st.shutdown {
+                    return;
+                }
+                match st.pending {
+                    None => {
+                        st = inner.cv.wait(st).unwrap_or_else(|e| e.into_inner());
                     }
-                    guard.clear_pending_seq_if_matches(expected_seq);
+                    Some(p) => {
+                        let now = Instant::now();
+                        if now >= p.deadline {
+                            break p;
+                        }
+                        let wait_dur = p.deadline.saturating_duration_since(now);
+                        let (next_st, _) = inner
+                            .cv
+                            .wait_timeout(st, wait_dur)
+                            .unwrap_or_else(|e| e.into_inner());
+                        st = next_st;
+                    }
                 }
             }
-        })
-        .ok();
+        };
+
+        const MAX_CLEAR_RETRIES: usize = 20;
+        for attempt in 0..MAX_CLEAR_RETRIES {
+            {
+                let st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                if st.shutdown || st.generation != target.generation {
+                    break;
+                }
+            }
+
+            let attempt_res = {
+                let Some(guard) = guard_weak.upgrade() else {
+                    return;
+                };
+                let res = unsafe { try_clear_clipboard_seq(&guard, target.expected_seq) };
+                if res.is_ok() {
+                    guard.clear_pending_seq_if_matches(target.expected_seq);
+                }
+                res
+            };
+
+            match attempt_res {
+                Ok(_) => {
+                    let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if st.generation == target.generation {
+                        st.pending = None;
+                        st.last_error = None;
+                    }
+                    break;
+                }
+                Err(err) => {
+                    let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if st.shutdown || st.generation != target.generation {
+                        break;
+                    }
+                    if attempt + 1 >= MAX_CLEAR_RETRIES {
+                        st.last_error = Some(err);
+                        st.pending = None;
+                        break;
+                    }
+                    let _ = inner
+                        .cv
+                        .wait_timeout(st, Duration::from_millis(250))
+                        .unwrap_or_else(|e| e.into_inner());
+                }
+            }
+        }
+    }
 }
 
 fn decode_utf16_zeroizing(raw_u16: &[u16]) -> Zeroizing<String> {
@@ -672,5 +877,50 @@ mod tests {
         let expected = "秘密🔐abc\u{FFFD}X";
         assert_eq!(decoded.as_str(), expected);
         assert_eq!(decoded.capacity(), expected.len());
+    }
+
+    #[test]
+    fn r17_28_auto_clear_cancels_stale_generation_and_preserves_pending_on_failure() {
+        let guard = Arc::new(ClipboardLoopGuard::new());
+
+        guard.schedule_auto_clear(100, 60);
+        assert_eq!(guard.pending_auto_clear_seq.load(Ordering::SeqCst), 100);
+        {
+            let st = guard.auto_clear.state.lock().expect("state lock");
+            assert_eq!(st.generation, 1);
+            assert_eq!(st.pending.map(|p| p.expected_seq), Some(100));
+        }
+
+        // 2回目の予約で第1世代が即キャンセルされ第2世代へ置換されること
+        guard.schedule_auto_clear(200, 60);
+        assert_eq!(guard.pending_auto_clear_seq.load(Ordering::SeqCst), 200);
+        {
+            let st = guard.auto_clear.state.lock().expect("state lock");
+            assert_eq!(st.generation, 2);
+            assert_eq!(st.pending.map(|p| (p.expected_seq, p.generation)), Some((200, 2)));
+        }
+
+        // 消去失敗時は pending_auto_clear_seq を早期破棄せず、エラーを記録すること
+        assert!(guard.clear_pending_with(|_| Err("busy".to_string())).is_err());
+        assert_eq!(guard.pending_auto_clear_seq.load(Ordering::SeqCst), 200);
+        {
+            let st = guard.auto_clear.state.lock().expect("state lock");
+            assert!(st.last_error.as_deref() == Some("busy"));
+        }
+
+        // 再試行が成功したときのみ pending_auto_clear_seq とエラーを消去すること
+        assert_eq!(
+            guard.clear_pending_with(|seq| {
+                assert_eq!(seq, 200);
+                Ok(true)
+            }),
+            Ok(true)
+        );
+        assert_eq!(guard.pending_auto_clear_seq.load(Ordering::SeqCst), 0);
+        {
+            let st = guard.auto_clear.state.lock().expect("state lock");
+            assert!(st.pending.is_none());
+            assert!(st.last_error.is_none());
+        }
     }
 }
