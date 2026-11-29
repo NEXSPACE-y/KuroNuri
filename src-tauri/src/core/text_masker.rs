@@ -35,7 +35,7 @@ pub struct MaskResult {
 
 /// NFKC正規化＋不可視制御文字除去＋ダッシュ正規化後の文字列と、元文字列への正確なUTF-8バイト写像
 pub struct NormalizedMapping {
-    pub normalized: String,
+    pub normalized: Zeroizing<String>,
     byte_start_map: Vec<usize>,
     byte_end_map: Vec<usize>,
 }
@@ -97,7 +97,7 @@ impl NormalizedMapping {
         byte_end_map.push(original.len());
 
         Self {
-            normalized,
+            normalized: Zeroizing::new(normalized),
             byte_start_map,
             byte_end_map,
         }
@@ -190,11 +190,15 @@ fn regex_bank() -> &'static RegexBank {
             .expect("jwt regex"),
         api_secret: Regex::new(
             r"(?x)
-            (?:Bearer\s+[A-Za-z0-9._~+/=-]{16,})
+            (?:(?i:Bearer)\s+[A-Za-z0-9._~+/=-]{16,})
             | (?:sk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{16,})
             | (?:gh[pousr]_[A-Za-z0-9]{20,})
             | (?:github_pat_[A-Za-z0-9_]{20,})
-            | (?:AKIA[0-9A-Z]{16})
+            | (?:xox[bpoa]-[A-Za-z0-9-]{12,})
+            | (?:xapp-[A-Za-z0-9-]{12,})
+            | (?:glpat-[A-Za-z0-9_-]{20,})
+            | (?:hf_[A-Za-z0-9]{20,})
+            | (?:(?:AKIA|ASIA)[0-9A-Z]{16})
             | (?:AIza[0-9A-Za-z_-]{30,})
             ",
         )
@@ -205,11 +209,11 @@ fn regex_bank() -> &'static RegexBank {
             .expect("ipv6 regex"),
         ipv4: Regex::new(r"(?:\d{1,3}\.){3}\d{1,3}").expect("ipv4 regex"),
         phone: Regex::new(
-            r"(?:\+\d{1,3}[-\s]?\d{1,4}[-\s]?\d{1,4}[-\s]?\d{3,4})|(?:0\d{1,4}-\d{1,4}-\d{3,4})|(?:0[5789]0\d{8})|(?:0\d{9})",
+            r"(?:\+\d{1,3}[-\s]?\d{1,4}[-\s]?\d{1,4}[-\s]?\d{3,4})|(?:0\d{1,4}[-\s]\d{1,4}[-\s]\d{3,4})|(?:0[5789]0\d{8})|(?:0\d{9})",
         )
         .expect("phone regex"),
         card_candidate: Regex::new(r"(?:\d[ -]?){13,19}").expect("card regex"),
-        mynumber_candidate: Regex::new(r"(?:\d{12}|\d{4}-\d{4}-\d{4})").expect("mynumber regex"),
+        mynumber_candidate: Regex::new(r"(?:\d{12}|\d{4}[ -]\d{4}[ -]\d{4})").expect("mynumber regex"),
     })
 }
 
@@ -344,19 +348,33 @@ pub fn detect_regex_spans(normalized_text: &str) -> Vec<DetectedSpan> {
             });
         }
     }
-    for m in bank.card_candidate.find_iter(normalized_text) {
+    let mut card_pos = 0usize;
+    while card_pos < normalized_text.len() {
+        let Some(m) = bank.card_candidate.find_at(normalized_text, card_pos) else {
+            break;
+        };
         let trimmed = m.as_str().trim_matches(|c: char| c == ' ' || c == '-');
-        if trimmed.is_empty() {
-            continue;
+        let mut matched_valid = false;
+        if !trimmed.is_empty() {
+            let offset = trimmed.as_ptr() as usize - normalized_text.as_ptr() as usize;
+            let end = offset + trimmed.len();
+            if is_ascii_alnum_boundary(normalized_text, offset, end) && luhn_valid(trimmed) {
+                spans.push(DetectedSpan {
+                    start: offset,
+                    end,
+                    category: "regex_credit_card",
+                });
+                card_pos = end;
+                matched_valid = true;
+            }
         }
-        let offset = trimmed.as_ptr() as usize - normalized_text.as_ptr() as usize;
-        let end = offset + trimmed.len();
-        if is_ascii_alnum_boundary(normalized_text, offset, end) && luhn_valid(trimmed) {
-            spans.push(DetectedSpan {
-                start: offset,
-                end,
-                category: "regex_credit_card",
-            });
+        if !matched_valid {
+            let step = normalized_text[m.start()..]
+                .chars()
+                .next()
+                .map(|c| c.len_utf8())
+                .unwrap_or(1);
+            card_pos = m.start() + step;
         }
     }
     for m in bank.mynumber_candidate.find_iter(normalized_text) {
@@ -397,7 +415,7 @@ pub fn mask_text_with_detector<D: AdditiveSpanDetector>(
     }
 
     let mapping = NormalizedMapping::build(raw_text);
-    let norm = &mapping.normalized;
+    let norm = mapping.normalized.as_str();
 
     // 3層を独立実行し、和集合（OR）で統合する（AIに解除権限は存在しない）
     let regex_spans = detect_regex_spans(norm);
@@ -547,12 +565,19 @@ mod tests {
         let mut vault = UnmaskVault::new(600);
         let cfg = DetectorConfig::default();
 
-        // 日本語密着・全角マイナス(U+2212)・圧縮IPv6・通常時刻誤爆なし
-        let raw = "電話０９０\u{2212}９８７６\u{30FC}５４３２です。番号123456789012、キーsk-proj-Z9y8X7w6V5u4T3s2R1、接続2001:db8::1とIP192.168.10.25、時刻は12:34:56です。";
+        // 日本語密着・全角マイナス(U+2212)・圧縮IPv6・スペース区切り電話/個人番号・手前数字付カード・各種トークン
+        let raw = "電話０９０\u{2212}９８７６\u{30FC}５４３２です。携帯080 1234 5678、番号 1234 5678 9012、カードは99 4111-1111-1111-1111、キーsk-proj-Z9y8X7w6V5u4T3s2R1とbearer AbCdEf1234567890xyとxoxb-123456789012-abcdefとASIA1234567890ABCDEFとglpat-AbCdEfGhIjKlMnOpQrStとhf_AbCdEfGhIjKlMnOpQrSt、接続2001:db8::1とIP192.168.10.25、時刻は12:34:56です。";
         let res = mask_text(raw, &dict, &cfg, &mut vault).expect("mask adjacent");
         assert!(!res.masked_text.contains("９８７６"));
-        assert!(!res.masked_text.contains("123456789012"));
+        assert!(!res.masked_text.contains("080 1234 5678"));
+        assert!(!res.masked_text.contains("1234 5678 9012"));
+        assert!(!res.masked_text.contains("4111-1111-1111-1111"));
         assert!(!res.masked_text.contains("sk-proj-Z9y8X7w6V5u4T3s2R1"));
+        assert!(!res.masked_text.contains("AbCdEf1234567890xy"));
+        assert!(!res.masked_text.contains("xoxb-123456789012-abcdef"));
+        assert!(!res.masked_text.contains("ASIA1234567890ABCDEF"));
+        assert!(!res.masked_text.contains("glpat-AbCdEfGhIjKlMnOpQrSt"));
+        assert!(!res.masked_text.contains("hf_AbCdEfGhIjKlMnOpQrSt"));
         assert!(!res.masked_text.contains("2001:db8::1"));
         assert!(!res.masked_text.contains("192.168.10.25"));
         // 時刻 12:34:56 は誤マスクされないこと
