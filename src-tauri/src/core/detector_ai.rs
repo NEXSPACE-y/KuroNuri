@@ -527,6 +527,7 @@ impl AdditiveSpanDetector for BuiltinAiDetector {
             let char_len = slice.chars().count();
             let labeled_value = cand.label_proximity >= 0.90
                 && (char_len >= 4
+                    || (cand.is_personal_info && char_len >= 1)
                     || (char_len >= 2 && slice.chars().all(|c| !c.is_ascii())));
 
             if is_secret || is_caution_above || high_entropy_secret || labeled_value {
@@ -564,6 +565,7 @@ struct CandidateSpan {
     end: usize,
     label_proximity: f64,
     structured_signal: f64,
+    is_personal_info: bool,
 }
 
 const SENSITIVE_LABELS: &[&str] = &[
@@ -660,13 +662,15 @@ fn extract_candidates_linear(
         // `key=value` / `key:value` 形式の内部区切りチェック
         if let Some((lhs, rhs, rhs_start)) = split_inline_assignment(trimmed, t_offset) {
             if is_sensitive_label(lhs) && !rhs.is_empty() {
+                let personal = is_personal_info_label(lhs);
                 candidates.push(CandidateSpan {
                     start: rhs_start,
                     end: t_end,
                     label_proximity: 1.0,
                     structured_signal: 0.85,
+                    is_personal_info: personal,
                 });
-                if is_personal_info_label(lhs) && !matches!(rhs, "です" | "ます") {
+                if personal && !matches!(rhs, "です" | "ます") {
                     recent_label_state = Some((t_end.saturating_add(16), true, 1));
                 } else {
                     recent_label_state = None;
@@ -682,6 +686,7 @@ fn extract_candidates_linear(
                 end: rhs_end,
                 label_proximity: 0.95,
                 structured_signal: 0.75,
+                is_personal_info: false,
             });
             recent_label_state = None;
             continue;
@@ -695,6 +700,7 @@ fn extract_candidates_linear(
                 end: cred_end,
                 label_proximity: 0.6,
                 structured_signal: 1.0,
+                is_personal_info: false,
             });
             matched_uri = true;
         }
@@ -728,12 +734,31 @@ fn extract_candidates_linear(
         }
 
         if let Some((until, personal, rem)) = recent_label_state.take() {
-            let min_chars = if personal { 2 } else { 3 };
+            let min_chars = if personal { 1 } else { 3 };
+            let excluded_personal_word = personal
+                && (trimmed.chars().all(|c| c.is_ascii_punctuation())
+                    || matches!(
+                        trimmed,
+                        "です"
+                            | "ます"
+                            | "でした"
+                            | "である"
+                            | "さん"
+                            | "様"
+                            | "殿"
+                            | "は"
+                            | "が"
+                            | "を"
+                            | "に"
+                            | "で"
+                            | "と"
+                            | "の"
+                            | "も"
+                    ));
             if span_start <= until
                 && rem > 0
                 && trimmed.chars().count() >= min_chars
-                && !(personal
-                    && matches!(trimmed, "です" | "ます" | "でした" | "である" | "さん" | "様" | "殿"))
+                && !excluded_personal_word
             {
                 candidates.push(CandidateSpan {
                     start: t_offset,
@@ -744,6 +769,7 @@ fn extract_candidates_linear(
                     } else {
                         0.65
                     },
+                    is_personal_info: personal,
                 });
                 if personal && rem > 1 {
                     recent_label_state = Some((t_end.saturating_add(16), true, rem - 1));
@@ -771,6 +797,7 @@ fn extract_candidates_linear(
                         end: s_off + sub.len(),
                         label_proximity: 0.0,
                         structured_signal: if sub.contains("://") { 0.4 } else { 0.0 },
+                        is_personal_info: false,
                     });
                 }
             }
@@ -784,6 +811,7 @@ fn extract_candidates_linear(
                     end: s_off + sub.len(),
                     label_proximity: 0.0,
                     structured_signal: if sub.contains("://") { 0.4 } else { 0.0 },
+                    is_personal_info: false,
                 });
             }
         }
@@ -920,6 +948,7 @@ fn extract_url_param_assignments(
                 end: v_start + v.len(),
                 label_proximity: 1.0,
                 structured_signal: 0.85,
+                is_personal_info: is_personal_info_label(k),
             });
             found = true;
         }
@@ -1265,6 +1294,28 @@ mod tests {
         assert!(
             url_spans.iter().any(|s| &url[s.start..s.end] == "XyZ987654321"),
             "URL query token missed: {url_spans:?}"
+        );
+    }
+
+    #[test]
+    fn r16_07_detects_single_char_japanese_names_and_mixed_script_names() {
+        let detector = BuiltinAiDetector::new();
+        let cfg = DetectorConfig::default();
+
+        let s1 = "氏名: 林 太郎 / 氏名: 山田 誠 / 氏名: A子";
+        let spans1 = detector.detect_spans(s1, &cfg).expect("r16_07");
+        for target in ["林", "太郎", "山田", "誠", "A子"] {
+            assert!(
+                spans1.iter().any(|s| &s1[s.start..s.end] == target),
+                "Personal info missed '{target}': {spans1:?}"
+            );
+        }
+
+        let s2 = "氏名: 山田 太郎 が担当";
+        let spans2 = detector.detect_spans(s2, &cfg).expect("s2");
+        assert!(
+            !spans2.iter().any(|s| &s2[s.start..s.end] == "が担当"),
+            "Trailing predicate leaked: {spans2:?}"
         );
     }
 }
