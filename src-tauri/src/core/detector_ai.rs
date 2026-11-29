@@ -905,16 +905,19 @@ fn trim_outer_quotes(s: &str) -> &str {
 }
 
 fn split_inline_assignment(token: &str, base_offset: usize) -> Option<(&str, &str, usize)> {
-    // URL (`scheme://...`) は URI 認証情報・クエリ/フラグメント専用抽出へ委譲する
-    if token.contains("://") {
-        return None;
-    }
     let mut prev_sep_end = 0usize;
     for (idx, c) in token.char_indices() {
         if matches!(c, '=' | ':' | '：') {
+            // URL (`scheme://...`) 本体の `:` 以降に差し掛かったら URI/クエリ専用抽出へ委譲する
+            if token[..idx].contains("://") {
+                break;
+            }
+            let rhs_raw = token[idx + c.len_utf8()..].trim();
+            if rhs_raw.starts_with("//") {
+                break;
+            }
             let full_lhs = trim_outer_quotes(token[..idx].trim());
             let seg_lhs = trim_outer_quotes(token[prev_sep_end..idx].trim());
-            let rhs_raw = token[idx + c.len_utf8()..].trim();
             let rhs = trim_outer_quotes(rhs_raw);
             let rhs_offset = base_offset + (rhs.as_ptr() as usize - token.as_ptr() as usize);
             if !rhs.is_empty() {
@@ -1466,5 +1469,44 @@ mod tests {
         let sp2 = detector.detect_spans(full, &cfg).expect("full name");
         assert!(sp2.iter().any(|s| &full[s.start..s.end] == "山田"));
         assert!(sp2.iter().any(|s| &full[s.start..s.end] == "太郎"));
+    }
+
+    #[test]
+    fn r16_13_preserves_secret_url_inline_assignment() {
+        let detector = BuiltinAiDetector::new();
+        let cfg = DetectorConfig::default();
+
+        let hook = "webhook_secret=https://internal.corp/hook";
+        let sp_hook = detector.detect_spans(hook, &cfg).expect("webhook_secret");
+        assert!(
+            sp_hook
+                .iter()
+                .any(|s| &hook[s.start..s.end] == "https://internal.corp/hook"),
+            "Secret URL inline assignment missed: {sp_hook:?}"
+        );
+
+        let redir = "redirect_url=https://example.com?token=Secret12345";
+        let sp_redir = detector.detect_spans(redir, &cfg).expect("redirect_url");
+        assert!(
+            sp_redir
+                .iter()
+                .any(|s| &redir[s.start..s.end] == "Secret12345"),
+            "Query token in redirect URL missed: {sp_redir:?}"
+        );
+        assert!(
+            !sp_redir
+                .iter()
+                .any(|s| &redir[s.start..s.end] == "https://example.com?token=Secret12345"),
+            "Non-secret redirect URL itself should not be matched wholesale: {sp_redir:?}"
+        );
+
+        let frag = "https://example.com/app#access_token=AbcDef12345";
+        let sp_frag = detector.detect_spans(frag, &cfg).expect("fragment");
+        assert!(
+            sp_frag
+                .iter()
+                .any(|s| &frag[s.start..s.end] == "AbcDef12345"),
+            "Fragment access_token missed: {sp_frag:?}"
+        );
     }
 }
