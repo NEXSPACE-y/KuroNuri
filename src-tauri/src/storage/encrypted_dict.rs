@@ -333,8 +333,25 @@ impl EncryptedDictionary {
 
     /// DPAPI (`CryptUnprotectData`) で `dictionary.enc` を復号ロードする
     pub fn load_encrypted(path: &Path) -> Result<Self, String> {
-        if !path.exists() {
-            return Ok(Self::new());
+        match fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(
+                    "暗号化辞書ファイルがシンボリックリンクのため読み込みを拒否しました（フェイルクローズ）"
+                        .to_string(),
+                );
+            }
+            Ok(meta) if !meta.is_file() => {
+                return Err(
+                    "暗号化辞書パスが通常ファイルではありません（フェイルクローズ）".to_string(),
+                );
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::new()),
+            Err(e) => {
+                return Err(format!(
+                    "暗号化辞書のメタデータ確認に失敗しました（フェイルクローズ）: {e}"
+                ));
+            }
         }
         let cipher = fs::read(path)
             .map_err(|e| format!("暗号化辞書ファイルの読み込みに失敗しました: {e}"))?;
@@ -614,6 +631,30 @@ mod tests {
             dpapi_protect(&serde_json::to_vec(&payload_excess).unwrap()).expect("dpapi excess");
         fs::write(&path, cipher_excess).expect("write excess");
         assert!(EncryptedDictionary::load_encrypted(&path).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r16_05_load_encrypted_rejects_non_file_and_allows_missing_only() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "kuronuri_dict_r16_05_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let _ = fs::create_dir_all(&dir);
+
+        let missing = dir.join("missing_dictionary.enc");
+        assert!(EncryptedDictionary::load_encrypted(&missing).is_ok());
+
+        let err = EncryptedDictionary::load_encrypted(&dir)
+            .err()
+            .expect("directory path must fail closed");
+        assert!(err.contains("通常ファイル"), "err={err}");
 
         let _ = fs::remove_dir_all(&dir);
     }

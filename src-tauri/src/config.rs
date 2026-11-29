@@ -100,7 +100,7 @@ impl AppConfig {
     }
 
     pub fn load_or_default(path: &Path) -> Result<Self, String> {
-        if !path.exists() {
+        if check_regular_file_or_missing(path, "config.toml")?.is_none() {
             return Ok(Self::default());
         }
         let raw = fs::read_to_string(path)
@@ -183,9 +183,23 @@ fn atomic_replace_file(tmp_path: &Path, dst_path: &Path) -> Result<(), String> {
         .map_err(|e| format!("config.toml のリネーム置換に失敗しました: {e}"))
 }
 
+fn check_regular_file_or_missing(path: &Path, label: &str) -> Result<Option<fs::Metadata>, String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(format!(
+            "{label} がシンボリックリンクのため処理を拒否しました"
+        )),
+        Ok(meta) if !meta.is_file() => {
+            Err(format!("{label} パスが通常ファイルではありません"))
+        }
+        Ok(meta) => Ok(Some(meta)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{label} のメタデータ確認に失敗しました: {e}")),
+    }
+}
+
 /// 破損した `config.toml` を上書き前に一意な退避ファイルへ複製して証拠・設定内容を保全する
 pub fn backup_corrupted_config(path: &Path) -> Result<Option<PathBuf>, String> {
-    if !path.exists() {
+    if check_regular_file_or_missing(path, "config.toml")?.is_none() {
         return Ok(None);
     }
     let nanos = std::time::SystemTime::now()
@@ -315,6 +329,32 @@ mod tests {
             fs::read_to_string(&backup).expect("backup preserved"),
             broken
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r16_05_config_rejects_non_file_and_allows_missing_only() {
+        let dir = std::env::temp_dir().join(format!(
+            "kuronuri_cfg_r16_05_{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&dir);
+
+        let missing = dir.join("missing_config.toml");
+        assert_eq!(
+            AppConfig::load_or_default(&missing).expect("missing uses default"),
+            AppConfig::default()
+        );
+        assert_eq!(
+            backup_corrupted_config(&missing).expect("missing backup is None"),
+            None
+        );
+
+        let err_load = AppConfig::load_or_default(&dir).expect_err("dir must fail closed");
+        assert!(err_load.contains("通常ファイル"), "err={err_load}");
+        let err_bak = backup_corrupted_config(&dir).expect_err("dir backup must fail");
+        assert!(err_bak.contains("通常ファイル"), "err={err_bak}");
 
         let _ = fs::remove_dir_all(&dir);
     }
