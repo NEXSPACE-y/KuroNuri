@@ -7,7 +7,7 @@ description = "KuroNuri: ローカル完結・不可逆マスキング＆クリ�
 
 [lib]
 name = "kuronuri_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+crate-type = ["rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

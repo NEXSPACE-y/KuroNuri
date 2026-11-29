@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { UiMessages } from "../i18n/messages";
-import { AppConfig, HardeningReport, ImageMaskMode, Language } from "../types";
+import { AppConfig, DictStatusInfo, HardeningReport, ImageMaskMode, Language } from "../types";
 
 interface Props {
   t: UiMessages;
@@ -22,6 +22,7 @@ export default function SettingsPanel({
 }: Props) {
   const [draft, setDraft] = useState<AppConfig>(config);
   const [dictTerms, setDictTerms] = useState<string[]>([]);
+  const [dictStatus, setDictStatus] = useState<DictStatusInfo | null>(null);
   const [newTerm, setNewTerm] = useState("");
 
   useEffect(() => {
@@ -29,10 +30,25 @@ export default function SettingsPanel({
   }, [config]);
 
   useEffect(() => {
+    void invoke<DictStatusInfo>("get_dict_status")
+      .then(setDictStatus)
+      .catch((e) => onStatusMessage(String(e), true));
     void invoke<string[]>("list_dict_entries")
       .then(setDictTerms)
       .catch((e) => onStatusMessage(String(e), true));
   }, [onStatusMessage]);
+
+  const handleResetCorruptedDict = async () => {
+    try {
+      const list = await invoke<string[]>("reset_corrupted_dict");
+      setDictTerms(list);
+      const status = await invoke<DictStatusInfo>("get_dict_status");
+      setDictStatus(status);
+      onStatusMessage(t.dictResetDoneMsg);
+    } catch (e) {
+      onStatusMessage(String(e), true);
+    }
+  };
 
   const handleSaveConfig = async () => {
     try {
@@ -149,6 +165,18 @@ export default function SettingsPanel({
       <div className="panel-card">
         <h3>{t.dictTitle}</h3>
         <p className="muted">{t.dictDesc}</p>
+        {dictStatus?.corrupted && (
+          <div className="danger-banner">
+            <p>{t.dictCorruptBanner}</p>
+            {dictStatus.error && <p className="muted">{dictStatus.error}</p>}
+            <button
+              className="btn btn-danger btn-sm"
+              onClick={() => void handleResetCorruptedDict()}
+            >
+              {t.dictResetCorruptBtn}
+            </button>
+          </div>
+        )}
         <div className="action-row">
           <input
             type="text"
@@ -156,8 +184,13 @@ export default function SettingsPanel({
             value={newTerm}
             onChange={(e) => setNewTerm(e.target.value)}
             placeholder={t.dictPlaceholder}
+            disabled={Boolean(dictStatus?.corrupted)}
           />
-          <button className="btn btn-primary" onClick={() => void handleAddTerm()}>
+          <button
+            className="btn btn-primary"
+            disabled={Boolean(dictStatus?.corrupted)}
+            onClick={() => void handleAddTerm()}
+          >
             {t.dictAddBtn}
           </button>
         </div>
@@ -195,6 +228,12 @@ export default function SettingsPanel({
             </span>
             <span>
               {t.hardeningAcg}: {statusBadge(hardening.dynamic_code_acg)}
+            </span>
+            <span>
+              {t.hardeningWindowCapture}: {statusBadge(hardening.window_capture_excluded)}
+            </span>
+            <span>
+              {t.hardeningPhysicalHooks}: {statusBadge(hardening.physical_hooks_active)}
             </span>
           </div>
           {hardening.notes.length > 0 && (

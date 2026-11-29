@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -79,6 +80,15 @@ impl AppConfig {
         if self.max_ai_input_bytes < 1024 || self.max_ai_input_bytes > 20_000_000 {
             return Err("max_ai_input_bytes は 1024〜20000000 の範囲で指定してください".into());
         }
+        let cap_hk = crate::os::hotkey::parse_hotkey_spec(&self.capture_hotkey)?;
+        let txt_hk = crate::os::hotkey::parse_hotkey_spec(&self.text_mask_hotkey)?;
+        let unm_hk = crate::os::hotkey::parse_hotkey_spec(&self.unmask_hotkey)?;
+        if cap_hk == txt_hk || cap_hk == unm_hk || txt_hk == unm_hk {
+            return Err(
+                "ホットキー（capture / text_mask / unmask）は互いに異なる組み合わせを指定してください"
+                    .into(),
+            );
+        }
         Ok(())
     }
 
@@ -102,10 +112,63 @@ impl AppConfig {
         }
         let serialized = toml::to_string_pretty(self)
             .map_err(|e| format!("config.toml のシリアライズに失敗しました: {e}"))?;
-        fs::write(path, serialized)
-            .map_err(|e| format!("config.toml の書き込みに失敗しました: {e}"))?;
+        let tmp_name = format!(
+            "config.toml.tmp.{}.{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let tmp_path = path.with_file_name(tmp_name);
+        {
+            let mut f = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&tmp_path)
+                .map_err(|e| format!("config.toml 一時ファイル作成に失敗しました: {e}"))?;
+            f.write_all(serialized.as_bytes())
+                .map_err(|e| format!("config.toml 一時書き込みに失敗しました: {e}"))?;
+            f.sync_all()
+                .map_err(|e| format!("config.toml の sync_all に失敗しました: {e}"))?;
+        }
+        if let Err(err) = atomic_replace_file(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
         Ok(())
     }
+}
+
+#[cfg(windows)]
+fn atomic_replace_file(tmp_path: &Path, dst_path: &Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Storage::FileSystem::{
+        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    };
+    use windows::core::PCWSTR;
+
+    let mut src_w: Vec<u16> = tmp_path.as_os_str().encode_wide().collect();
+    src_w.push(0);
+    let mut dst_w: Vec<u16> = dst_path.as_os_str().encode_wide().collect();
+    dst_w.push(0);
+
+    unsafe {
+        MoveFileExW(
+            PCWSTR(src_w.as_ptr()),
+            PCWSTR(dst_w.as_ptr()),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+        .map_err(|e| format!("config.toml のアトミック置換に失敗しました: {e}"))?;
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn atomic_replace_file(tmp_path: &Path, dst_path: &Path) -> Result<(), String> {
+    fs::rename(tmp_path, dst_path)
+        .map_err(|e| format!("config.toml のリネーム置換に失敗しました: {e}"))
 }
 
 pub fn default_config_dir() -> PathBuf {
@@ -143,5 +206,34 @@ mod tests {
         cfg = AppConfig::default();
         cfg.ai_caution_threshold = f64::NAN;
         assert!(cfg.validate().is_err());
+
+        // 不正ホットキー構文の拒否
+        cfg = AppConfig::default();
+        cfg.capture_hotkey = "InvalidKeyNameXYZ".to_string();
+        assert!(cfg.validate().is_err());
+
+        // 重複ホットキーの拒否（正規化後に同一となる指定）
+        cfg = AppConfig::default();
+        cfg.text_mask_hotkey = "shift+ctrl+s".to_string();
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn corrupted_toml_returns_err_without_overwriting() {
+        let dir = std::env::temp_dir().join(format!(
+            "kuronuri_cfg_corrupt_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("config.toml");
+        let broken = "vault_ttl_secs = \"not_a_number\"\n[broken";
+        fs::write(&path, broken).expect("write broken toml");
+
+        let res = AppConfig::load_or_default(&path);
+        assert!(res.is_err());
+        let after = fs::read_to_string(&path).expect("read broken toml after");
+        assert_eq!(after, broken);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

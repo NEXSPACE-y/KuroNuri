@@ -1,7 +1,7 @@
 use crate::config::Language;
 use tauri::menu::{CheckMenuItemBuilder, Menu, MenuItemBuilder, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager, Runtime};
+use tauri::{AppHandle, Runtime};
 
 pub const TRAY_ID: &str = "kuronuri-tray";
 pub const MENU_TOGGLE_SNIPPING: &str = "toggle_snipping_watch";
@@ -79,14 +79,16 @@ pub fn build_tray_menu<R: Runtime>(
     )
 }
 
-pub fn setup_tray<R: Runtime, F>(
+pub fn setup_tray<R: Runtime, F, C>(
     app: &AppHandle<R>,
     lang: Language,
     snipping_checked: bool,
     on_menu_action: F,
+    on_left_click: C,
 ) -> tauri::Result<TrayIcon<R>>
 where
     F: Fn(&AppHandle<R>, &str) + Send + Sync + 'static,
+    C: Fn(&AppHandle<R>) + Send + Sync + 'static,
 {
     let menu = build_tray_menu(app, lang, snipping_checked)?;
     let mut builder = TrayIconBuilder::with_id(TRAY_ID)
@@ -96,17 +98,14 @@ where
         .on_menu_event(move |app_handle, event| {
             on_menu_action(app_handle, event.id.as_ref());
         })
-        .on_tray_icon_event(|tray, event| {
+        .on_tray_icon_event(move |tray, event| {
             if let TrayIconEvent::Click {
                 button: MouseButton::Left,
                 button_state: MouseButtonState::Up,
                 ..
             } = event
             {
-                if let Some(win) = tray.app_handle().get_webview_window("main") {
-                    let _ = win.show();
-                    let _ = win.set_focus();
-                }
+                on_left_click(tray.app_handle());
             }
         });
 
