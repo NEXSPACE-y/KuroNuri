@@ -473,7 +473,12 @@ pub fn detect_regex_spans(normalized_text: &str) -> Vec<DetectedSpan> {
             // 貪欲一致の直後に有効期限数字（"08/29" 等）が続く場合でも13〜19桁プレフィックスを順に検証
             for &cand_end in digit_ends[12..].iter().rev() {
                 let candidate = &normalized_text[m.start()..cand_end];
-                if is_ascii_alnum_boundary(normalized_text, m.start(), cand_end)
+                let followed_by_hyphen_digits = normalized_text[cand_end..]
+                    .strip_prefix('-')
+                    .and_then(|r| r.as_bytes().first())
+                    .is_some_and(|b| b.is_ascii_digit());
+                if !followed_by_hyphen_digits
+                    && is_ascii_alnum_boundary(normalized_text, m.start(), cand_end)
                     && luhn_valid(candidate)
                 {
                     spans.push(DetectedSpan {
@@ -800,5 +805,20 @@ mod tests {
         assert!(!res.masked_text.contains("192.168.10.25"), "{}", res.masked_text);
         assert!(!res.masked_text.contains("1234-5678"), "{}", res.masked_text);
         assert!(!res.masked_text.contains("+81-90-1234-5678"), "{}", res.masked_text);
+    }
+
+    #[test]
+    fn r16_10_credit_card_does_not_leak_trailing_group_on_prefix_luhn_collision() {
+        let dict = EncryptedDictionary::new();
+        let mut vault = UnmaskVault::new(600);
+        let cfg = DetectorConfig::default();
+
+        let input = "No.97 4111-1111-1111-1111";
+        let res = mask_text(input, &dict, &cfg, &mut vault).expect("r16_10");
+        assert!(
+            !res.masked_text.contains("1111"),
+            "Trailing card group leaked: {}",
+            res.masked_text
+        );
     }
 }
