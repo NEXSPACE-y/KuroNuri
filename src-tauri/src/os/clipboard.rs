@@ -543,6 +543,18 @@ fn decode_utf16_zeroizing(raw_u16: &[u16]) -> Zeroizing<String> {
     out
 }
 
+fn validate_clipboard_text_size(size: usize) -> Result<(), String> {
+    if size == 0 {
+        return Err("クリップボードテキストが空(0 bytes)または破損しています".to_string());
+    }
+    if size > MAX_CLIPBOARD_TEXT_BYTES {
+        return Err(format!(
+            "クリップボードテキストがサイズ上限({MAX_CLIPBOARD_TEXT_BYTES} bytes)を超過しています: {size} bytes"
+        ));
+    }
+    Ok(())
+}
+
 /// クリップボードから生テキストを読み取る（オープン後にフォーマット確認して TOCTOU を排除）
 pub fn read_clipboard_text() -> Result<Zeroizing<String>, String> {
     #[cfg(windows)]
@@ -556,14 +568,7 @@ pub fn read_clipboard_text() -> Result<Zeroizing<String>, String> {
                 .map_err(|e| format!("GetClipboardData 失敗: {e}"))?;
             let hmem = HGLOBAL(handle.0);
             let size = GlobalSize(hmem);
-            if size == 0 {
-                return Ok(Zeroizing::new(String::new()));
-            }
-            if size > MAX_CLIPBOARD_TEXT_BYTES {
-                return Err(format!(
-                    "クリップボードテキストがサイズ上限({MAX_CLIPBOARD_TEXT_BYTES} bytes)を超過しています: {size} bytes"
-                ));
-            }
+            validate_clipboard_text_size(size)?;
             let ptr = GlobalLock(hmem);
             if ptr.is_null() {
                 return Err("クリップボードデータのロックに失敗しました".to_string());
@@ -922,5 +927,12 @@ mod tests {
             assert!(st.pending.is_none());
             assert!(st.last_error.is_none());
         }
+    }
+
+    #[test]
+    fn r17_29_clipboard_text_rejects_zero_global_size() {
+        assert!(validate_clipboard_text_size(0).is_err());
+        assert!(validate_clipboard_text_size(MAX_CLIPBOARD_TEXT_BYTES + 1).is_err());
+        assert!(validate_clipboard_text_size(2).is_ok());
     }
 }
