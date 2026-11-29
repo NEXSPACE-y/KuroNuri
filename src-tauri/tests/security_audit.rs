@@ -202,15 +202,121 @@ fn t08_security_audit_passes_all_static_checks() {
         "encrypted_dict.rs に平文辞書ファイル参照が含まれています"
     );
 
-    // 7. DevTools 無効化および厳格 CSP（connect-src 'none'）の検査
+    // 7. DevTools 無効化、厳格 CSP（connect-src 'none' かつ 'unsafe-inline' なし）、visible: false の検査
     assert!(
         !cargo_toml.contains("devtools"),
         "Cargo.toml で devtools feature が有効化されています"
     );
-    let tauri_conf =
-        fs::read_to_string(manifest_dir.join("tauri.conf.json")).expect("read tauri.conf.json");
     assert!(
-        tauri_conf.contains("connect-src 'none'"),
+        cargo_toml.contains("crate-type = [\"rlib\"]")
+            && !cargo_toml.contains("staticlib")
+            && !cargo_toml.contains("cdylib"),
+        "Cargo.toml の crate-type が [\"rlib\"] のみになっていません"
+    );
+
+    let tauri_conf_raw =
+        fs::read_to_string(manifest_dir.join("tauri.conf.json")).expect("read tauri.conf.json");
+    let tauri_conf_json: serde_json::Value =
+        serde_json::from_str(&tauri_conf_raw).expect("parse tauri.conf.json");
+    let csp = tauri_conf_json
+        .pointer("/app/security/csp")
+        .and_then(|v| v.as_str())
+        .expect("app.security.csp present");
+    assert!(
+        csp.contains("connect-src 'none'"),
         "tauri.conf.json の CSP に connect-src 'none' が設定されていません"
     );
+    assert!(
+        !csp.contains("'unsafe-inline'"),
+        "tauri.conf.json の CSP に 'unsafe-inline' が残存しています"
+    );
+    let visible = tauri_conf_json
+        .pointer("/app/windows/0/visible")
+        .and_then(|v| v.as_bool())
+        .expect("app.windows[0].visible present");
+    assert!(
+        !visible,
+        "tauri.conf.json のメインウィンドウ初期状態が visible: false になっていません"
+    );
+
+    // 8. UI (src/ および index.html) にインラインスタイルが 0件であること (L-03)
+    let mut ui_files = Vec::new();
+    collect_files(&repo_root.join("src"), &["ts", "tsx", "html"], &mut ui_files);
+    ui_files.push(repo_root.join("index.html"));
+    for path in &ui_files {
+        let content = fs::read_to_string(path).expect("read ui file");
+        assert!(
+            !content.contains("style={{") && !content.contains("style="),
+            "インラインスタイル参照が {} に残存しています",
+            path.display()
+        );
+    }
+
+    // 9. Vault の VirtualLock / zeroize 整合性および辞書のアトミック置換・DPAPI 検証
+    assert!(
+        vault_src.contains("VirtualLock")
+            && vault_src.contains("Zeroizing")
+            && vault_src.contains("secure_zero_raw"),
+        "unmask_vault.rs に VirtualLock / zeroize の必須保護が不足しています"
+    );
+    assert!(
+        dict_src.contains("MoveFileExW") || dict_src.contains("atomic_replace_file"),
+        "encrypted_dict.rs にアトミック置換保存が実装されていません"
+    );
+}
+
+#[test]
+fn t08_ext_runtime_dict_and_vault_integrity() {
+    let dir = std::env::temp_dir().join(format!(
+        "kuronuri_t08_ext_{}",
+        std::process::id()
+    ));
+    let _ = fs::create_dir_all(&dir);
+    let dict_path = dir.join("dictionary.enc");
+    let secret_term = "KuroNuriAuditSecretCorp2026";
+
+    let mut dict = kuronuri_lib::storage::encrypted_dict::EncryptedDictionary::new();
+    dict.add_term(secret_term);
+    dict.save_encrypted(&dict_path).expect("save encrypted dict");
+
+    // オンディスクに平文語句が含まれないこと
+    let disk_bytes = fs::read(&dict_path).expect("read encrypted dict");
+    assert!(
+        !disk_bytes
+            .windows(secret_term.len())
+            .any(|w| w == secret_term.as_bytes()),
+        "暗号化辞書ファイルに平文語句が露出しています"
+    );
+
+    // 正常ロードできること
+    let loaded =
+        kuronuri_lib::storage::encrypted_dict::EncryptedDictionary::load_encrypted(&dict_path)
+            .expect("load valid encrypted dict");
+    assert_eq!(loaded.list_terms(), vec![secret_term.to_string()]);
+
+    // 1バイト改ざんで必ずフェイルクローズ(Err)すること
+    let mut tampered = disk_bytes.clone();
+    let mid = tampered.len() / 2;
+    tampered[mid] ^= 0xFF;
+    fs::write(&dict_path, &tampered).expect("write tampered dict");
+    assert!(
+        kuronuri_lib::storage::encrypted_dict::EncryptedDictionary::load_encrypted(&dict_path)
+            .is_err(),
+        "改ざんされた暗号化辞書がフェイルクローズしませんでした"
+    );
+
+    // Vault の VirtualLock + zeroize ライフサイクル検証
+    let mut vault = kuronuri_lib::core::unmask_vault::UnmaskVault::new(60);
+    let token = vault
+        .store_or_get_token(secret_term)
+        .expect("store token with VirtualLock");
+    assert_eq!(vault.stats().virtual_locked_count, 1);
+    let restored = vault.unmask_text(&token).expect("unmask stored token");
+    assert_eq!(restored.as_str(), secret_term);
+    vault.clear();
+    assert_eq!(vault.stats().entry_count, 0);
+    assert_eq!(vault.stats().virtual_locked_count, 0);
+    assert!(vault.unmask_text(&token).is_err());
+
+    let _ = fs::remove_dir_all(&dir);
 }

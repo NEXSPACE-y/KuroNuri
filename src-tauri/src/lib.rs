@@ -633,6 +633,17 @@ fn acknowledge_snipping_warning(state: tauri::State<'_, AppState>) -> Result<(),
     Ok(())
 }
 
+/// GUI/常駐ループを起動せず、プロセス要塞化と CPU 80% 上限制御の自己診断結果を JSON 出力する
+pub fn run_self_check_hardening() -> Result<(), String> {
+    let (cpu_applied, allowed_cores, total_cores) = apply_cpu_affinity_only();
+    let report =
+        apply_process_hardening_once(cpu_applied, allowed_cores, total_cores, false, false);
+    let json = serde_json::to_string_pretty(&report)
+        .map_err(|e| format!("HardeningReport の JSON シリアライズに失敗しました: {e}"))?;
+    println!("{json}");
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let config_dir = default_config_dir();
