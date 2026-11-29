@@ -1,16 +1,16 @@
 use serde::Serialize;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(windows)]
-use windows::core::w;
+use windows::core::{PCWSTR, w};
 #[cfg(windows)]
 use windows::Win32::{
     Foundation::{
-        CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, LRESULT, RECT,
-        WPARAM,
+        CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, LRESULT, POINT,
+        RECT, WPARAM,
     },
+    Graphics::Gdi::ClientToScreen,
     Security::{
         ACL, CreateWellKnownSid, GetTokenInformation, NO_INHERITANCE, PSID, TOKEN_QUERY,
         TOKEN_USER, TokenUser, WinLocalSystemSid,
@@ -26,13 +26,14 @@ use windows::Win32::{
         SetProcessMitigationPolicy,
     },
     UI::WindowsAndMessaging::{
-        CallNextHookEx, DispatchMessageW, FindWindowW, GA_ROOT, GetAncestor, GetForegroundWindow,
-        GetMessageW, GetWindowRect, HHOOK, KBDLLHOOKSTRUCT, LLKHF_INJECTED,
+        CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+        FindWindowExW, GA_ROOT, GetAncestor, GetClientRect, GetForegroundWindow, GetMessageW,
+        GetWindowDisplayAffinity, HHOOK, HWND_MESSAGE, KBDLLHOOKSTRUCT, LLKHF_INJECTED,
         LLKHF_LOWER_IL_INJECTED, LLMHF_INJECTED, LLMHF_LOWER_IL_INJECTED, MSG, MSLLHOOKSTRUCT,
-        PM_NOREMOVE, PeekMessageW, PostThreadMessageW, SW_RESTORE, SetForegroundWindow,
-        SetWindowDisplayAffinity, SetWindowsHookExW, ShowWindow, TranslateMessage,
-        UnhookWindowsHookEx, WDA_EXCLUDEFROMCAPTURE, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_LBUTTONDOWN,
-        WM_LBUTTONUP, WM_MOUSEMOVE, WM_QUIT,
+        PM_NOREMOVE, PeekMessageW, PostMessageW, PostThreadMessageW, RegisterClassW,
+        SetWindowDisplayAffinity, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
+        WDA_EXCLUDEFROMCAPTURE, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_LBUTTONDOWN,
+        WM_LBUTTONUP, WM_MOUSEMOVE, WM_QUIT, WNDCLASSW, WindowFromPoint,
     },
 };
 
@@ -114,18 +115,27 @@ pub fn validate_mouse_input_flags(flags: u32) -> InputValidation {
     }
 }
 
+static MONOTONIC_EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
+
 fn now_millis() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+    let origin = MONOTONIC_EPOCH.get_or_init(std::time::Instant::now);
+    // 0 は「未記録・消費済み」の番兵値専用とし、単調時刻を 1ms 以上で返す
+    (origin.elapsed().as_millis() as u64).saturating_add(1)
 }
 
-/// 物理入力検証ガード（物理クリック必須、LLKHF_INJECTED / LLMHF_INJECTED 検知時は即時許可失効）
+fn pack_xy(x: i32, y: i32) -> u64 {
+    ((x as u32 as u64) << 32) | (y as u32 as u64)
+}
+
+fn unpack_xy(packed: u64) -> (i32, i32) {
+    ((packed >> 32) as u32 as i32, (packed & 0xFFFF_FFFF) as u32 as i32)
+}
+
+/// 物理入力検証ガード（WM_LBUTTONUP のみ1クリック1トークン発行、LLKHF_INJECTED / LLMHF_INJECTED 検知時は即時失効）
 pub struct PhysicalInputGuard {
     last_physical_click_ms: AtomicU64,
-    last_click_x: AtomicI32,
-    last_click_y: AtomicI32,
+    last_click_xy: AtomicU64,
+    click_seqlock: AtomicU64,
     physical_seq: AtomicU64,
     rejected_injected_count: AtomicU64,
     hooks_active: AtomicBool,
@@ -141,8 +151,8 @@ impl PhysicalInputGuard {
     pub fn new() -> Self {
         Self {
             last_physical_click_ms: AtomicU64::new(0),
-            last_click_x: AtomicI32::new(0),
-            last_click_y: AtomicI32::new(0),
+            last_click_xy: AtomicU64::new(0),
+            click_seqlock: AtomicU64::new(0),
             physical_seq: AtomicU64::new(0),
             rejected_injected_count: AtomicU64::new(0),
             hooks_active: AtomicBool::new(false),
@@ -167,18 +177,24 @@ impl PhysicalInputGuard {
         }
     }
 
-    /// 座標付きマウスイベント処理（WM_LBUTTONDOWN / WM_LBUTTONUP の物理クリックのみ許可）
+    /// 座標付きマウスイベント処理（1クリック1トークン厳守：WM_LBUTTONUP のみトークン発行）
     pub fn record_mouse_event_at(&self, msg: u32, flags: u32, x: i32, y: i32) -> InputValidation {
         if validate_mouse_input_flags(flags) == InputValidation::RejectedInjected {
             self.last_physical_click_ms.store(0, Ordering::SeqCst);
             self.rejected_injected_count.fetch_add(1, Ordering::SeqCst);
             return InputValidation::RejectedInjected;
         }
-        if msg == MOUSE_MSG_LBUTTONDOWN || msg == MOUSE_MSG_LBUTTONUP {
-            self.last_click_x.store(x, Ordering::SeqCst);
-            self.last_click_y.store(y, Ordering::SeqCst);
+        if msg == MOUSE_MSG_LBUTTONUP {
+            // Seqlock でタイムスタンプと (x, y) 座標のティアリングを防止
+            self.click_seqlock.fetch_add(1, Ordering::Release);
+            self.last_click_xy.store(pack_xy(x, y), Ordering::Relaxed);
             self.last_physical_click_ms
-                .store(now_millis(), Ordering::SeqCst);
+                .store(now_millis(), Ordering::Release);
+            self.click_seqlock.fetch_add(1, Ordering::Release);
+            self.physical_seq.fetch_add(1, Ordering::SeqCst);
+            InputValidation::PhysicalAllowed
+        } else if msg == MOUSE_MSG_LBUTTONDOWN {
+            // DOWN 単体ではトークンを発行せず、注入検査と物理シーケンス進行のみ行う
             self.physical_seq.fetch_add(1, Ordering::SeqCst);
             InputValidation::PhysicalAllowed
         } else {
@@ -200,7 +216,7 @@ impl PhysicalInputGuard {
         self.consume_physical_inner(max_age_ms, require_hooks_active, None)
     }
 
-    /// 対象ウィンドウ矩形内への直近物理クリックであることを検証してワンタイム消費する（#17是正）
+    /// 対象ウィンドウクライアント領域・最前面Zオーダー内への直近物理クリックであることを検証してワンタイム消費する
     pub fn consume_physical_click_in_window(
         &self,
         max_age_ms: u64,
@@ -223,8 +239,29 @@ impl PhysicalInputGuard {
                     .to_string(),
             );
         }
-        let recorded = self.last_physical_click_ms.swap(0, Ordering::SeqCst);
-        if recorded == 0 {
+
+        let mut recorded = 0u64;
+        let mut click_xy = 0u64;
+        for _ in 0..8 {
+            let seq1 = self.click_seqlock.load(Ordering::Acquire);
+            if (seq1 & 1) != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            click_xy = self.last_click_xy.load(Ordering::Relaxed);
+            recorded = self.last_physical_click_ms.load(Ordering::Acquire);
+            let seq2 = self.click_seqlock.load(Ordering::Acquire);
+            if seq1 == seq2 {
+                break;
+            }
+        }
+
+        if recorded == 0
+            || self
+                .last_physical_click_ms
+                .compare_exchange(recorded, 0, Ordering::SeqCst, Ordering::SeqCst)
+                .is_err()
+        {
             return Err(
                 "物理マウスクリックの直接操作が確認できないため拒否しました（移動・キー打鍵・偽装入力ブロック）"
                     .to_string(),
@@ -238,17 +275,16 @@ impl PhysicalInputGuard {
         if let Some(hwnd_raw) = hwnd_check {
             #[cfg(windows)]
             {
-                let x = self.last_click_x.load(Ordering::SeqCst);
-                let y = self.last_click_y.load(Ordering::SeqCst);
+                let (x, y) = unpack_xy(click_xy);
                 if !is_point_in_window(hwnd_raw, x, y) {
                     return Err(
-                        "KuroNuri ウィンドウ領域外のクリックであったため安全側で拒否しました"
+                        "KuroNuri クライアント領域外のクリックまたはオーバーレイ越しクリックであったため安全側で拒否しました"
                             .to_string(),
                     );
                 }
             }
             #[cfg(not(windows))]
-            let _ = hwnd_raw;
+            let _ = (hwnd_raw, click_xy);
         }
         Ok(())
     }
@@ -320,11 +356,29 @@ fn is_point_in_window(hwnd_raw: isize, x: i32, y: i32) -> bool {
         return false;
     }
     unsafe {
-        let mut rect = RECT::default();
-        if GetWindowRect(HWND(hwnd_raw as *mut core::ffi::c_void), &mut rect).is_err() {
+        let target = HWND(hwnd_raw as *mut core::ffi::c_void);
+        let mut client = RECT::default();
+        if GetClientRect(target, &mut client).is_err() {
             return false;
         }
-        x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom
+        let mut tl = POINT {
+            x: client.left,
+            y: client.top,
+        };
+        let mut br = POINT {
+            x: client.right,
+            y: client.bottom,
+        };
+        if !ClientToScreen(target, &mut tl).as_bool() || !ClientToScreen(target, &mut br).as_bool()
+        {
+            return false;
+        }
+        if x < tl.x || x >= br.x || y < tl.y || y >= br.y {
+            return false;
+        }
+        // 最前面オーバーレイウィンドウ越しのクリック遮断（Zオーダー検査）
+        let hit = WindowFromPoint(POINT { x, y });
+        !hit.0.is_null() && (hit == target || GetAncestor(hit, GA_ROOT) == target)
     }
 }
 
@@ -382,13 +436,27 @@ pub fn start_physical_input_monitor() -> PhysicalInputMonitorHandle {
                     let kb_hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), None, 0);
                     let ms_hook = SetWindowsHookExW(WH_MOUSE_LL, Some(ll_mouse_proc), None, 0);
                     let active = kb_hook.is_ok() && ms_hook.is_ok();
-                    if active {
-                        guard.set_hooks_active(true);
+                    if !active {
+                        if let Ok(h) = kb_hook {
+                            let _ = UnhookWindowsHookEx(h);
+                        }
+                        if let Ok(h) = ms_hook {
+                            let _ = UnhookWindowsHookEx(h);
+                        }
+                        guard.set_hooks_active(false);
+                        let _ = tx.send(false);
+                        return;
                     }
-                    let _ = tx.send(active);
-                    while !stop.load(Ordering::SeqCst)
-                        && GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool()
-                    {
+                    guard.set_hooks_active(true);
+                    let _ = tx.send(true);
+                    loop {
+                        if stop.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        let ret = GetMessageW(&mut msg, HWND::default(), 0, 0).0;
+                        if ret <= 0 {
+                            break;
+                        }
                         let _ = TranslateMessage(&msg);
                         DispatchMessageW(&msg);
                     }
@@ -670,6 +738,178 @@ pub fn apply_exclude_from_capture(hwnd_raw: isize) -> Result<(), String> {
     }
 }
 
+/// 対象ウィンドウの現在の OS DisplayAffinity をライブ照会し、WDA_EXCLUDEFROMCAPTURE が維持されているか検証する
+pub fn is_window_capture_excluded_live(hwnd_raw: isize) -> bool {
+    #[cfg(windows)]
+    unsafe {
+        if hwnd_raw == 0 {
+            return false;
+        }
+        let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+        let mut affinity: u32 = 0;
+        if GetWindowDisplayAffinity(hwnd, &mut affinity).is_ok() {
+            affinity == WDA_EXCLUDEFROMCAPTURE.0
+        } else {
+            false
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = hwnd_raw;
+        true
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SingleInstanceError {
+    AlreadyRunning,
+    OsError(String),
+}
+
+#[cfg(windows)]
+const WM_KURONURI_ACTIVATE: u32 = WM_APP + 0x4B4E;
+#[cfg(windows)]
+const ACTIVATION_WINDOW_CLASS: PCWSTR = w!("KuroNuriActivationHost");
+#[cfg(windows)]
+static ACTIVATION_CALLBACK: Mutex<Option<Arc<dyn Fn() + Send + Sync>>> = Mutex::new(None);
+
+#[cfg(windows)]
+unsafe extern "system" fn activation_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_KURONURI_ACTIVATE {
+        let cb_opt = ACTIVATION_CALLBACK
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().cloned());
+        if let Some(cb) = cb_opt {
+            cb();
+        }
+        return LRESULT(0);
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+pub struct ActivationListenerHandle {
+    stop_flag: Arc<AtomicBool>,
+    #[cfg(windows)]
+    thread_id: Arc<std::sync::atomic::AtomicU32>,
+    #[cfg(windows)]
+    join_handle: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl ActivationListenerHandle {
+    pub fn stop(&self) {
+        self.stop_flag.store(true, Ordering::SeqCst);
+        #[cfg(windows)]
+        {
+            let tid = self.thread_id.load(Ordering::SeqCst);
+            if tid != 0 {
+                for _ in 0..10 {
+                    let posted = unsafe { PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0)) };
+                    if posted.is_ok() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            }
+            if let Ok(mut slot) = self.join_handle.lock() {
+                if let Some(jh) = slot.take() {
+                    let _ = jh.join();
+                }
+            }
+            if let Ok(mut cb_slot) = ACTIVATION_CALLBACK.lock() {
+                *cb_slot = None;
+            }
+        }
+    }
+}
+
+/// 2重起動インスタンスからの活性化通知を受信し、既存プロセス自身の show_main_window_protected 経由で表示させる専用メッセージウィンドウ
+pub fn start_activation_listener<F>(on_activate: F) -> ActivationListenerHandle
+where
+    F: Fn() + Send + Sync + 'static,
+{
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    #[cfg(windows)]
+    let thread_id = Arc::new(std::sync::atomic::AtomicU32::new(0));
+
+    #[cfg(windows)]
+    let join_handle = {
+        if let Ok(mut cb_slot) = ACTIVATION_CALLBACK.lock() {
+            *cb_slot = Some(Arc::new(on_activate));
+        }
+        let stop = stop_flag.clone();
+        let tid_slot = thread_id.clone();
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let jh = std::thread::Builder::new()
+            .name("kuronuri-activate-host".to_string())
+            .spawn(move || unsafe {
+                let mut msg = MSG::default();
+                let _ = PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_NOREMOVE);
+                tid_slot.store(GetCurrentThreadId(), Ordering::SeqCst);
+
+                let wc = WNDCLASSW {
+                    lpfnWndProc: Some(activation_wnd_proc),
+                    lpszClassName: ACTIVATION_WINDOW_CLASS,
+                    ..Default::default()
+                };
+                let _ = RegisterClassW(&wc);
+                let Ok(hwnd) = CreateWindowExW(
+                    Default::default(),
+                    ACTIVATION_WINDOW_CLASS,
+                    w!("KuroNuriActivate"),
+                    Default::default(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    HWND_MESSAGE,
+                    None,
+                    None,
+                    None,
+                ) else {
+                    let _ = ready_tx.send(());
+                    return;
+                };
+                let _ = ready_tx.send(());
+
+                loop {
+                    if stop.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let ret = GetMessageW(&mut msg, HWND::default(), 0, 0).0;
+                    if ret <= 0 {
+                        break;
+                    }
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+
+                let _ = DestroyWindow(hwnd);
+            })
+            .ok();
+        if jh.is_some() {
+            let _ = ready_rx.recv_timeout(std::time::Duration::from_millis(500));
+        }
+        Mutex::new(jh)
+    };
+
+    #[cfg(not(windows))]
+    let _ = on_activate;
+
+    ActivationListenerHandle {
+        stop_flag,
+        #[cfg(windows)]
+        thread_id,
+        #[cfg(windows)]
+        join_handle,
+    }
+}
+
 /// Win32 名前付きミューテックスによるシングルインスタンス排他ガード（#27 多重起動によるVault分裂・競合防止）
 pub struct SingleInstanceGuard {
     #[cfg(windows)]
@@ -694,20 +934,24 @@ impl Drop for SingleInstanceGuard {
 }
 
 impl SingleInstanceGuard {
-    pub fn acquire() -> Result<Self, String> {
+    pub fn acquire() -> Result<Self, SingleInstanceError> {
         #[cfg(windows)]
         unsafe {
             let handle = CreateMutexW(None, false, w!("Local\\KuroNuri_SingleInstance_Mutex"))
-                .map_err(|e| format!("CreateMutexW 失敗: {e}"))?;
+                .map_err(|e| SingleInstanceError::OsError(format!("CreateMutexW 失敗: {e}")))?;
             if GetLastError() == ERROR_ALREADY_EXISTS {
-                if let Ok(existing_hwnd) = FindWindowW(None, w!("KuroNuri")) {
-                    if !existing_hwnd.0.is_null() {
-                        let _ = ShowWindow(existing_hwnd, SW_RESTORE);
-                        let _ = SetForegroundWindow(existing_hwnd);
+                if let Ok(existing_host) = FindWindowExW(
+                    HWND_MESSAGE,
+                    HWND::default(),
+                    ACTIVATION_WINDOW_CLASS,
+                    PCWSTR::null(),
+                ) {
+                    if !existing_host.0.is_null() {
+                        let _ = PostMessageW(existing_host, WM_KURONURI_ACTIVATE, WPARAM(0), LPARAM(0));
                     }
                 }
                 let _ = CloseHandle(handle);
-                return Err("KuroNuri は既に起動しています".to_string());
+                return Err(SingleInstanceError::AlreadyRunning);
             }
             Ok(Self { handle })
         }
@@ -783,12 +1027,19 @@ mod tests {
         );
         assert!(guard.consume_physical_confirmation(2_000, true).is_err());
 
-        // 純粋な物理クリック後はワンタイム許可され、2回目は消費済みで拒否されること
+        // 純粋な物理クリック(WM_LBUTTONUP)後はワンタイム許可され、2回目は消費済みで拒否されること
         assert_eq!(
             guard.record_mouse_event(MOUSE_MSG_LBUTTONUP, 0),
             InputValidation::PhysicalAllowed
         );
         assert!(guard.consume_physical_confirmation(2_000, true).is_ok());
+        assert!(guard.consume_physical_confirmation(2_000, true).is_err());
+
+        // R11: 1クリック1トークン厳守（WM_LBUTTONDOWN 単体ではトークン発行されないこと）
+        assert_eq!(
+            guard.record_mouse_event(MOUSE_MSG_LBUTTONDOWN, 0),
+            InputValidation::PhysicalAllowed
+        );
         assert!(guard.consume_physical_confirmation(2_000, true).is_err());
     }
 

@@ -1,4 +1,4 @@
-use crate::core::image_redactor::RawRgbaImage;
+use crate::core::image_redactor::{MAX_IMAGE_DIM, RawRgbaImage};
 use zeroize::Zeroizing;
 
 #[cfg(windows)]
@@ -14,8 +14,8 @@ use windows::Win32::{
         ID3D11Texture2D,
     },
     Graphics::Dxgi::Common::{
-        DXGI_MODE_ROTATION, DXGI_MODE_ROTATION_ROTATE90, DXGI_MODE_ROTATION_ROTATE180,
-        DXGI_MODE_ROTATION_ROTATE270,
+        DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, DXGI_MODE_ROTATION,
+        DXGI_MODE_ROTATION_ROTATE90, DXGI_MODE_ROTATION_ROTATE180, DXGI_MODE_ROTATION_ROTATE270,
     },
     Graphics::Dxgi::{
         CreateDXGIFactory1, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, IDXGIFactory1,
@@ -145,6 +145,12 @@ fn rotation_to_code(rot: DXGI_MODE_ROTATION) -> u32 {
 
 #[cfg(windows)]
 fn capture_via_dxgi(bounds: VirtualScreenRect) -> Result<RawRgbaImage, String> {
+    if bounds.width > MAX_IMAGE_DIM || bounds.height > MAX_IMAGE_DIM {
+        return Err(format!(
+            "画面解像度が上限({MAX_IMAGE_DIM})を超過しています: {}x{}",
+            bounds.width, bounds.height
+        ));
+    }
     unsafe {
         let factory: IDXGIFactory1 = CreateDXGIFactory1()
             .map_err(|e| format!("CreateDXGIFactory1 失敗: {e}"))?;
@@ -234,6 +240,7 @@ fn capture_via_dxgi(bounds: VirtualScreenRect) -> Result<RawRgbaImage, String> {
                                 acquired_resource = resource;
                                 break;
                             }
+                            drop(resource);
                             let _ = dupl.ReleaseFrame();
                             std::thread::sleep(std::time::Duration::from_millis(20));
                         }
@@ -258,65 +265,87 @@ fn capture_via_dxgi(bounds: VirtualScreenRect) -> Result<RawRgbaImage, String> {
                 };
 
                 let rot_code = rotation_to_code(desc.Rotation);
-                let copy_res = (|| -> Result<(), String> {
-                    let tex: ID3D11Texture2D = res
-                        .cast()
-                        .map_err(|e| format!("Texture2D キャスト失敗: {e}"))?;
-                    let mut tdesc = D3D11_TEXTURE2D_DESC::default();
-                    tex.GetDesc(&mut tdesc);
-                    tdesc.Usage = D3D11_USAGE_STAGING;
-                    tdesc.BindFlags = 0;
-                    tdesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
-                    tdesc.MiscFlags = 0;
-
-                    let mut staging: Option<ID3D11Texture2D> = None;
-                    device
-                        .CreateTexture2D(&tdesc, None, Some(&mut staging))
-                        .map_err(|e| format!("Staging Texture 作成失敗: {e}"))?;
-                    let staging = staging.ok_or_else(|| "Staging Texture が空です".to_string())?;
-                    context.CopyResource(&staging, &tex);
-
-                    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-                    context
-                        .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-                        .map_err(|e| format!("Staging Map 失敗: {e}"))?;
-
-                    let mon_x = desc.DesktopCoordinates.left;
-                    let mon_y = desc.DesktopCoordinates.top;
-                    let tex_w = tdesc.Width;
-                    let tex_h = tdesc.Height;
-
-                    for ty in 0..tex_h {
-                        let src_row_ptr = (mapped.pData as *const u8)
-                            .add((ty as usize) * (mapped.RowPitch as usize));
-                        for tx in 0..tex_w {
-                            let (rx, ry) = map_rotated_pixel(tx, ty, tex_w, tex_h, rot_code);
-                            let dst_x = mon_x + rx as i32 - bounds.x;
-                            let dst_y = mon_y + ry as i32 - bounds.y;
-                            if dst_x < 0
-                                || dst_y < 0
-                                || dst_x >= bounds.width as i32
-                                || dst_y >= bounds.height as i32
-                            {
-                                continue;
-                            }
-                            let s = (tx as usize) * 4;
-                            let b = *src_row_ptr.add(s);
-                            let g = *src_row_ptr.add(s + 1);
-                            let r = *src_row_ptr.add(s + 2);
-                            let d = ((dst_y as usize) * (bounds.width as usize) + (dst_x as usize))
-                                * 4;
-                            canvas[d] = r;
-                            canvas[d + 1] = g;
-                            canvas[d + 2] = b;
-                            canvas[d + 3] = 255;
+                let copy_res = {
+                    let res_inner = res;
+                    (|| -> Result<(), String> {
+                        let tex: ID3D11Texture2D = res_inner
+                            .cast()
+                            .map_err(|e| format!("Texture2D キャスト失敗: {e}"))?;
+                        let mut tdesc = D3D11_TEXTURE2D_DESC::default();
+                        tex.GetDesc(&mut tdesc);
+                        if tdesc.Format != DXGI_FORMAT_B8G8R8A8_UNORM
+                            && tdesc.Format != DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+                        {
+                            return Err(format!(
+                                "未対応のDXGIピクセル形式(HDR等)です: {:?}",
+                                tdesc.Format
+                            ));
                         }
-                    }
+                        tdesc.Usage = D3D11_USAGE_STAGING;
+                        tdesc.BindFlags = 0;
+                        tdesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+                        tdesc.MiscFlags = 0;
 
-                    context.Unmap(&staging, 0);
-                    Ok(())
-                })();
+                        let mut staging: Option<ID3D11Texture2D> = None;
+                        device
+                            .CreateTexture2D(&tdesc, None, Some(&mut staging))
+                            .map_err(|e| format!("Staging Texture 作成失敗: {e}"))?;
+                        let staging =
+                            staging.ok_or_else(|| "Staging Texture が空です".to_string())?;
+                        context.CopyResource(&staging, &tex);
 
+                        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                        context
+                            .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                            .map_err(|e| format!("Staging Map 失敗: {e}"))?;
+
+                        let mon_x = desc.DesktopCoordinates.left;
+                        let mon_y = desc.DesktopCoordinates.top;
+                        let tex_w = tdesc.Width;
+                        let tex_h = tdesc.Height;
+                        let min_row_bytes = (tex_w as usize).checked_mul(4);
+                        let map_res = if mapped.pData.is_null()
+                            || min_row_bytes.is_none_or(|min_b| (mapped.RowPitch as usize) < min_b)
+                        {
+                            Err("Mapped Subresource のポインタまたは RowPitch が不正です".to_string())
+                        } else {
+                            for ty in 0..tex_h {
+                                let src_row_ptr = (mapped.pData as *const u8)
+                                    .add((ty as usize) * (mapped.RowPitch as usize));
+                                for tx in 0..tex_w {
+                                    let (rx, ry) =
+                                        map_rotated_pixel(tx, ty, tex_w, tex_h, rot_code);
+                                    let dst_x = mon_x + rx as i32 - bounds.x;
+                                    let dst_y = mon_y + ry as i32 - bounds.y;
+                                    if dst_x < 0
+                                        || dst_y < 0
+                                        || dst_x >= bounds.width as i32
+                                        || dst_y >= bounds.height as i32
+                                    {
+                                        continue;
+                                    }
+                                    let s = (tx as usize) * 4;
+                                    let b = *src_row_ptr.add(s);
+                                    let g = *src_row_ptr.add(s + 1);
+                                    let r = *src_row_ptr.add(s + 2);
+                                    let d = ((dst_y as usize) * (bounds.width as usize)
+                                        + (dst_x as usize))
+                                        * 4;
+                                    canvas[d] = r;
+                                    canvas[d + 1] = g;
+                                    canvas[d + 2] = b;
+                                    canvas[d + 3] = 255;
+                                }
+                            }
+                            Ok(())
+                        };
+
+                        context.Unmap(&staging, 0);
+                        map_res
+                    })()
+                };
+
+                // ReleaseFrame 前に取得リソース COM 参照が完全にドロップ済みであることを保証
                 let _ = dupl.ReleaseFrame();
                 match copy_res {
                     Ok(()) => captured_outputs += 1,
@@ -337,12 +366,18 @@ fn capture_via_dxgi(bounds: VirtualScreenRect) -> Result<RawRgbaImage, String> {
                 "DXGI Desktop Duplication で全モニターフレームを取得できませんでした ({captured_outputs}/{expected_outputs}): {detail}"
             ));
         }
-        RawRgbaImage::from_rgba(bounds.width, bounds.height, std::mem::take(&mut *canvas))
+        RawRgbaImage::from_rgba_zeroizing(bounds.width, bounds.height, canvas)
     }
 }
 
 #[cfg(windows)]
 fn capture_via_gdi(bounds: VirtualScreenRect) -> Result<RawRgbaImage, String> {
+    if bounds.width > MAX_IMAGE_DIM || bounds.height > MAX_IMAGE_DIM {
+        return Err(format!(
+            "画面解像度が上限({MAX_IMAGE_DIM})を超過しています: {}x{}",
+            bounds.width, bounds.height
+        ));
+    }
     unsafe {
         let screen_dc = GetDC(HWND::default());
         if screen_dc.is_invalid() {
@@ -412,7 +447,7 @@ fn capture_via_gdi(bounds: VirtualScreenRect) -> Result<RawRgbaImage, String> {
                 chunk.swap(0, 2);
                 chunk[3] = 255;
             }
-            RawRgbaImage::from_rgba(bounds.width, bounds.height, std::mem::take(&mut *bgra))
+            RawRgbaImage::from_rgba_zeroizing(bounds.width, bounds.height, bgra)
         })();
 
         let _ = SelectObject(mem_dc, old_obj);
