@@ -12,7 +12,7 @@
 
 ---
 
-## 進捗状況（Phase 0〜Phase 5 ＋ 外部監査改修 Phase R1〜R7 完了）
+## 進捗状況（Phase 0〜Phase 5 ＋ 外部監査改修 Phase R1〜R8 完了）
 
 | Phase | 内容 | 状態 | 主な成果物・実測検証 |
 | :--- | :--- | :--- | :--- |
@@ -29,12 +29,13 @@
 | **Phase R5** | 監査改修：残ギャップ完全補完・全17項目100%整合 | 完了 | `H-04`/`M-04`/`C-02(UI)`/`M-05`/`H-01`/`L-01`/`L-02` 補完（`cargo test` 計22件 PASS・本番ビルド実測完了） |
 | **Phase R6** | 実運用競合解消・TTL自動解放・ビューア60秒化 | 完了 | ホットキー同期再登録・Vault TTL自動ゼロクリア・`UnmaskViewer` 純粋状態更新/60秒化（`cargo test` 計23件 PASS） |
 | **Phase R7** | メモリフォレンジック・認証厳格化・検知抜け是正 | 完了 | キー打鍵バイパス/領域外クリック拒否・WDA未適用アンマスク拒否・0バイト辞書拒否・`Zeroizing`徹底・偽`[KN:`耐性・カード/トークン/日本語助詞検知強化（`cargo test` 計23件 PASS） |
+| **Phase R8** | OS保護・画像/OCR安全化・多重起動排他制御 | 完了 | DXGI全モニター検証・`CF_DIB`上限/`BI_BITFIELDS`・OCR MTA分離/3pxパディング・クリップボード上限/CAS消去・ホットキー競合ロールバック・`SingleInstanceGuard`（`cargo test` 計25件 PASS） |
 
 ---
 
 ## 検収テスト実測結果（T-01〜T-08）
 
-`cargo test --manifest-path src-tauri\Cargo.toml -- --nocapture` 実行結果：**23 passed / 0 failed / 0 ignored**（ライブラリ単体 21件 ＋ 統合監査 2件）
+`cargo test --manifest-path src-tauri\Cargo.toml -- --nocapture` 実行結果：**25 passed / 0 failed / 0 ignored**（ライブラリ単体 23件 ＋ 統合監査 2件）
 
 | テストID | 対象 | 検証内容と実測結果 |
 | :--- | :--- | :--- |

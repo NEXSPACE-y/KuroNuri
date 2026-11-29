@@ -5,6 +5,8 @@ use crate::storage::encrypted_dict::EncryptedDictionary;
 use serde::Serialize;
 
 #[cfg(windows)]
+use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+#[cfg(windows)]
 use windows::core::HSTRING;
 #[cfg(windows)]
 use windows::Globalization::Language as WinRtLanguage;
@@ -101,19 +103,23 @@ fn deduplicate_suggestions(mut list: Vec<OcrSuggestion>) -> Vec<OcrSuggestion> {
     out
 }
 
+const OCR_PADDING_PX: u32 = 3;
+
 /// 1行分のOCRテキストと単語座標列から、3層検知エンジンにヒットした領域のみを抽出する
 fn match_line_words_to_suggestions(
     line_text: &str,
     words: &[WordBox],
     dict: &EncryptedDictionary,
     detector_cfg: &DetectorConfig,
+    image_width: u32,
+    image_height: u32,
 ) -> Result<Vec<OcrSuggestion>, String> {
     if line_text.trim().is_empty() || words.is_empty() {
         return Ok(Vec::new());
     }
 
     let mapping = NormalizedMapping::build(line_text);
-    let norm = &mapping.normalized;
+    let norm = mapping.normalized.as_str();
     let ai = BuiltinAiDetector::new();
 
     let regex_spans = detect_regex_spans(norm);
@@ -150,11 +156,15 @@ fn match_line_words_to_suggestions(
         }
 
         if hit && max_x > min_x && max_y > min_y {
+            let pad_x0 = min_x.saturating_sub(OCR_PADDING_PX);
+            let pad_y0 = min_y.saturating_sub(OCR_PADDING_PX);
+            let pad_x1 = max_x.saturating_add(OCR_PADDING_PX).min(image_width.max(1));
+            let pad_y1 = max_y.saturating_add(OCR_PADDING_PX).min(image_height.max(1));
             suggestions.push(OcrSuggestion {
-                x: min_x,
-                y: min_y,
-                width: max_x - min_x,
-                height: max_y - min_y,
+                x: pad_x0,
+                y: pad_y0,
+                width: pad_x1.saturating_sub(pad_x0),
+                height: pad_y1.saturating_sub(pad_y0),
                 category: span.category.to_string(),
             });
         }
@@ -163,18 +173,17 @@ fn match_line_words_to_suggestions(
     Ok(suggestions)
 }
 
-/// Windows.Media.Ocr を用いて生 RGBA バッファからオフラインで赤枠候補を抽出する（ファイル書き出し無し）
-pub fn detect_ocr_suggestions(
-    image: &RawRgbaImage,
+#[cfg(windows)]
+fn detect_ocr_suggestions_winrt(
+    width: u32,
+    height: u32,
+    pixels: &[u8],
     dict: &EncryptedDictionary,
     detector_cfg: &DetectorConfig,
 ) -> Result<Vec<OcrSuggestion>, String> {
-    #[cfg(windows)]
-    {
-        if image.width == 0 || image.height == 0 {
-            return Ok(Vec::new());
-        }
+    let com_initialized = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
 
+    let result = (|| -> Result<Vec<OcrSuggestion>, String> {
         let engine = OcrEngine::TryCreateFromUserProfileLanguages()
             .or_else(|_| {
                 let ja = WinRtLanguage::CreateLanguage(&HSTRING::from("ja-JP"))?;
@@ -184,11 +193,15 @@ pub fn detect_ocr_suggestions(
                 let en = WinRtLanguage::CreateLanguage(&HSTRING::from("en-US"))?;
                 OcrEngine::TryCreateFromLanguage(&en)
             })
-            .map_err(|e| format!("Windows.Media.Ocr エンジンの初期化に失敗しました: {e}"))?;
+            .map_err(|e| {
+                format!(
+                    "Windows.Media.Ocr エンジンの初期化に失敗しました（Windows 設定の言語と地域から OCR/手書き用言語パックが導入されているか確認してください）: {e}"
+                )
+            })?;
 
         let writer = DataWriter::new().map_err(|e| format!("DataWriter 作成失敗: {e}"))?;
         writer
-            .WriteBytes(&image.pixels)
+            .WriteBytes(pixels)
             .map_err(|e| format!("OCR バッファ書き込み失敗: {e}"))?;
         let ibuffer = writer
             .DetachBuffer()
@@ -197,8 +210,8 @@ pub fn detect_ocr_suggestions(
         let bitmap = SoftwareBitmap::CreateCopyWithAlphaFromBuffer(
             &ibuffer,
             BitmapPixelFormat::Rgba8,
-            image.width as i32,
-            image.height as i32,
+            width as i32,
+            height as i32,
             BitmapAlphaMode::Ignore,
         )
         .map_err(|e| format!("SoftwareBitmap 生成に失敗しました: {e}"))?;
@@ -249,11 +262,53 @@ pub fn detect_ocr_suggestions(
                 &word_boxes,
                 dict,
                 detector_cfg,
+                width,
+                height,
             )?;
             all_suggestions.extend(matched);
         }
 
         Ok(deduplicate_suggestions(all_suggestions))
+    })();
+
+    if com_initialized {
+        unsafe {
+            CoUninitialize();
+        }
+    }
+    result
+}
+
+/// Windows.Media.Ocr を MTA 専用スレッド上で実行し、生 RGBA バッファからオフラインで赤枠候補を抽出する（STA デッドロック防止）
+pub fn detect_ocr_suggestions(
+    image: &RawRgbaImage,
+    dict: &EncryptedDictionary,
+    detector_cfg: &DetectorConfig,
+) -> Result<Vec<OcrSuggestion>, String> {
+    #[cfg(windows)]
+    {
+        if image.width == 0 || image.height == 0 {
+            return Ok(Vec::new());
+        }
+        let width = image.width;
+        let height = image.height;
+        let pixels = zeroize::Zeroizing::new(image.pixels.as_slice().to_vec());
+        let mut dict_snapshot = EncryptedDictionary::new();
+        for term in dict.list_terms() {
+            dict_snapshot.add_term(&term);
+        }
+        let cfg_clone = detector_cfg.clone();
+
+        let join_res = std::thread::Builder::new()
+            .name("kuronuri-ocr-mta".to_string())
+            .spawn(move || detect_ocr_suggestions_winrt(width, height, &pixels, &dict_snapshot, &cfg_clone))
+            .map_err(|e| format!("OCR ワーカースレッド起動に失敗しました: {e}"))?
+            .join();
+
+        match join_res {
+            Ok(inner) => inner,
+            Err(_) => Err("OCR ワーカースレッドが異常終了しました".to_string()),
+        }
     }
 
     #[cfg(not(windows))]
@@ -290,12 +345,25 @@ mod tests {
         assert!(line.contains("黒塗株式会社"));
         assert!(line.contains("alice@example.com sk-proj-AbCdEfGhIjKlMnOpQr"));
 
-        let matched = match_line_words_to_suggestions(&line, &boxes, &dict, &cfg).expect("match");
+        let matched =
+            match_line_words_to_suggestions(&line, &boxes, &dict, &cfg, 600, 100).expect("match");
         let deduped = deduplicate_suggestions(matched);
         assert_eq!(deduped.len(), 3, "deduped={deduped:?}");
-        assert_eq!(deduped[0].x, 50);
-        assert_eq!(deduped[0].width, 96);
-        assert_eq!(deduped[1].x, 160);
-        assert_eq!(deduped[2].x, 320);
+        // OCR_PADDING_PX (3px) が付与され境界内へクランプされること
+        assert_eq!(deduped[0].x, 47);
+        assert_eq!(deduped[0].width, 102);
+        assert_eq!(deduped[1].x, 157);
+        assert_eq!(deduped[2].x, 317);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ocr_real_engine_completes_without_sta_deadlock() {
+        let img = RawRgbaImage::filled(64, 32, [255, 255, 255, 255]).expect("dummy img");
+        let dict = EncryptedDictionary::new();
+        let cfg = DetectorConfig::default();
+        let res = detect_ocr_suggestions(&img, &dict, &cfg)
+            .expect("Windows.Media.Ocr 実機エンジンがエラー/デッドロックなく完走すること");
+        assert!(res.is_empty());
     }
 }

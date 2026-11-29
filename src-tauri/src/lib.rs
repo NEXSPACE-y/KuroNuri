@@ -156,9 +156,7 @@ fn register_app_hotkeys(app_handle: &AppHandle, cfg: &AppConfig) -> HotkeyHandle
         &cfg.unmask_hotkey,
         move |action| match action {
             HotkeyAction::NativeCapture => {
-                if let Ok(captured) = capture_virtual_desktop() {
-                    store_new_image_session(&handle_hk, captured.image, "capture");
-                }
+                let _ = capture_virtual_desktop_hiding_main(&handle_hk);
             }
             HotkeyAction::MaskClipboardText => {
                 let res = mask_clipboard_text_internal(&handle_hk);
@@ -169,6 +167,31 @@ fn register_app_hotkeys(app_handle: &AppHandle, cfg: &AppConfig) -> HotkeyHandle
             }
         },
     )
+}
+
+fn capture_virtual_desktop_hiding_main(app: &AppHandle) -> Result<(), String> {
+    let was_visible = app
+        .get_webview_window("main")
+        .and_then(|w| w.is_visible().ok())
+        .unwrap_or(false);
+    if was_visible {
+        if let Some(win) = app.get_webview_window("main") {
+            let _ = win.hide();
+            std::thread::sleep(std::time::Duration::from_millis(160));
+        }
+    }
+    match capture_virtual_desktop() {
+        Ok(captured) => {
+            store_new_image_session(app, captured.image, "capture");
+            Ok(())
+        }
+        Err(err) => {
+            if was_visible {
+                show_main_window_protected(app, None);
+            }
+            Err(err)
+        }
+    }
 }
 
 fn bring_main_window_to_front(app: &AppHandle, route: &str) {
@@ -266,16 +289,53 @@ fn update_config(
     new_config: AppConfig,
 ) -> Result<AppConfig, String> {
     new_config.validate()?;
-    new_config.save_to(&state.config_path)?;
 
-    let hotkeys_changed = {
-        let mut cfg = state.config.lock().map_err(|_| "設定ロック失敗".to_string())?;
+    let (prev_cfg, hotkeys_changed) = {
+        let cfg = state.config.lock().map_err(|_| "設定ロック失敗".to_string())?;
         let changed = cfg.capture_hotkey != new_config.capture_hotkey
             || cfg.text_mask_hotkey != new_config.text_mask_hotkey
             || cfg.unmask_hotkey != new_config.unmask_hotkey;
-        *cfg = new_config.clone();
-        changed
+        (cfg.clone(), changed)
     };
+
+    if hotkeys_changed {
+        let mut hk_slot = state
+            .hotkey_handle
+            .lock()
+            .map_err(|_| "ホットキーロック失敗".to_string())?;
+        if let Some(old_hk) = hk_slot.take() {
+            old_hk.stop();
+        }
+        let new_hk = register_app_hotkeys(&app, &new_config);
+        let failed = new_hk.failed_specs();
+        if !failed.is_empty() {
+            new_hk.stop();
+            let restored_hk = register_app_hotkeys(&app, &prev_cfg);
+            *hk_slot = Some(restored_hk);
+            return Err(format!(
+                "グローバルホットキー登録が他アプリ等と競合したため変更を中止しました: {}",
+                failed.join(", ")
+            ));
+        }
+        *hk_slot = Some(new_hk);
+    }
+
+    if let Err(err) = new_config.save_to(&state.config_path) {
+        if hotkeys_changed {
+            if let Ok(mut hk_slot) = state.hotkey_handle.lock() {
+                if let Some(cur_hk) = hk_slot.take() {
+                    cur_hk.stop();
+                }
+                *hk_slot = Some(register_app_hotkeys(&app, &prev_cfg));
+            }
+        }
+        return Err(err);
+    }
+
+    {
+        let mut cfg = state.config.lock().map_err(|_| "設定ロック失敗".to_string())?;
+        *cfg = new_config.clone();
+    }
     if let Ok(mut vault) = state.vault.lock() {
         vault.set_ttl_secs(new_config.vault_ttl_secs);
     }
@@ -284,16 +344,8 @@ fn update_config(
             w.set_enabled(new_config.snipping_watch_enabled);
         }
     }
-    if hotkeys_changed {
-        if let Ok(mut hk_slot) = state.hotkey_handle.lock() {
-            if let Some(old_hk) = hk_slot.take() {
-                old_hk.stop();
-            }
-            *hk_slot = Some(register_app_hotkeys(&app, &new_config));
-        }
-    }
     if let Ok(mut warnings) = state.startup_warnings.lock() {
-        warnings.retain(|w| !w.contains("config.toml"));
+        warnings.retain(|w| !w.contains("config.toml") && !w.contains("ホットキー"));
     }
     refresh_tray_menu(&app, new_config.language, new_config.snipping_watch_enabled);
     Ok(new_config)
@@ -383,19 +435,30 @@ fn get_dict_status(state: tauri::State<'_, AppState>) -> Result<DictStatusInfo, 
 
 #[tauri::command]
 fn reset_corrupted_dict(state: tauri::State<'_, AppState>) -> Result<Vec<String>, String> {
+    let mut backup_path_opt = None;
     if state.dict_path.exists() {
-        let ts = std::time::SystemTime::now()
+        let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
+            .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let backup_name = format!("dictionary.enc.corrupt.{ts}.bak");
+        let backup_name = format!(
+            "dictionary.enc.corrupt.{}.{}.bak",
+            nanos,
+            std::process::id()
+        );
         let backup_path = state.dict_path.with_file_name(backup_name);
         std::fs::rename(&state.dict_path, &backup_path)
             .map_err(|e| format!("破損辞書の退避リネームに失敗しました: {e}"))?;
+        backup_path_opt = Some(backup_path);
     }
 
     let fresh = EncryptedDictionary::new();
-    fresh.save_encrypted(&state.dict_path)?;
+    if let Err(err) = fresh.save_encrypted(&state.dict_path) {
+        if let Some(bp) = backup_path_opt {
+            let _ = std::fs::rename(&bp, &state.dict_path);
+        }
+        return Err(err);
+    }
 
     {
         let mut dict_guard = state.dict.lock().map_err(|_| "辞書ロック失敗".to_string())?;
@@ -434,8 +497,17 @@ fn add_dict_entry(state: tauri::State<'_, AppState>, term: String) -> Result<Vec
         ));
     }
     let mut dict = state.dict.lock().map_err(|_| "辞書ロック失敗".to_string())?;
-    dict.add_term(&term);
-    dict.save_encrypted(&state.dict_path)?;
+    let snapshot = dict.list_terms();
+    if dict.add_term(&term) {
+        if let Err(err) = dict.save_encrypted(&state.dict_path) {
+            let mut rollback = EncryptedDictionary::new();
+            for old_term in snapshot {
+                rollback.add_term(&old_term);
+            }
+            *dict = rollback;
+            return Err(err);
+        }
+    }
     Ok(dict.list_terms())
 }
 
@@ -452,8 +524,17 @@ fn remove_dict_entry(state: tauri::State<'_, AppState>, term: String) -> Result<
         ));
     }
     let mut dict = state.dict.lock().map_err(|_| "辞書ロック失敗".to_string())?;
-    dict.remove_term(&term);
-    dict.save_encrypted(&state.dict_path)?;
+    let snapshot = dict.list_terms();
+    if dict.remove_term(&term) {
+        if let Err(err) = dict.save_encrypted(&state.dict_path) {
+            let mut rollback = EncryptedDictionary::new();
+            for old_term in snapshot {
+                rollback.add_term(&old_term);
+            }
+            *dict = rollback;
+            return Err(err);
+        }
+    }
     Ok(dict.list_terms())
 }
 
@@ -586,10 +667,7 @@ fn copy_unmasked_with_auto_clear(
 
 #[tauri::command]
 fn start_native_capture(app: AppHandle) -> Result<(), String> {
-    // キャプチャ直前に自ウィンドウが写り込まないよう一瞬隠すことも可能だが、WDA_EXCLUDEFROMCAPTURE 適用済み
-    let captured = capture_virtual_desktop()?;
-    store_new_image_session(&app, captured.image, "capture");
-    Ok(())
+    capture_virtual_desktop_hiding_main(&app)
 }
 
 #[tauri::command]
@@ -603,7 +681,7 @@ fn get_active_image_preview(
     let Some(session) = slot.as_ref() else {
         return Ok(None);
     };
-    let clean_png = session.image.encode_clean_png()?;
+    let clean_png = Zeroizing::new(session.image.encode_clean_png()?);
     let data_url = format!("data:image/png;base64,{}", encode_base64(&clean_png));
     Ok(Some(ImagePreviewResponse {
         width: session.image.width,
@@ -615,7 +693,7 @@ fn get_active_image_preview(
 }
 
 #[tauri::command]
-fn run_local_ocr_suggestions(
+async fn run_local_ocr_suggestions(
     state: tauri::State<'_, AppState>,
     crop_rect: Option<RedactRect>,
 ) -> Result<Vec<OcrSuggestion>, String> {
@@ -625,21 +703,38 @@ fn run_local_ocr_suggestions(
         .map_err(|_| "設定ロック失敗".to_string())?
         .clone();
     let d_cfg = detector_cfg_from(&cfg);
-    let dict = state.dict.lock().map_err(|_| "辞書ロック失敗".to_string())?;
-    let slot = state
-        .active_image
-        .lock()
-        .map_err(|_| "画像セッションロック失敗".to_string())?;
-    let Some(session) = slot.as_ref() else {
-        return Err("編集中の画像セッションがありません".to_string());
+    let dict_terms = {
+        let dict = state.dict.lock().map_err(|_| "辞書ロック失敗".to_string())?;
+        dict.list_terms()
+    };
+    let target_image = {
+        let slot = state
+            .active_image
+            .lock()
+            .map_err(|_| "画像セッションロック失敗".to_string())?;
+        let Some(session) = slot.as_ref() else {
+            return Err("編集中の画像セッションがありません".to_string());
+        };
+        if let Some(crop) = crop_rect {
+            session.image.crop(crop)?
+        } else {
+            RawRgbaImage::from_rgba(
+                session.image.width,
+                session.image.height,
+                session.image.pixels.as_slice().to_vec(),
+            )?
+        }
     };
 
-    if let Some(crop) = crop_rect {
-        let cropped = session.image.crop(crop)?;
-        detect_ocr_suggestions(&cropped, &dict, &d_cfg)
-    } else {
-        detect_ocr_suggestions(&session.image, &dict, &d_cfg)
-    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut dict_snap = EncryptedDictionary::new();
+        for term in dict_terms {
+            dict_snap.add_term(&term);
+        }
+        detect_ocr_suggestions(&target_image, &dict_snap, &d_cfg)
+    })
+    .await
+    .map_err(|e| format!("ローカル OCR タスク実行に失敗しました: {e}"))?
 }
 
 #[tauri::command]
@@ -852,6 +947,15 @@ pub fn run() {
 
             // グローバルホットキー起動
             let hk = register_app_hotkeys(&handle, &config);
+            let failed_hotkeys = hk.failed_specs();
+            if !failed_hotkeys.is_empty() {
+                if let Ok(mut warnings) = handle.state::<AppState>().startup_warnings.lock() {
+                    warnings.push(format!(
+                        "一部のグローバルホットキー登録に失敗しました（他アプリと競合）: {}",
+                        failed_hotkeys.join(", ")
+                    ));
+                }
+            }
             if let Ok(mut slot) = handle.state::<AppState>().hotkey_handle.lock() {
                 *slot = Some(hk);
             }
@@ -877,9 +981,7 @@ pub fn run() {
                         }
                     }
                     MENU_NATIVE_CAPTURE => {
-                        if let Ok(captured) = capture_virtual_desktop() {
-                            store_new_image_session(app_h, captured.image, "capture");
-                        }
+                        let _ = capture_virtual_desktop_hiding_main(app_h);
                     }
                     MENU_MASK_TEXT_NOW => {
                         let _ = mask_clipboard_text_internal(app_h);
@@ -906,13 +1008,19 @@ pub fn run() {
 
             Ok(())
         })
-        .on_window_event(|window, event| {
-            if let WindowEvent::CloseRequested { api, .. } = event {
+        .on_window_event(|window, event| match event {
+            WindowEvent::CloseRequested { api, .. } => {
                 // ×ボタン押下時は常駐を維持してトレイへ格納し、画面上の一時機密表示を消去通知
                 api.prevent_close();
                 let _ = window.app_handle().emit("kuronuri://window-hidden", true);
                 let _ = window.hide();
             }
+            WindowEvent::Resized(_) => {
+                if window.is_minimized().unwrap_or(false) {
+                    let _ = window.app_handle().emit("kuronuri://window-hidden", true);
+                }
+            }
+            _ => {}
         })
         .invoke_handler(tauri::generate_handler![
             get_config,

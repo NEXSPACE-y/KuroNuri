@@ -24,6 +24,8 @@ use windows::Win32::{
 
 const CF_DIB_FMT: u32 = 8;
 const CF_UNICODETEXT_FMT: u32 = 13;
+const MAX_CLIPBOARD_TEXT_BYTES: usize = 40 * 1024 * 1024;
+const MAX_CLIPBOARD_IMAGE_BYTES: usize = 128 * 1024 * 1024;
 
 /// 自アプリ書き込み時の WM_CLIPBOARDUPDATE 無限ループを完全に遮断するガード
 pub struct ClipboardLoopGuard {
@@ -71,6 +73,15 @@ impl ClipboardLoopGuard {
 
     pub fn set_pending_auto_clear_seq(&self, seq: u32) {
         self.pending_auto_clear_seq.store(seq, Ordering::SeqCst);
+    }
+
+    pub fn clear_pending_seq_if_matches(&self, expected_seq: u32) {
+        let _ = self.pending_auto_clear_seq.compare_exchange(
+            expected_seq,
+            0,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        );
     }
 
     pub fn clear_pending_if_still_active(&self) {
@@ -249,7 +260,7 @@ fn schedule_clipboard_auto_clear(guard: Arc<ClipboardLoopGuard>, expected_seq: u
                     let _ = EmptyClipboard();
                     let _ = CloseClipboard();
                     guard.end_self_write(GetClipboardSequenceNumber());
-                    guard.set_pending_auto_clear_seq(0);
+                    guard.clear_pending_seq_if_matches(expected_seq);
                 }
             }
         })
@@ -269,6 +280,11 @@ pub fn read_clipboard_text() -> Result<Zeroizing<String>, String> {
                 .map_err(|e| format!("GetClipboardData 失敗: {e}"))?;
             let hmem = HGLOBAL(handle.0);
             let size = GlobalSize(hmem);
+            if size > MAX_CLIPBOARD_TEXT_BYTES {
+                return Err(format!(
+                    "クリップボードテキストがサイズ上限({MAX_CLIPBOARD_TEXT_BYTES} bytes)を超過しています: {size} bytes"
+                ));
+            }
             let ptr = GlobalLock(hmem);
             if ptr.is_null() {
                 return Err("クリップボードデータのロックに失敗しました".to_string());
@@ -311,6 +327,11 @@ pub fn read_clipboard_image() -> Result<RawRgbaImage, String> {
                 GetClipboardData(fmt).map_err(|e| format!("GetClipboardData(画像) 失敗: {e}"))?;
             let hmem = HGLOBAL(handle.0);
             let size = GlobalSize(hmem);
+            if size > MAX_CLIPBOARD_IMAGE_BYTES {
+                return Err(format!(
+                    "クリップボード画像がサイズ上限({MAX_CLIPBOARD_IMAGE_BYTES} bytes)を超過しています: {size} bytes"
+                ));
+            }
             let ptr = GlobalLock(hmem);
             if ptr.is_null() || size == 0 {
                 return Err("クリップボード画像のロックに失敗しました".to_string());

@@ -4,8 +4,13 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(windows)]
+use windows::core::w;
+#[cfg(windows)]
 use windows::Win32::{
-    Foundation::{CloseHandle, HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM},
+    Foundation::{
+        CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, LRESULT, RECT,
+        WPARAM,
+    },
     Security::{
         ACL, CreateWellKnownSid, GetTokenInformation, NO_INHERITANCE, PSID, TOKEN_QUERY,
         TOKEN_USER, TokenUser, WinLocalSystemSid,
@@ -15,15 +20,17 @@ use windows::Win32::{
         SetSecurityInfo, TRUSTEE_IS_SID, TRUSTEE_IS_USER, TRUSTEE_W,
     },
     System::Threading::{
-        GetCurrentProcess, GetCurrentThreadId, GetProcessAffinityMask, OpenProcessToken,
-        ProcessDynamicCodePolicy, ProcessExtensionPointDisablePolicy, ProcessImageLoadPolicy,
-        ProcessSignaturePolicy, SetProcessAffinityMask, SetProcessMitigationPolicy,
+        CreateMutexW, GetCurrentProcess, GetCurrentThreadId, GetProcessAffinityMask,
+        OpenProcessToken, ProcessDynamicCodePolicy, ProcessExtensionPointDisablePolicy,
+        ProcessImageLoadPolicy, ProcessSignaturePolicy, SetProcessAffinityMask,
+        SetProcessMitigationPolicy,
     },
     UI::WindowsAndMessaging::{
-        CallNextHookEx, DispatchMessageW, GA_ROOT, GetAncestor, GetForegroundWindow, GetMessageW,
-        GetWindowRect, HHOOK, KBDLLHOOKSTRUCT, LLKHF_INJECTED, LLKHF_LOWER_IL_INJECTED,
-        LLMHF_INJECTED, LLMHF_LOWER_IL_INJECTED, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, PeekMessageW,
-        PostThreadMessageW, SetWindowDisplayAffinity, SetWindowsHookExW, TranslateMessage,
+        CallNextHookEx, DispatchMessageW, FindWindowW, GA_ROOT, GetAncestor, GetForegroundWindow,
+        GetMessageW, GetWindowRect, HHOOK, KBDLLHOOKSTRUCT, LLKHF_INJECTED,
+        LLKHF_LOWER_IL_INJECTED, LLMHF_INJECTED, LLMHF_LOWER_IL_INJECTED, MSG, MSLLHOOKSTRUCT,
+        PM_NOREMOVE, PeekMessageW, PostThreadMessageW, SW_RESTORE, SetForegroundWindow,
+        SetWindowDisplayAffinity, SetWindowsHookExW, ShowWindow, TranslateMessage,
         UnhookWindowsHookEx, WDA_EXCLUDEFROMCAPTURE, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_LBUTTONDOWN,
         WM_LBUTTONUP, WM_MOUSEMOVE, WM_QUIT,
     },
@@ -660,6 +667,54 @@ pub fn apply_exclude_from_capture(hwnd_raw: isize) -> Result<(), String> {
     {
         let _ = hwnd_raw;
         Ok(())
+    }
+}
+
+/// Win32 名前付きミューテックスによるシングルインスタンス排他ガード（#27 多重起動によるVault分裂・競合防止）
+pub struct SingleInstanceGuard {
+    #[cfg(windows)]
+    handle: HANDLE,
+}
+
+#[cfg(windows)]
+unsafe impl Send for SingleInstanceGuard {}
+#[cfg(windows)]
+unsafe impl Sync for SingleInstanceGuard {}
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        unsafe {
+            if !self.handle.is_invalid() {
+                let _ = CloseHandle(self.handle);
+                self.handle = HANDLE::default();
+            }
+        }
+    }
+}
+
+impl SingleInstanceGuard {
+    pub fn acquire() -> Result<Self, String> {
+        #[cfg(windows)]
+        unsafe {
+            let handle = CreateMutexW(None, false, w!("Local\\KuroNuri_SingleInstance_Mutex"))
+                .map_err(|e| format!("CreateMutexW 失敗: {e}"))?;
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                if let Ok(existing_hwnd) = FindWindowW(None, w!("KuroNuri")) {
+                    if !existing_hwnd.0.is_null() {
+                        let _ = ShowWindow(existing_hwnd, SW_RESTORE);
+                        let _ = SetForegroundWindow(existing_hwnd);
+                    }
+                }
+                let _ = CloseHandle(handle);
+                return Err("KuroNuri は既に起動しています".to_string());
+            }
+            Ok(Self { handle })
+        }
+        #[cfg(not(windows))]
+        {
+            Ok(Self {})
+        }
     }
 }
 

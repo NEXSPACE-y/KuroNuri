@@ -85,6 +85,7 @@ fn parse_vk(key: &str) -> Result<u32, String> {
 pub struct HotkeyHandle {
     stop_flag: Arc<AtomicBool>,
     registered_count: Arc<AtomicUsize>,
+    failed_specs: Arc<Mutex<Vec<String>>>,
     #[cfg(windows)]
     thread_id: Arc<std::sync::atomic::AtomicU32>,
     #[cfg(windows)]
@@ -94,6 +95,13 @@ pub struct HotkeyHandle {
 impl HotkeyHandle {
     pub fn registered_count(&self) -> usize {
         self.registered_count.load(Ordering::SeqCst)
+    }
+
+    pub fn failed_specs(&self) -> Vec<String> {
+        self.failed_specs
+            .lock()
+            .map(|v| v.clone())
+            .unwrap_or_default()
     }
 
     pub fn stop(&self) {
@@ -130,18 +138,23 @@ where
 {
     let stop_flag = Arc::new(AtomicBool::new(false));
     let registered_count = Arc::new(AtomicUsize::new(0));
+    let failed_specs = Arc::new(Mutex::new(Vec::new()));
     #[cfg(windows)]
     let thread_id = Arc::new(std::sync::atomic::AtomicU32::new(0));
 
     let parsed_capture = parse_hotkey_spec(capture_spec).ok();
     let parsed_mask = parse_hotkey_spec(mask_spec).ok();
     let parsed_unmask = parse_hotkey_spec(unmask_spec).ok();
+    let capture_spec_owned = capture_spec.to_string();
+    let mask_spec_owned = mask_spec.to_string();
+    let unmask_spec_owned = unmask_spec.to_string();
 
     #[cfg(windows)]
     let join_handle = {
         let stop = stop_flag.clone();
         let tid_slot = thread_id.clone();
         let reg_count_slot = registered_count.clone();
+        let failed_slot = failed_specs.clone();
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
         let jh = std::thread::Builder::new()
             .name("kuronuri-hotkeys".to_string())
@@ -172,6 +185,20 @@ where
                 let r3 = register(HotkeyAction::OpenUnmaskViewer as i32, parsed_unmask);
                 let count = (r1 as usize) + (r2 as usize) + (r3 as usize);
                 reg_count_slot.store(count, Ordering::SeqCst);
+
+                let mut failed = Vec::new();
+                if !r1 {
+                    failed.push(capture_spec_owned);
+                }
+                if !r2 {
+                    failed.push(mask_spec_owned);
+                }
+                if !r3 {
+                    failed.push(unmask_spec_owned);
+                }
+                if let Ok(mut fslot) = failed_slot.lock() {
+                    *fslot = failed;
+                }
                 let _ = ready_tx.send(());
 
                 while !stop.load(Ordering::SeqCst)
@@ -217,6 +244,7 @@ where
     HotkeyHandle {
         stop_flag,
         registered_count,
+        failed_specs,
         #[cfg(windows)]
         thread_id,
         #[cfg(windows)]
