@@ -3,12 +3,178 @@ pub mod core;
 pub mod os;
 pub mod storage;
 
-use config::{default_config_dir, AppConfig};
-use std::sync::Mutex;
+use config::{AppConfig, ImageMaskMode, Language, default_config_dir};
+use core::detector_ai::DetectorConfig;
+use core::image_redactor::{RawRgbaImage, RedactMethod, RedactRect};
+use core::ocr_detector::{OcrSuggestion, detect_ocr_suggestions};
+use core::text_masker::{MaskResult, mask_text};
+use core::unmask_vault::{UnmaskVault, VaultStats};
+use os::capture::capture_virtual_desktop;
+use os::clipboard::{
+    ClipboardLoopGuard, ClipboardWatchHandle, read_clipboard_text, start_clipboard_watcher,
+    write_clean_image, write_protected_text,
+};
+use os::hardening::{
+    HardeningReport, PhysicalInputGuard, apply_exclude_from_capture, apply_process_hardening,
+    global_physical_guard, start_physical_input_monitor,
+};
+use os::hotkey::{HotkeyAction, HotkeyHandle, start_global_hotkeys};
+use os::tray::{
+    MENU_MASK_TEXT_NOW, MENU_NATIVE_CAPTURE, MENU_OPEN_SECURE_INPUT, MENU_OPEN_SETTINGS,
+    MENU_OPEN_UNMASK, MENU_QUIT, MENU_TOGGLE_SNIPPING, TRAY_ID, build_tray_menu, setup_tray,
+};
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use storage::encrypted_dict::EncryptedDictionary;
+use tauri::{AppHandle, Emitter, Manager, RunEvent, WindowEvent};
+use zeroize::Zeroizing;
+
+pub struct ActiveImageSession {
+    pub image: RawRgbaImage,
+    pub source: String,
+    pub generation: u64,
+}
 
 pub struct AppState {
     pub config: Mutex<AppConfig>,
-    pub config_path: std::path::PathBuf,
+    pub config_path: PathBuf,
+    pub dict: Mutex<EncryptedDictionary>,
+    pub dict_path: PathBuf,
+    pub vault: Mutex<UnmaskVault>,
+    pub hardening_report: Mutex<HardeningReport>,
+    pub active_image: Mutex<Option<ActiveImageSession>>,
+    pub image_generation: std::sync::atomic::AtomicU64,
+    pub loop_guard: Arc<ClipboardLoopGuard>,
+    pub watch_handle: Mutex<Option<ClipboardWatchHandle>>,
+    pub hotkey_handle: Mutex<Option<HotkeyHandle>>,
+    pub physical_guard: Arc<PhysicalInputGuard>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct TextMaskResponse {
+    pub masked_text: String,
+    pub masked_count: usize,
+    pub categories: Vec<String>,
+    pub copied_to_clipboard: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ImagePreviewResponse {
+    pub width: u32,
+    pub height: u32,
+    pub source: String,
+    pub generation: u64,
+    pub png_data_url: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct CommitRedactionPayload {
+    pub crop_rect: Option<RedactRect>,
+    pub rects: Vec<RedactRect>,
+    pub mode: ImageMaskMode,
+    pub solid_rgba: Option<[u8; 4]>,
+    pub block_size: Option<u32>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ToggleSnippingResponse {
+    pub enabled: bool,
+    pub show_autosave_warning: bool,
+}
+
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as usize;
+        let b1 = *chunk.get(1).unwrap_or(&0) as usize;
+        let b2 = *chunk.get(2).unwrap_or(&0) as usize;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[(n >> 18) & 63] as char);
+        out.push(TABLE[(n >> 12) & 63] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[(n >> 6) & 63] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[n & 63] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn detector_cfg_from(cfg: &AppConfig) -> DetectorConfig {
+    DetectorConfig {
+        timeout_ms: cfg.ai_timeout_ms,
+        caution_threshold: cfg.ai_caution_threshold,
+        max_input_bytes: cfg.max_ai_input_bytes,
+    }
+}
+
+fn bring_main_window_to_front(app: &AppHandle, route: &str) {
+    if let Some(win) = app.get_webview_window("main") {
+        #[cfg(windows)]
+        if let Ok(hwnd) = win.hwnd() {
+            let _ = apply_exclude_from_capture(hwnd.0 as isize);
+        }
+        let _ = win.show();
+        let _ = win.unminimize();
+        let _ = win.set_focus();
+        let _ = app.emit("kuronuri://navigate", route);
+    }
+}
+
+fn store_new_image_session(app: &AppHandle, image: RawRgbaImage, source: &str) {
+    let state = app.state::<AppState>();
+    let gen = state
+        .image_generation
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        + 1;
+    if let Ok(mut slot) = state.active_image.lock() {
+        *slot = Some(ActiveImageSession {
+            image,
+            source: source.to_string(),
+            generation: gen,
+        });
+    }
+    bring_main_window_to_front(app, "editor");
+    let _ = app.emit("kuronuri://image-session-ready", gen);
+}
+
+fn mask_clipboard_text_internal(app: &AppHandle) -> Result<TextMaskResponse, String> {
+    let state = app.state::<AppState>();
+    let raw = read_clipboard_text()?;
+    let cfg = state
+        .config
+        .lock()
+        .map_err(|_| "設定ロック失敗".to_string())?
+        .clone();
+    let d_cfg = detector_cfg_from(&cfg);
+    let result: MaskResult = {
+        let dict = state.dict.lock().map_err(|_| "辞書ロック失敗".to_string())?;
+        let mut vault = state.vault.lock().map_err(|_| "Vaultロック失敗".to_string())?;
+        mask_text(&raw, &dict, &d_cfg, &mut vault).map_err(|e| e.to_string())?
+    };
+
+    write_protected_text(&result.masked_text, &state.loop_guard, None)?;
+    Ok(TextMaskResponse {
+        masked_text: result.masked_text,
+        masked_count: result.masked_count,
+        categories: result.categories,
+        copied_to_clipboard: true,
+    })
+}
+
+fn refresh_tray_menu(app: &AppHandle, lang: Language, snipping_enabled: bool) {
+    if let Some(tray) = app.tray_by_id(TRAY_ID) {
+        if let Ok(menu) = build_tray_menu(app, lang, snipping_enabled) {
+            let _ = tray.set_menu(Some(menu));
+        }
+    }
 }
 
 #[tauri::command]
@@ -20,18 +186,507 @@ fn get_config(state: tauri::State<'_, AppState>) -> Result<AppConfig, String> {
         .map_err(|_| "設定ロック取得に失敗しました".to_string())
 }
 
+#[tauri::command]
+fn update_config(
+    app: AppHandle,
+    state: tauri::State<'_, AppState>,
+    new_config: AppConfig,
+) -> Result<AppConfig, String> {
+    new_config.validate()?;
+    new_config.save_to(&state.config_path)?;
+
+    {
+        let mut cfg = state.config.lock().map_err(|_| "設定ロック失敗".to_string())?;
+        *cfg = new_config.clone();
+    }
+    if let Ok(mut vault) = state.vault.lock() {
+        vault.set_ttl_secs(new_config.vault_ttl_secs);
+    }
+    if let Ok(watch_opt) = state.watch_handle.lock() {
+        if let Some(w) = watch_opt.as_ref() {
+            w.set_enabled(new_config.snipping_watch_enabled);
+        }
+    }
+    refresh_tray_menu(&app, new_config.language, new_config.snipping_watch_enabled);
+    Ok(new_config)
+}
+
+#[tauri::command]
+fn get_hardening_report(state: tauri::State<'_, AppState>) -> Result<HardeningReport, String> {
+    state
+        .hardening_report
+        .lock()
+        .map(|r| r.clone())
+        .map_err(|_| "要塞化ステータス取得失敗".to_string())
+}
+
+#[tauri::command]
+fn get_vault_stats(state: tauri::State<'_, AppState>) -> Result<VaultStatsInfo, String> {
+    let vault = state.vault.lock().map_err(|_| "Vaultロック失敗".to_string())?;
+    let s: VaultStats = vault.stats();
+    Ok(VaultStatsInfo {
+        entry_count: s.entry_count,
+        virtual_locked_count: s.virtual_locked_count,
+        ttl_secs: s.ttl_secs,
+        remaining_ttl_secs: s.remaining_ttl_secs,
+        wiped_generation: s.wiped_generation,
+        rejected_injected_count: state.physical_guard.rejected_count(),
+    })
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct VaultStatsInfo {
+    pub entry_count: usize,
+    pub virtual_locked_count: usize,
+    pub ttl_secs: u64,
+    pub remaining_ttl_secs: u64,
+    pub wiped_generation: u64,
+    pub rejected_injected_count: u64,
+}
+
+#[tauri::command]
+fn clear_vault_now(state: tauri::State<'_, AppState>) -> Result<(), String> {
+    let mut vault = state.vault.lock().map_err(|_| "Vaultロック失敗".to_string())?;
+    vault.clear();
+    Ok(())
+}
+
+#[tauri::command]
+fn list_dict_entries(state: tauri::State<'_, AppState>) -> Result<Vec<String>, String> {
+    let dict = state.dict.lock().map_err(|_| "辞書ロック失敗".to_string())?;
+    Ok(dict.list_terms())
+}
+
+#[tauri::command]
+fn add_dict_entry(state: tauri::State<'_, AppState>, term: String) -> Result<Vec<String>, String> {
+    let mut dict = state.dict.lock().map_err(|_| "辞書ロック失敗".to_string())?;
+    dict.add_term(&term);
+    dict.save_encrypted(&state.dict_path)?;
+    Ok(dict.list_terms())
+}
+
+#[tauri::command]
+fn remove_dict_entry(state: tauri::State<'_, AppState>, term: String) -> Result<Vec<String>, String> {
+    let mut dict = state.dict.lock().map_err(|_| "辞書ロック失敗".to_string())?;
+    dict.remove_term(&term);
+    dict.save_encrypted(&state.dict_path)?;
+    Ok(dict.list_terms())
+}
+
+#[tauri::command]
+fn mask_text_direct(
+    state: tauri::State<'_, AppState>,
+    raw_text: String,
+    copy_to_clipboard: bool,
+) -> Result<TextMaskResponse, String> {
+    let raw_wrapped = Zeroizing::new(raw_text);
+    let cfg = state
+        .config
+        .lock()
+        .map_err(|_| "設定ロック失敗".to_string())?
+        .clone();
+    let d_cfg = detector_cfg_from(&cfg);
+    let result = {
+        let dict = state.dict.lock().map_err(|_| "辞書ロック失敗".to_string())?;
+        let mut vault = state.vault.lock().map_err(|_| "Vaultロック失敗".to_string())?;
+        mask_text(&raw_wrapped, &dict, &d_cfg, &mut vault).map_err(|e| e.to_string())?
+    };
+
+    if copy_to_clipboard {
+        write_protected_text(&result.masked_text, &state.loop_guard, None)?;
+    }
+
+    Ok(TextMaskResponse {
+        masked_text: result.masked_text,
+        masked_count: result.masked_count,
+        categories: result.categories,
+        copied_to_clipboard: copy_to_clipboard,
+    })
+}
+
+#[tauri::command]
+fn mask_clipboard_text_now(app: AppHandle) -> Result<TextMaskResponse, String> {
+    mask_clipboard_text_internal(&app)
+}
+
+#[tauri::command]
+fn unmask_text_in_viewer(
+    state: tauri::State<'_, AppState>,
+    masked_text: String,
+    one_time_confirmed: bool,
+) -> Result<String, String> {
+    if !one_time_confirmed {
+        return Err("ワンタイム確認が選択されていません".to_string());
+    }
+    // 物理マウス／物理キーボードの直前操作確認（LLKHF_INJECTED 偽装入力は完全拒否）
+    state.physical_guard.consume_physical_confirmation(8_000)?;
+
+    let mut vault = state.vault.lock().map_err(|_| "Vaultロック失敗".to_string())?;
+    vault.unmask_text(&masked_text)
+}
+
+#[tauri::command]
+fn copy_unmasked_with_auto_clear(
+    state: tauri::State<'_, AppState>,
+    masked_text: String,
+    one_time_confirmed: bool,
+) -> Result<u64, String> {
+    if !one_time_confirmed {
+        return Err("ワンタイム確認が選択されていません".to_string());
+    }
+    state.physical_guard.consume_physical_confirmation(8_000)?;
+
+    let auto_clear_secs = state
+        .config
+        .lock()
+        .map_err(|_| "設定ロック失敗".to_string())?
+        .clipboard_auto_clear_secs;
+
+    let restored = {
+        let mut vault = state.vault.lock().map_err(|_| "Vaultロック失敗".to_string())?;
+        Zeroizing::new(vault.unmask_text(&masked_text)?)
+    };
+
+    write_protected_text(&restored, &state.loop_guard, Some(auto_clear_secs))?;
+    Ok(auto_clear_secs)
+}
+
+#[tauri::command]
+fn start_native_capture(app: AppHandle) -> Result<(), String> {
+    // キャプチャ直前に自ウィンドウが写り込まないよう一瞬隠すことも可能だが、WDA_EXCLUDEFROMCAPTURE 適用済み
+    let captured = capture_virtual_desktop()?;
+    store_new_image_session(&app, captured.image, "capture");
+    Ok(())
+}
+
+#[tauri::command]
+fn get_active_image_preview(
+    state: tauri::State<'_, AppState>,
+) -> Result<Option<ImagePreviewResponse>, String> {
+    let slot = state
+        .active_image
+        .lock()
+        .map_err(|_| "画像セッションロック失敗".to_string())?;
+    let Some(session) = slot.as_ref() else {
+        return Ok(None);
+    };
+    let clean_png = session.image.encode_clean_png()?;
+    let data_url = format!("data:image/png;base64,{}", encode_base64(&clean_png));
+    Ok(Some(ImagePreviewResponse {
+        width: session.image.width,
+        height: session.image.height,
+        source: session.source.clone(),
+        generation: session.generation,
+        png_data_url: data_url,
+    }))
+}
+
+#[tauri::command]
+fn run_local_ocr_suggestions(
+    state: tauri::State<'_, AppState>,
+    crop_rect: Option<RedactRect>,
+) -> Result<Vec<OcrSuggestion>, String> {
+    let cfg = state
+        .config
+        .lock()
+        .map_err(|_| "設定ロック失敗".to_string())?
+        .clone();
+    let d_cfg = detector_cfg_from(&cfg);
+    let dict = state.dict.lock().map_err(|_| "辞書ロック失敗".to_string())?;
+    let slot = state
+        .active_image
+        .lock()
+        .map_err(|_| "画像セッションロック失敗".to_string())?;
+    let Some(session) = slot.as_ref() else {
+        return Err("編集中の画像セッションがありません".to_string());
+    };
+
+    if let Some(crop) = crop_rect {
+        let cropped = session.image.crop(crop)?;
+        detect_ocr_suggestions(&cropped, &dict, &d_cfg)
+    } else {
+        detect_ocr_suggestions(&session.image, &dict, &d_cfg)
+    }
+}
+
+#[tauri::command]
+fn commit_image_redaction(
+    state: tauri::State<'_, AppState>,
+    payload: CommitRedactionPayload,
+) -> Result<(), String> {
+    let cfg = state
+        .config
+        .lock()
+        .map_err(|_| "設定ロック失敗".to_string())?
+        .clone();
+
+    let mut slot = state
+        .active_image
+        .lock()
+        .map_err(|_| "画像セッションロック失敗".to_string())?;
+    let Some(mut session) = slot.take() else {
+        return Err("編集中の画像セッションがありません".to_string());
+    };
+
+    let mut target_img = if let Some(crop) = payload.crop_rect {
+        session.image.crop(crop)?
+    } else {
+        std::mem::replace(
+            &mut session.image,
+            RawRgbaImage::filled(1, 1, [0, 0, 0, 255])?,
+        )
+    };
+
+    let method = match payload.mode {
+        ImageMaskMode::Solid => RedactMethod::SolidFill {
+            rgba: payload.solid_rgba.unwrap_or(cfg.solid_fill_rgba),
+        },
+        ImageMaskMode::DummyMosaic => RedactMethod::DestructiveDummyMosaic {
+            block_size: payload.block_size.unwrap_or(cfg.dummy_mosaic_block_size),
+            seed: None,
+        },
+    };
+
+    target_img.apply_redactions(&payload.rects, method)?;
+    write_clean_image(&target_img, &state.loop_guard)?;
+    // target_img / session はスコープ終了時に Drop され zeroize される
+    Ok(())
+}
+
+#[tauri::command]
+fn discard_image_session(state: tauri::State<'_, AppState>) -> Result<(), String> {
+    let mut slot = state
+        .active_image
+        .lock()
+        .map_err(|_| "画像セッションロック失敗".to_string())?;
+    *slot = None;
+    Ok(())
+}
+
+#[tauri::command]
+fn toggle_snipping_watch(
+    app: AppHandle,
+    state: tauri::State<'_, AppState>,
+    enabled: bool,
+) -> Result<ToggleSnippingResponse, String> {
+    let show_warning = {
+        let mut cfg = state.config.lock().map_err(|_| "設定ロック失敗".to_string())?;
+        cfg.snipping_watch_enabled = enabled;
+        cfg.save_to(&state.config_path)?;
+        refresh_tray_menu(&app, cfg.language, enabled);
+        enabled && !cfg.snipping_autosave_warned
+    };
+    if let Ok(watch_opt) = state.watch_handle.lock() {
+        if let Some(w) = watch_opt.as_ref() {
+            w.set_enabled(enabled);
+        }
+    }
+    Ok(ToggleSnippingResponse {
+        enabled,
+        show_autosave_warning: show_warning,
+    })
+}
+
+#[tauri::command]
+fn acknowledge_snipping_warning(state: tauri::State<'_, AppState>) -> Result<(), String> {
+    let mut cfg = state.config.lock().map_err(|_| "設定ロック失敗".to_string())?;
+    cfg.snipping_autosave_warned = true;
+    cfg.save_to(&state.config_path)?;
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let config_dir = default_config_dir();
     let config_path = config_dir.join("config.toml");
-    let config = AppConfig::load_or_default(&config_path).unwrap_or_default();
+    let dict_path = config_dir.join("dictionary.enc");
 
-    tauri::Builder::default()
-        .manage(AppState {
-            config: Mutex::new(config),
-            config_path,
+    let config = AppConfig::load_or_default(&config_path).unwrap_or_default();
+    let dict = EncryptedDictionary::load_encrypted(&dict_path).unwrap_or_default();
+    let vault = UnmaskVault::new(config.vault_ttl_secs);
+    let loop_guard = Arc::new(ClipboardLoopGuard::new());
+    let physical_guard = global_physical_guard();
+
+    // 初期段階では CPU アフィニティ制限と DACL 強化等を適用
+    let initial_hardening = apply_process_hardening(false);
+
+    let app_state = AppState {
+        config: Mutex::new(config.clone()),
+        config_path,
+        dict: Mutex::new(dict),
+        dict_path,
+        vault: Mutex::new(vault),
+        hardening_report: Mutex::new(initial_hardening),
+        active_image: Mutex::new(None),
+        image_generation: std::sync::atomic::AtomicU64::new(0),
+        loop_guard: loop_guard.clone(),
+        watch_handle: Mutex::new(None),
+        hotkey_handle: Mutex::new(None),
+        physical_guard,
+    };
+
+    let app = tauri::Builder::default()
+        .manage(app_state)
+        .setup(move |app| {
+            let handle = app.handle().clone();
+
+            if let Some(win) = app.get_webview_window("main") {
+                #[cfg(windows)]
+                if let Ok(hwnd) = win.hwnd() {
+                    let _ = apply_exclude_from_capture(hwnd.0 as isize);
+                }
+            }
+
+            // WebView2 生成後に厳格緩和ポリシーを安全適用＆レポート更新
+            let full_report = apply_process_hardening(true);
+            if let Ok(mut rep) = handle.state::<AppState>().hardening_report.lock() {
+                *rep = full_report;
+            }
+
+            // 物理入力検証低レベルフック起動
+            start_physical_input_monitor();
+
+            // Snipping Tool 連携クリップボード監視起動
+            let handle_clip = handle.clone();
+            let watch = start_clipboard_watcher(
+                config.snipping_watch_enabled,
+                loop_guard.clone(),
+                move |img| {
+                    store_new_image_session(&handle_clip, img, "clipboard");
+                },
+            );
+            if let Ok(mut slot) = handle.state::<AppState>().watch_handle.lock() {
+                *slot = Some(watch);
+            }
+
+            // グローバルホットキー起動
+            let handle_hk = handle.clone();
+            let hk = start_global_hotkeys(
+                &config.capture_hotkey,
+                &config.text_mask_hotkey,
+                &config.unmask_hotkey,
+                move |action| match action {
+                    HotkeyAction::NativeCapture => {
+                        if let Ok(captured) = capture_virtual_desktop() {
+                            store_new_image_session(&handle_hk, captured.image, "capture");
+                        }
+                    }
+                    HotkeyAction::MaskClipboardText => {
+                        let res = mask_clipboard_text_internal(&handle_hk);
+                        let _ = handle_hk.emit("kuronuri://text-mask-toast", res.is_ok());
+                    }
+                    HotkeyAction::OpenUnmaskViewer => {
+                        bring_main_window_to_front(&handle_hk, "unmask");
+                    }
+                },
+            );
+            if let Ok(mut slot) = handle.state::<AppState>().hotkey_handle.lock() {
+                *slot = Some(hk);
+            }
+
+            // タスクトレイ起動
+            let _tray = setup_tray(
+                &handle,
+                config.language,
+                config.snipping_watch_enabled,
+                move |app_h, menu_id| match menu_id {
+                    MENU_TOGGLE_SNIPPING => {
+                        let st = app_h.state::<AppState>();
+                        let next_enabled = st
+                            .config
+                            .lock()
+                            .map(|c| !c.snipping_watch_enabled)
+                            .unwrap_or(false);
+                        if let Ok(res) = toggle_snipping_watch(app_h.clone(), st, next_enabled) {
+                            if res.show_autosave_warning {
+                                bring_main_window_to_front(app_h, "settings");
+                                let _ = app_h.emit("kuronuri://snipping-warning", true);
+                            }
+                        }
+                    }
+                    MENU_NATIVE_CAPTURE => {
+                        if let Ok(captured) = capture_virtual_desktop() {
+                            store_new_image_session(app_h, captured.image, "capture");
+                        }
+                    }
+                    MENU_MASK_TEXT_NOW => {
+                        let _ = mask_clipboard_text_internal(app_h);
+                    }
+                    MENU_OPEN_UNMASK => {
+                        bring_main_window_to_front(app_h, "unmask");
+                    }
+                    MENU_OPEN_SECURE_INPUT => {
+                        bring_main_window_to_front(app_h, "secure_input");
+                    }
+                    MENU_OPEN_SETTINGS => {
+                        bring_main_window_to_front(app_h, "settings");
+                    }
+                    MENU_QUIT => {
+                        let st = app_h.state::<AppState>();
+                        if let Ok(mut v) = st.vault.lock() {
+                            v.clear();
+                        }
+                        if let Ok(mut img) = st.active_image.lock() {
+                            *img = None;
+                        }
+                        if let Ok(w) = st.watch_handle.lock() {
+                            if let Some(wh) = w.as_ref() {
+                                wh.stop();
+                            }
+                        }
+                        if let Ok(h) = st.hotkey_handle.lock() {
+                            if let Some(hk) = h.as_ref() {
+                                hk.stop();
+                            }
+                        }
+                        app_h.exit(0);
+                    }
+                    _ => {}
+                },
+            )?;
+
+            Ok(())
         })
-        .invoke_handler(tauri::generate_handler![get_config])
-        .run(tauri::generate_context!())
-        .expect("KuroNuri の起動中にエラーが発生しました");
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                // ×ボタン押下時は常駐を維持してトレイへ格納
+                api.prevent_close();
+                let _ = window.hide();
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_config,
+            update_config,
+            get_hardening_report,
+            get_vault_stats,
+            clear_vault_now,
+            list_dict_entries,
+            add_dict_entry,
+            remove_dict_entry,
+            mask_text_direct,
+            mask_clipboard_text_now,
+            unmask_text_in_viewer,
+            copy_unmasked_with_auto_clear,
+            start_native_capture,
+            get_active_image_preview,
+            run_local_ocr_suggestions,
+            commit_image_redaction,
+            discard_image_session,
+            toggle_snipping_watch,
+            acknowledge_snipping_warning,
+        ])
+        .build(tauri::generate_context!())
+        .expect("KuroNuri のビルド初期化に失敗しました");
+
+    app.run(|app_handle, event| {
+        if let RunEvent::Exit = event {
+            let st = app_handle.state::<AppState>();
+            if let Ok(mut v) = st.vault.lock() {
+                v.clear();
+            }
+            if let Ok(mut img) = st.active_image.lock() {
+                *img = None;
+            };
+        }
+    });
 }

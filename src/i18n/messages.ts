@@ -1,0 +1,228 @@
+import { Language } from "../types";
+
+export interface UiMessages {
+  appSubtitle: string;
+  navEditor: string;
+  navSecureInput: string;
+  navUnmask: string;
+  navSettings: string;
+  langToggle: string;
+  quickMaskClipBtn: string;
+  quickCaptureBtn: string;
+  vaultEntriesLabel: string;
+  clearVaultBtn: string;
+  // Image Editor
+  editorTitle: string;
+  editorDesc: string;
+  editorEmpty: string;
+  editorStartCapture: string;
+  editorModeSolid: string;
+  editorModeMosaic: string;
+  editorToolRedact: string;
+  editorToolCrop: string;
+  editorResetCrop: string;
+  editorRunOcr: string;
+  editorApplyAllOcr: string;
+  editorUndo: string;
+  editorCommit: string;
+  editorDiscard: string;
+  editorShortcuts: string;
+  editorOcrHint: string;
+  editorCommittedMsg: string;
+  // Secure Input
+  secureTitle: string;
+  secureDesc: string;
+  securePlaceholder: string;
+  secureRunMask: string;
+  secureRunAndCopy: string;
+  secureOutputLabel: string;
+  secureMaskedCount: string;
+  // Unmask Viewer
+  unmaskTitle: string;
+  unmaskDesc: string;
+  unmaskPlaceholder: string;
+  unmaskOneTimeCheck: string;
+  unmaskRevealBtn: string;
+  unmaskCopyBtn: string;
+  unmaskViewerLabel: string;
+  unmaskAutoClearCountdown: string;
+  unmaskWarningBanner: string;
+  // Settings & Dictionary
+  settingsTitle: string;
+  settingsGeneral: string;
+  settingsLanguage: string;
+  settingsVaultTtl: string;
+  settingsClipAutoClear: string;
+  settingsDefaultMaskMode: string;
+  settingsBlockSize: string;
+  settingsSnippingWatch: string;
+  settingsSaveBtn: string;
+  settingsSavedMsg: string;
+  dictTitle: string;
+  dictDesc: string;
+  dictPlaceholder: string;
+  dictAddBtn: string;
+  dictDeleteBtn: string;
+  hardeningTitle: string;
+  hardeningCpuCap: string;
+  hardeningDacl: string;
+  hardeningExtension: string;
+  hardeningImageLoad: string;
+  hardeningSignature: string;
+  hardeningAcg: string;
+  snippingModalTitle: string;
+  snippingModalBody: string;
+  snippingModalAck: string;
+}
+
+const JP: UiMessages = {
+  appSubtitle: "完全オフライン・不可逆マスキング＆クリップボード防御",
+  navEditor: "画像マスキング",
+  navSecureInput: "セキュア入力欄",
+  navUnmask: "アンマスクビューア",
+  navSettings: "設定・暗号化辞書",
+  langToggle: "EN へ切替",
+  quickMaskClipBtn: "クリップボード即時マスク",
+  quickCaptureBtn: "自前キャプチャ起動",
+  vaultEntriesLabel: "RAM Vault 保持数",
+  clearVaultBtn: "Vault即時消去",
+  editorTitle: "画像 破壊的マスキングエディタ",
+  editorDesc:
+    "生RGBAピクセルを直接破壊・上書きし、EXIF・PNGテキストチャンク・余剰バイトを完全剥離して再エンコードします。",
+  editorEmpty: "現在編集中の画像はありません。自前キャプチャを起動するか、Snipping連携でコピーしてください。",
+  editorStartCapture: "自前画面キャプチャを起動",
+  editorModeSolid: "完全ベタ塗り (不可逆)",
+  editorModeMosaic: "破壊的ダミーモザイク (元画素非依存)",
+  editorToolRedact: "黒塗り矩形を追加",
+  editorToolCrop: "範囲切り抜き (Crop)",
+  editorResetCrop: "切り抜き解除",
+  editorRunOcr: "ローカルOCR候補抽出 (赤枠提案)",
+  editorApplyAllOcr: "OCR候補を一括適用",
+  editorUndo: "1つ取消 (Ctrl+Z)",
+  editorCommit: "破壊確定＆コピー (Enter)",
+  editorDiscard: "破棄 (Esc)",
+  editorShortcuts: "操作: ドラッグで矩形指定 / 赤枠クリックで個別採用 / Enter 確定 / Ctrl+Z 取消 / Esc 破棄",
+  editorOcrHint: "OCR提案は読み落とし防止のため自動確定されません。必ず目視確認の上クリックしてください。",
+  editorCommittedMsg: "不可逆マスキングとメタデータ剥離を完了し、履歴除外フラグ付きでクリップボードへ書き込みました。",
+  secureTitle: "セキュア入力欄（クリップボード非経由）",
+  secureDesc: "生テキストをクリップボードへ置かずに直接 Rust 要塞コアへ渡し、[KN:xxxxxx] 形式へ不可逆置換します。",
+  securePlaceholder: "AIやチャットへ送りたい機密含むテキストを直接入力してください...",
+  secureRunMask: "マスク生成のみ",
+  secureRunAndCopy: "マスク生成して安全コピー",
+  secureOutputLabel: "マスキング済みテキスト（貼り付け可能）",
+  secureMaskedCount: "置換件数",
+  unmaskTitle: "要塞化アンマスク専用ビューア",
+  unmaskDesc:
+    "WDA_EXCLUDEFROMCAPTURE 保護＋物理入力検証（LLKHF_INJECTED 拒否）を通過した場合のみ RAM Vault から復元表示します。",
+  unmaskPlaceholder: "[KN:xxxxxx] を含むテキストを貼り付けてください...",
+  unmaskOneTimeCheck: "物理マウスでワンタイム復元を確認しました（自動入力・合成入力を拒否）",
+  unmaskRevealBtn: "専用ビューア内で復元表示",
+  unmaskCopyBtn: "明示コピー（履歴除外＋自動消去）",
+  unmaskViewerLabel: "復元結果（原則クリップボード非書き込み・画面キャプチャ不可視）",
+  unmaskAutoClearCountdown: "クリップボード自動消去まで",
+  unmaskWarningBanner: "セキュリティ警告: ソフトウェア合成入力（SendInput等）は OS フックで即時遮断されます。",
+  settingsTitle: "設定・DPAPI暗号化辞書・要塞化状態",
+  settingsGeneral: "基本設定 (config.toml)",
+  settingsLanguage: "表示言語",
+  settingsVaultTtl: "RAM Vault 有効期限 (秒)",
+  settingsClipAutoClear: "明示コピー自動消去 (秒)",
+  settingsDefaultMaskMode: "デフォルト画像マスク方式",
+  settingsBlockSize: "ダミーモザイク ブロックサイズ",
+  settingsSnippingWatch: "クリップボード画像監視 (Snipping Tool連携)",
+  settingsSaveBtn: "設定を保存",
+  settingsSavedMsg: "設定を config.toml へ保存しました。",
+  dictTitle: "DPAPI 暗号化カスタム辞書 (dictionary.enc)",
+  dictDesc: "社名・顧客名・プロジェクト名等を登録します。Windows DPAPI でユーザー紐付け暗号化され平文保存されません。",
+  dictPlaceholder: "保護したい固有名詞を入力...",
+  dictAddBtn: "暗号化辞書へ追加",
+  dictDeleteBtn: "削除",
+  hardeningTitle: "OS 要塞化・CPU上限制御ステータス",
+  hardeningCpuCap: "CPU リソース 80% 上限制御",
+  hardeningDacl: "プロセス DACL 強化",
+  hardeningExtension: "拡張ポイント無効化",
+  hardeningImageLoad: "イメージロード保護",
+  hardeningSignature: "署名強制ポリシー",
+  hardeningAcg: "動的コード生成禁止 (ACG)",
+  snippingModalTitle: "Snipping Tool 自動保存オフのお願い",
+  snippingModalBody:
+    "Windows 標準 Snipping Tool 側の「スクリーンショットを自動的に保存」が ON だと、マスク前の生画像がピクチャフォルダへ自動保存されてしまいます。ゼロリーク運用を徹底するため、Snipping Tool の設定で自動保存を OFF にしてください（または自前キャプチャ Ctrl+Shift+S を推奨します）。",
+  snippingModalAck: "確認しました",
+};
+
+const EN: UiMessages = {
+  appSubtitle: "Fully Offline Irreversible Redaction & Clipboard Defense",
+  navEditor: "Image Redactor",
+  navSecureInput: "Secure Input",
+  navUnmask: "Unmask Viewer",
+  navSettings: "Settings & Dict",
+  langToggle: "Switch to JP",
+  quickMaskClipBtn: "Mask Clipboard Text",
+  quickCaptureBtn: "Native Capture",
+  vaultEntriesLabel: "RAM Vault Entries",
+  clearVaultBtn: "Wipe Vault Now",
+  editorTitle: "Destructive Image Redactor",
+  editorDesc:
+    "Overwrites raw RGBA pixels directly and re-encodes a clean PNG/DIB stripped of EXIF, text chunks, and trailing bytes.",
+  editorEmpty: "No active image session. Start native capture or copy an image with Snipping watch enabled.",
+  editorStartCapture: "Start Native Screen Capture",
+  editorModeSolid: "Solid Fill (Irreversible)",
+  editorModeMosaic: "Destructive Dummy Mosaic (Source-Independent)",
+  editorToolRedact: "Draw Redaction Rect",
+  editorToolCrop: "Crop Region",
+  editorResetCrop: "Reset Crop",
+  editorRunOcr: "Local OCR Suggestions (Red Boxes)",
+  editorApplyAllOcr: "Apply All OCR Suggestions",
+  editorUndo: "Undo (Ctrl+Z)",
+  editorCommit: "Commit & Copy (Enter)",
+  editorDiscard: "Discard (Esc)",
+  editorShortcuts: "Drag to draw / Click red box to adopt / Enter commit / Ctrl+Z undo / Esc discard",
+  editorOcrHint: "OCR suggestions are never auto-committed. Inspect and click manually.",
+  editorCommittedMsg: "Irreversible redaction and metadata stripping completed. Written to clipboard with history exclusion.",
+  secureTitle: "Secure Input Box (Clipboard-Bypassing)",
+  secureDesc: "Masks sensitive spans directly in Rust core without exposing raw text to the OS clipboard.",
+  securePlaceholder: "Enter raw text containing secrets directly here...",
+  secureRunMask: "Mask Only",
+  secureRunAndCopy: "Mask & Safe Copy",
+  secureOutputLabel: "Masked Output ([KN:xxxxxx])",
+  secureMaskedCount: "Masked Count",
+  unmaskTitle: "Fortified Unmask Viewer",
+  unmaskDesc:
+    "Protected by WDA_EXCLUDEFROMCAPTURE and physical input validation (blocks LLKHF_INJECTED synthetic input).",
+  unmaskPlaceholder: "Paste text containing [KN:xxxxxx] tokens...",
+  unmaskOneTimeCheck: "One-time physical confirmation (rejects synthetic/injected input)",
+  unmaskRevealBtn: "Reveal in Protected Viewer",
+  unmaskCopyBtn: "Explicit Copy (No History + Auto-Clear)",
+  unmaskViewerLabel: "Unmasked Output (Capture-Excluded Viewer)",
+  unmaskAutoClearCountdown: "Clipboard auto-clear in",
+  unmaskWarningBanner: "Security Notice: Synthetic input (SendInput/keybd_event) is rejected at OS hook level.",
+  settingsTitle: "Settings, DPAPI Dictionary & Hardening",
+  settingsGeneral: "General Settings (config.toml)",
+  settingsLanguage: "UI Language",
+  settingsVaultTtl: "RAM Vault TTL (secs)",
+  settingsClipAutoClear: "Unmask Copy Auto-Clear (secs)",
+  settingsDefaultMaskMode: "Default Image Redaction Mode",
+  settingsBlockSize: "Dummy Mosaic Block Size",
+  settingsSnippingWatch: "Clipboard Image Watch (Snipping Tool)",
+  settingsSaveBtn: "Save Settings",
+  settingsSavedMsg: "Saved configuration to config.toml.",
+  dictTitle: "DPAPI Encrypted Dictionary (dictionary.enc)",
+  dictDesc: "Terms are encrypted per Windows user via CryptProtectData. Never stored in plaintext.",
+  dictPlaceholder: "Add confidential term...",
+  dictAddBtn: "Add Encrypted Term",
+  dictDeleteBtn: "Remove",
+  hardeningTitle: "OS Hardening & CPU Cap Status",
+  hardeningCpuCap: "CPU 80% Affinity Cap",
+  hardeningDacl: "Process DACL Hardened",
+  hardeningExtension: "Extension Point Disable",
+  hardeningImageLoad: "Image Load Policy",
+  hardeningSignature: "Signature Policy",
+  hardeningAcg: "Dynamic Code Prohibited (ACG)",
+  snippingModalTitle: "Disable Snipping Tool Auto-Save",
+  snippingModalBody:
+    "If Windows Snipping Tool auto-save is ON, unmasked raw screenshots are written to disk automatically. Turn OFF auto-save in Snipping Tool settings, or use KuroNuri Native Capture (Ctrl+Shift+S) for zero disk exposure.",
+  snippingModalAck: "Understood",
+};
+
+export function getMessages(lang: Language): UiMessages {
+  return lang === "en" ? EN : JP;
+}

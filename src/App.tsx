@@ -1,8 +1,235 @@
+import { useCallback, useEffect, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import ImageEditor from "./components/ImageEditor";
+import SecureInput from "./components/SecureInput";
+import SettingsPanel from "./components/SettingsPanel";
+import UnmaskViewer from "./components/UnmaskViewer";
+import { getMessages } from "./i18n/messages";
+import {
+  AppConfig,
+  HardeningReport,
+  RouteTab,
+  TextMaskResponse,
+  VaultStatsInfo,
+} from "./types";
+
+const DEFAULT_CONFIG: AppConfig = {
+  language: "jp",
+  capture_hotkey: "Ctrl+Shift+S",
+  text_mask_hotkey: "Ctrl+Shift+M",
+  unmask_hotkey: "Ctrl+Shift+U",
+  vault_ttl_secs: 600,
+  clipboard_auto_clear_secs: 30,
+  default_image_mask_mode: "solid",
+  solid_fill_rgba: [0, 0, 0, 255],
+  dummy_mosaic_block_size: 16,
+  snipping_watch_enabled: false,
+  snipping_autosave_warned: false,
+  ai_timeout_ms: 500,
+  ai_caution_threshold: 0.65,
+  max_ai_input_bytes: 2000000,
+};
+
 export default function App() {
+  const [config, setConfig] = useState<AppConfig>(DEFAULT_CONFIG);
+  const [hardening, setHardening] = useState<HardeningReport | null>(null);
+  const [vaultStats, setVaultStats] = useState<VaultStatsInfo | null>(null);
+  const [activeTab, setActiveTab] = useState<RouteTab>("editor");
+  const [banner, setBanner] = useState<{ text: string; isError: boolean } | null>(null);
+  const [showSnippingModal, setShowSnippingModal] = useState(false);
+
+  const t = getMessages(config.language);
+
+  const showStatus = useCallback((text: string, isError = false) => {
+    setBanner({ text, isError });
+  }, []);
+
+  const refreshVaultStats = useCallback(async () => {
+    try {
+      const stats = await invoke<VaultStatsInfo>("get_vault_stats");
+      setVaultStats(stats);
+    } catch {
+      // 初期化中の場合は次回更新で取得
+    }
+  }, []);
+
+  useEffect(() => {
+    void invoke<AppConfig>("get_config").then(setConfig).catch(() => {});
+    void invoke<HardeningReport>("get_hardening_report").then(setHardening).catch(() => {});
+    void refreshVaultStats();
+
+    const u1 = listen<string>("kuronuri://navigate", (e) => {
+      if (
+        e.payload === "editor" ||
+        e.payload === "secure_input" ||
+        e.payload === "unmask" ||
+        e.payload === "settings"
+      ) {
+        setActiveTab(e.payload);
+      }
+    });
+    const u2 = listen<boolean>("kuronuri://snipping-warning", () => {
+      setShowSnippingModal(true);
+    });
+
+    const interval = window.setInterval(() => {
+      void refreshVaultStats();
+    }, 5000);
+
+    return () => {
+      void u1.then((f) => f());
+      void u2.then((f) => f());
+      window.clearInterval(interval);
+    };
+  }, [refreshVaultStats]);
+
+  const handleQuickToggleLang = async () => {
+    const nextLang = config.language === "jp" ? "en" : "jp";
+    try {
+      const saved = await invoke<AppConfig>("update_config", {
+        newConfig: { ...config, language: nextLang },
+      });
+      setConfig(saved);
+    } catch (e) {
+      showStatus(String(e), true);
+    }
+  };
+
+  const handleQuickMaskClipboard = async () => {
+    try {
+      const res = await invoke<TextMaskResponse>("mask_clipboard_text_now");
+      await refreshVaultStats();
+      showStatus(`${t.secureMaskedCount}: ${res.masked_count}`);
+    } catch (e) {
+      showStatus(String(e), true);
+    }
+  };
+
+  const handleClearVault = async () => {
+    try {
+      await invoke("clear_vault_now");
+      await refreshVaultStats();
+    } catch (e) {
+      showStatus(String(e), true);
+    }
+  };
+
+  const handleAckSnippingWarning = async () => {
+    try {
+      await invoke("acknowledge_snipping_warning");
+      setConfig((prev) => ({ ...prev, snipping_autosave_warned: true }));
+    } finally {
+      setShowSnippingModal(false);
+    }
+  };
+
   return (
-    <main className="app-shell">
-      <h1>KuroNuri</h1>
-      <p>ローカル完結・不可逆マスキング＆クリップボード防御システム（基盤構築済み）</p>
-    </main>
+    <div className="app-shell">
+      <header className="top-bar">
+        <div>
+          <h1>KuroNuri</h1>
+          <span className="subtitle">{t.appSubtitle}</span>
+        </div>
+        <div className="top-actions">
+          <span className="vault-pill">
+            {t.vaultEntriesLabel}: {vaultStats?.entry_count ?? 0}
+          </span>
+          <button className="btn btn-danger btn-sm" onClick={() => void handleClearVault()}>
+            {t.clearVaultBtn}
+          </button>
+          <button className="btn btn-secondary btn-sm" onClick={() => void handleQuickMaskClipboard()}>
+            {t.quickMaskClipBtn}
+          </button>
+          <button
+            className="btn btn-primary btn-sm"
+            onClick={() => void invoke("start_native_capture").catch((e) => showStatus(String(e), true))}
+          >
+            {t.quickCaptureBtn}
+          </button>
+          <button className="btn btn-secondary btn-sm" onClick={() => void handleQuickToggleLang()}>
+            {t.langToggle}
+          </button>
+        </div>
+      </header>
+
+      <nav className="tab-nav">
+        <button
+          className={`tab-btn ${activeTab === "editor" ? "active" : ""}`}
+          onClick={() => setActiveTab("editor")}
+        >
+          {t.navEditor}
+        </button>
+        <button
+          className={`tab-btn ${activeTab === "secure_input" ? "active" : ""}`}
+          onClick={() => setActiveTab("secure_input")}
+        >
+          {t.navSecureInput}
+        </button>
+        <button
+          className={`tab-btn ${activeTab === "unmask" ? "active" : ""}`}
+          onClick={() => setActiveTab("unmask")}
+        >
+          {t.navUnmask}
+        </button>
+        <button
+          className={`tab-btn ${activeTab === "settings" ? "active" : ""}`}
+          onClick={() => setActiveTab("settings")}
+        >
+          {t.navSettings}
+        </button>
+      </nav>
+
+      {banner && (
+        <div className={`status-banner ${banner.isError ? "error" : "ok"}`}>
+          <span>{banner.text}</span>
+          <button className="btn-close" onClick={() => setBanner(null)}>
+            ×
+          </button>
+        </div>
+      )}
+
+      <main className="main-content">
+        {activeTab === "editor" && (
+          <ImageEditor t={t} config={config} onStatusMessage={showStatus} />
+        )}
+        {activeTab === "secure_input" && (
+          <SecureInput
+            t={t}
+            onStatusMessage={showStatus}
+            onVaultUpdated={() => void refreshVaultStats()}
+          />
+        )}
+        {activeTab === "unmask" && (
+          <UnmaskViewer
+            t={t}
+            onStatusMessage={showStatus}
+            onVaultUpdated={() => void refreshVaultStats()}
+          />
+        )}
+        {activeTab === "settings" && (
+          <SettingsPanel
+            t={t}
+            config={config}
+            hardening={hardening}
+            onConfigUpdated={setConfig}
+            onStatusMessage={showStatus}
+            onShowSnippingWarning={() => setShowSnippingModal(true)}
+          />
+        )}
+      </main>
+
+      {showSnippingModal && (
+        <div className="modal-backdrop">
+          <div className="modal-box">
+            <h3>{t.snippingModalTitle}</h3>
+            <p>{t.snippingModalBody}</p>
+            <button className="btn btn-primary" onClick={() => void handleAckSnippingWarning()}>
+              {t.snippingModalAck}
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
   );
 }
