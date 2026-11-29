@@ -186,10 +186,11 @@ impl PhysicalInputGuard {
         }
         if msg == MOUSE_MSG_LBUTTONUP {
             // Seqlock でタイムスタンプと (x, y) 座標のティアリングを防止
-            self.click_seqlock.fetch_add(1, Ordering::Release);
+            self.click_seqlock.fetch_add(1, Ordering::Relaxed);
+            std::sync::atomic::fence(Ordering::Release);
             self.last_click_xy.store(pack_xy(x, y), Ordering::Relaxed);
             self.last_physical_click_ms
-                .store(now_millis(), Ordering::Release);
+                .store(now_millis(), Ordering::Relaxed);
             self.click_seqlock.fetch_add(1, Ordering::Release);
             self.physical_seq.fetch_add(1, Ordering::SeqCst);
             InputValidation::PhysicalAllowed
@@ -242,6 +243,7 @@ impl PhysicalInputGuard {
 
         let mut recorded = 0u64;
         let mut click_xy = 0u64;
+        let mut consistent = false;
         for _ in 0..8 {
             let seq1 = self.click_seqlock.load(Ordering::Acquire);
             if (seq1 & 1) != 0 {
@@ -249,14 +251,17 @@ impl PhysicalInputGuard {
                 continue;
             }
             click_xy = self.last_click_xy.load(Ordering::Relaxed);
-            recorded = self.last_physical_click_ms.load(Ordering::Acquire);
-            let seq2 = self.click_seqlock.load(Ordering::Acquire);
+            recorded = self.last_physical_click_ms.load(Ordering::Relaxed);
+            std::sync::atomic::fence(Ordering::Acquire);
+            let seq2 = self.click_seqlock.load(Ordering::Relaxed);
             if seq1 == seq2 {
+                consistent = true;
                 break;
             }
         }
 
-        if recorded == 0
+        if !consistent
+            || recorded == 0
             || self
                 .last_physical_click_ms
                 .compare_exchange(recorded, 0, Ordering::SeqCst, Ordering::SeqCst)

@@ -345,14 +345,17 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
   }, [busy]);
 
   const handleDiscard = useCallback(async () => {
-    if (busy) return;
+    if (!preview || busy) return;
+    const targetGen = preview.generation;
     try {
-      await invoke("discard_image_session");
-      releasePreviewImage();
+      await invoke("discard_image_session", { expectedGeneration: targetGen });
+      if (mountedRef.current && activeGenerationRef.current === targetGen) {
+        releasePreviewImage();
+      }
     } catch (e) {
       onStatusMessage(String(e), true);
     }
-  }, [busy, onStatusMessage, releasePreviewImage]);
+  }, [preview, busy, onStatusMessage, releasePreviewImage]);
 
   const parseHexRgba = (hex: string): [number, number, number, number] => {
     const clean = hex.replace("#", "");
@@ -365,6 +368,7 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
 
   const handleCommit = useCallback(async () => {
     if (!preview || busy) return;
+    const targetGen = preview.generation;
     setBusy(true);
     try {
       await invoke("commit_image_redaction", {
@@ -374,10 +378,12 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
           mode,
           solid_rgba: parseHexRgba(solidColorHex),
           block_size: config.dummy_mosaic_block_size,
-          expected_generation: preview.generation,
+          expected_generation: targetGen,
         },
       });
-      releasePreviewImage();
+      if (mountedRef.current && activeGenerationRef.current === targetGen) {
+        releasePreviewImage();
+      }
       onStatusMessage(t.editorCommittedMsg);
     } catch (e) {
       onStatusMessage(String(e), true);
