@@ -62,13 +62,13 @@ fn should_insert_space(
     let Some(first) = next_word.chars().next() else {
         return false;
     };
+    let prev_right = prev_x.saturating_add(prev_w);
+    let gap = next_x.saturating_sub(prev_right);
+    let char_h = prev_h.max(next_h).max(1);
     if !(is_ascii_word_char(last) && is_ascii_word_char(first)) {
-        return false;
+        return gap > (char_h * 45 / 100).max(6);
     }
     if is_contact_or_id_separator(last) || is_contact_or_id_separator(first) {
-        let prev_right = prev_x.saturating_add(prev_w);
-        let gap = next_x.saturating_sub(prev_right);
-        let char_h = prev_h.max(next_h).max(1);
         if gap <= (char_h / 2).max(4) {
             return false;
         }
@@ -549,5 +549,51 @@ mod tests {
         let orig_w = (10.0_f64 * sx).ceil() as u32;
         let orig_h = (5.0_f64 * sy).ceil() as u32;
         assert_eq!((orig_x, orig_y, orig_w, orig_h), (100, 40, 40, 20));
+    }
+
+    #[test]
+    fn r16_06_ocr_inserts_space_on_wide_gap_between_japanese_label_and_value() {
+        let dict = EncryptedDictionary::new();
+        let cfg = DetectorConfig::default();
+
+        let words_pw = vec![
+            (Zeroizing::new("パスワード".to_string()), 10, 10, 90, 20),
+            (Zeroizing::new("Secret123".to_string()), 130, 10, 90, 20),
+        ];
+        let (line_pw, boxes_pw) = join_ocr_words(words_pw);
+        let sug_pw = match_line_words_to_suggestions(
+            line_pw.as_str(),
+            &boxes_pw,
+            &dict,
+            &cfg,
+            400,
+            100,
+        )
+        .expect("ocr pw match");
+        assert!(
+            sug_pw.iter().any(|s| s.x <= 130 && s.x + s.width >= 220),
+            "Secret123 missed: line={:?}, sug={sug_pw:?}",
+            line_pw.as_str()
+        );
+
+        let words_name = vec![
+            (Zeroizing::new("氏名".to_string()), 10, 40, 40, 20),
+            (Zeroizing::new("山田太郎".to_string()), 120, 40, 80, 20),
+        ];
+        let (line_name, boxes_name) = join_ocr_words(words_name);
+        let sug_name = match_line_words_to_suggestions(
+            line_name.as_str(),
+            &boxes_name,
+            &dict,
+            &cfg,
+            400,
+            100,
+        )
+        .expect("ocr name match");
+        assert!(
+            sug_name.iter().any(|s| s.x <= 120 && s.x + s.width >= 200),
+            "山田太郎 missed: line={:?}, sug={sug_name:?}",
+            line_name.as_str()
+        );
     }
 }
