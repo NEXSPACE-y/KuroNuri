@@ -39,15 +39,38 @@ fn is_invisible_control(ch: char) -> bool {
     )
 }
 
-/// 辞書語登録・検索共通の正規化（不可視制御文字除去＋NFKC＋トリム）
+/// 辞書語登録・検索共通の正規化（不可視制御文字除去＋ダッシュ統一＋NFKC＋トリム）
 pub fn normalize_dict_term(term: &str) -> String {
+    let chars: Vec<char> = term.chars().collect();
     let mut out = String::with_capacity(term.len());
-    for ch in term.chars() {
+    for (idx, &ch) in chars.iter().enumerate() {
         if is_invisible_control(ch) {
             continue;
         }
-        for n in std::iter::once(ch).nfkc() {
-            if !is_invisible_control(n) {
+        let mapped = if matches!(
+            ch,
+            '\u{2212}' | '\u{2010}'..='\u{2015}' | '\u{FF0D}' | '\u{FE63}'
+        ) {
+            '-'
+        } else if matches!(ch, '\u{30FC}' | '\u{FF70}') {
+            let prev_digit =
+                idx > 0 && (chars[idx - 1].is_ascii_digit() || ('０'..='９').contains(&chars[idx - 1]));
+            let next_digit = idx + 1 < chars.len()
+                && (chars[idx + 1].is_ascii_digit() || ('０'..='９').contains(&chars[idx + 1]));
+            if prev_digit && next_digit { '-' } else { ch }
+        } else {
+            ch
+        };
+        for n in std::iter::once(mapped).nfkc() {
+            if is_invisible_control(n) {
+                continue;
+            }
+            if matches!(
+                n,
+                '\u{2212}' | '\u{2010}'..='\u{2015}' | '\u{FF0D}' | '\u{FE63}'
+            ) {
+                out.push('-');
+            } else {
                 out.push(n);
             }
         }
@@ -131,8 +154,8 @@ impl EncryptedDictionary {
             return Vec::new();
         }
 
-        // ASCII小文字化した文字列と元バイト位置の対応を保持（非ASCII文字長を維持し安全にスライス）
-        let lower_text = normalized_text.to_ascii_lowercase();
+        // ASCII小文字化した文字列と元バイト位置の対応を保持（Zeroizing で自動ゼロクリア）
+        let lower_text = Zeroizing::new(normalized_text.to_ascii_lowercase());
         if lower_text.len() != normalized_text.len() {
             // to_ascii_lowercase は常にバイト長不変だが念のため整合チェック
             return Vec::new();
@@ -142,13 +165,13 @@ impl EncryptedDictionary {
         let mut occupied = vec![false; normalized_text.len()];
 
         for term in &self.terms {
-            let pat = term.as_str().to_ascii_lowercase();
+            let pat = Zeroizing::new(term.as_str().to_ascii_lowercase());
             if pat.is_empty() {
                 continue;
             }
             let mut search_from = 0usize;
             while search_from < lower_text.len() {
-                let Some(rel_idx) = lower_text[search_from..].find(&pat) else {
+                let Some(rel_idx) = lower_text[search_from..].find(pat.as_str()) else {
                     break;
                 };
                 let start = search_from + rel_idx;
@@ -174,7 +197,7 @@ impl EncryptedDictionary {
 
     /// DPAPI (`CryptProtectData`) を用いて `dictionary.enc` へ原子的に暗号化保存する
     pub fn save_encrypted(&self, path: &Path) -> Result<(), String> {
-        let payload = DictPayloadV1 {
+        let mut payload = DictPayloadV1 {
             version: 1,
             terms: self.terms.iter().map(|t| t.as_str().to_string()).collect(),
         };
@@ -182,6 +205,9 @@ impl EncryptedDictionary {
             serde_json::to_vec(&payload)
                 .map_err(|e| format!("暗号化辞書のシリアライズに失敗しました: {e}"))?,
         );
+        for t in &mut payload.terms {
+            t.zeroize();
+        }
         let cipher = dpapi_protect(&serialized)?;
 
         if let Some(parent) = path.parent() {
@@ -204,13 +230,20 @@ impl EncryptedDictionary {
                 .write(true)
                 .open(&tmp_path)
                 .map_err(|e| format!("一時辞書ファイルの作成に失敗しました: {e}"))?;
-            f.write_all(&cipher)
-                .map_err(|e| format!("一時辞書ファイルの書き込みに失敗しました: {e}"))?;
-            f.sync_all()
-                .map_err(|e| format!("一時辞書ファイルの同期に失敗しました: {e}"))?;
+            if let Err(e) = f.write_all(&cipher) {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(format!("一時辞書ファイルの書き込みに失敗しました: {e}"));
+            }
+            if let Err(e) = f.sync_all() {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(format!("一時辞書ファイルの同期に失敗しました: {e}"));
+            }
         }
 
-        atomic_replace_file(&tmp_path, path)?;
+        if let Err(err) = atomic_replace_file(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
         Ok(())
     }
 
@@ -222,7 +255,7 @@ impl EncryptedDictionary {
         let cipher = fs::read(path)
             .map_err(|e| format!("暗号化辞書ファイルの読み込みに失敗しました: {e}"))?;
         if cipher.is_empty() {
-            return Ok(Self::new());
+            return Err("暗号化辞書ファイルが 0 バイトに破損しています（フェイルクローズ）".to_string());
         }
         let plain = dpapi_unprotect(&cipher)?;
         let text = Zeroizing::new(
@@ -231,12 +264,16 @@ impl EncryptedDictionary {
         );
 
         let mut dict = Self::new();
-        if let Ok(payload) = serde_json::from_str::<DictPayloadV1>(&text) {
+        if let Ok(mut payload) = serde_json::from_str::<DictPayloadV1>(&text) {
             if payload.version != 1 {
+                for t in &mut payload.terms {
+                    t.zeroize();
+                }
                 return Err(format!("未対応の辞書フォーマットバージョン: {}", payload.version));
             }
-            for term in payload.terms {
+            for mut term in payload.terms {
                 dict.add_term(&term);
+                term.zeroize();
             }
         } else {
             // 旧改行フォーマットへの後方互換フォールバック
@@ -251,9 +288,10 @@ impl EncryptedDictionary {
 fn atomic_replace_file(src: &Path, dst: &Path) -> Result<(), String> {
     #[cfg(windows)]
     unsafe {
-        let mut src_w: Vec<u16> = src.as_os_str().to_string_lossy().encode_utf16().collect();
+        use std::os::windows::ffi::OsStrExt;
+        let mut src_w: Vec<u16> = src.as_os_str().encode_wide().collect();
         src_w.push(0);
-        let mut dst_w: Vec<u16> = dst.as_os_str().to_string_lossy().encode_utf16().collect();
+        let mut dst_w: Vec<u16> = dst.as_os_str().encode_wide().collect();
         dst_w.push(0);
         MoveFileExW(
             PCWSTR(src_w.as_ptr()),
@@ -347,6 +385,7 @@ mod tests {
         dict.add_term("黒塗");
         dict.add_term("極秘\u{200B}プロジェクトApollo");
         dict.add_term("Line1\nLine2Secret");
+        dict.add_term("社内\u{2212}シークレット");
         dict.save_encrypted(&path).expect("dpapi save");
 
         let raw_on_disk = fs::read(&path).expect("read encrypted file");
@@ -360,17 +399,21 @@ mod tests {
         );
 
         let loaded = EncryptedDictionary::load_encrypted(&path).expect("dpapi load");
-        // 改行入り登録語が分裂せず4エントリで復元されること (C-03是正)
-        assert_eq!(loaded.len(), 4);
+        // 改行入り・ダッシュ入り登録語が分裂せず5エントリで復元されること (C-03/#19是正)
+        assert_eq!(loaded.len(), 5);
 
-        // ゼロ幅文字除去正規化＋大文字小文字非区別マッチ
-        let text = "取引先の黒塗株式会社が極秘プロジェクトapolloを担当し Line1\nLine2Secret を保有。";
+        // ゼロ幅文字除去正規化＋大文字小文字非区別マッチ＋ダッシュ表記揺れ統一マッチ
+        let text = "取引先の黒塗株式会社が極秘プロジェクトapolloを担当し Line1\nLine2Secret と 社内-シークレット を保有。";
         let matches = loaded.find_matches(text);
         assert!(matches.iter().any(|m| &text[m.start..m.end] == "黒塗株式会社"));
         assert!(matches.iter().any(|m| &text[m.start..m.end] == "極秘プロジェクトapollo"));
         assert!(matches.iter().any(|m| &text[m.start..m.end] == "Line1\nLine2Secret"));
+        assert!(matches.iter().any(|m| &text[m.start..m.end] == "社内-シークレット"));
 
-        // 破損データ読み込み時はフェイルクローズ（エラー返却）すること (M-05検証準備)
+        // 0バイト破損ファイルおよび不正暗号バイト読み込み時はフェイルクローズ（エラー返却）すること (#7 / M-05)
+        fs::write(&path, b"").expect("write empty corrupt");
+        assert!(EncryptedDictionary::load_encrypted(&path).is_err());
+
         fs::write(&path, b"CORRUPTED_CIPHER_BYTES").expect("write corrupt");
         assert!(EncryptedDictionary::load_encrypted(&path).is_err());
 

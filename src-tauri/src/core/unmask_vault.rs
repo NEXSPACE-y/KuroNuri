@@ -333,17 +333,21 @@ impl UnmaskVault {
                     let tok_end = tok_start + rel_end + 1;
                     let candidate = &masked_text[tok_start..tok_end];
                     if let Some(slot) = self.token_to_slot.get(candidate) {
-                        let plain_bytes = slot.unseal_temporarily()?;
-                        let plain_str = Zeroizing::new(
-                            String::from_utf8(plain_bytes.to_vec())
-                                .map_err(|_| "復号された Vault エントリが UTF-8 ではありません".to_string())?,
-                        );
+                        let mut plain_bytes = slot.unseal_temporarily()?;
+                        let raw_vec = std::mem::take(&mut *plain_bytes);
+                        let plain_str = Zeroizing::new(String::from_utf8(raw_vec).map_err(|e| {
+                            let mut bad = e.into_bytes();
+                            bad.zeroize();
+                            "復号された Vault エントリが UTF-8 ではありません".to_string()
+                        })?);
                         out.push_str(&plain_str);
                         restored_count += 1;
+                        cursor = tok_end;
                     } else {
-                        out.push_str(candidate);
+                        // 不一致の擬似トークン("[KN:メモ [KN:xxxxxx]" 等)で後続の正規トークンを跨がないよう4バイトのみ進める
+                        out.push_str("[KN:");
+                        cursor = tok_start + 4;
                     }
-                    cursor = tok_end;
                 } else {
                     out.push_str(&masked_text[tok_start..]);
                     break;
@@ -426,10 +430,10 @@ mod tests {
         }
         assert!(raw_probe.iter().all(|&b| b == 0), "物理ゼロクリアが不完全です");
 
-        // 正常アンマスク復元
-        let masked = format!("キーは {tok1} です");
+        // 正常アンマスク復元（偽の "[KN:" が手前にあっても後続の正規トークンを取りこぼさない #8）
+        let masked = format!("キーは [KN:メモ {tok1} です");
         let restored = vault.unmask_text(&masked).expect("unmask");
-        assert_eq!(restored.as_str(), format!("キーは {secret} です"));
+        assert_eq!(restored.as_str(), format!("キーは [KN:メモ {secret} です"));
 
         // TTL超過による自動消去＆復元不能確認
         let expired_time = Instant::now() + Duration::from_secs(601);

@@ -657,6 +657,18 @@ fn extract_candidates_linear(
             }
         }
 
+        // 無空白の日本語助詞連結（例: "パスワードはSecret123", "暗証番号は9876"）の抽出 (#21)
+        if let Some((rhs_start, rhs_end)) = split_japanese_particle_assignment(trimmed, t_offset) {
+            candidates.push(CandidateSpan {
+                start: rhs_start,
+                end: rhs_end,
+                label_proximity: 0.95,
+                structured_signal: 0.75,
+            });
+            recent_label_until = None;
+            continue;
+        }
+
         // URI認証情報 `scheme://user:pass@host` チェック
         if let Some((cred_start, cred_end)) = find_uri_credentials(trimmed, t_offset) {
             candidates.push(CandidateSpan {
@@ -669,10 +681,10 @@ fn extract_candidates_linear(
             continue;
         }
 
-        // ラベル自体であれば直後トークンへの近接窓を設定
+        // ラベル自体であれば直後トークンへの近接窓を設定（全角記号・空白挟みに備え+16バイト）
         let clean_label = trimmed.trim_end_matches(|c| matches!(c, ':' | '：' | '=' | 'は' | 'を'));
         if is_sensitive_label(clean_label) {
-            recent_label_until = Some(t_end + 8);
+            recent_label_until = Some(t_end.saturating_add(16));
             continue;
         }
 
@@ -680,7 +692,7 @@ fn extract_candidates_linear(
         if recent_label_until.is_some_and(|until| span_start <= until)
             && trimmed.chars().all(|c| matches!(c, ':' | '：' | '='))
         {
-            recent_label_until = Some(t_end + 8);
+            recent_label_until = Some(t_end.saturating_add(16));
             continue;
         }
 
@@ -744,8 +756,45 @@ fn is_token_delimiter(c: char) -> bool {
     c.is_whitespace()
         || matches!(
             c,
-            ',' | '、' | '。' | ';' | '；' | '(' | ')' | '（' | '）' | '[' | ']' | '{' | '}' | '<' | '>'
+            ',' | '、'
+                | '。'
+                | ';'
+                | '；'
+                | '('
+                | ')'
+                | '（'
+                | '）'
+                | '['
+                | ']'
+                | '{'
+                | '}'
+                | '<'
+                | '>'
+                | '「'
+                | '」'
+                | '『'
+                | '』'
         )
+}
+
+fn split_japanese_particle_assignment(token: &str, base_offset: usize) -> Option<(usize, usize)> {
+    for pat in ["は", "を"] {
+        if let Some((lhs, rhs_raw)) = token.split_once(pat) {
+            let clean_lhs = lhs.trim_end_matches(|c| matches!(c, ':' | '：' | '='));
+            if is_sensitive_label(clean_lhs) {
+                let clean_rhs = trim_outer_quotes(rhs_raw)
+                    .trim_end_matches(|c| matches!(c, 'で' | 'す'));
+                if clean_rhs.chars().count() >= 3
+                    && clean_rhs.chars().any(|c| c.is_ascii_alphanumeric())
+                {
+                    let start = base_offset + (clean_rhs.as_ptr() as usize - token.as_ptr() as usize);
+                    let end = start + clean_rhs.len();
+                    return Some((start, end));
+                }
+            }
+        }
+    }
+    None
 }
 
 fn trim_outer_quotes(s: &str) -> &str {
@@ -873,7 +922,7 @@ mod tests {
     #[test]
     fn detector_ai_flags_labeled_and_high_entropy_secrets() {
         let detector = BuiltinAiDetector::new();
-        let text = "通常の会話文です。パスワード: Xy9#mK2pLq8!vR そして パスワード ： Ab3$zQ9!xL かつ接続先は postgres://admin:Sup3rSecr3t!@db.local:5432/prod です。";
+        let text = "通常の会話文です。パスワード: Xy9#mK2pLq8!vR そして パスワード ： Ab3$zQ9!xL また パスワード\u{3000}：\u{3000}W7#pN2qR さらに パスワードは「Secret123」です と パスワードはAbc9876 かつ接続先は postgres://admin:Sup3rSecr3t!@db.local:5432/prod です。";
         let spans = detector
             .detect_spans(text, &DetectorConfig::default())
             .expect("ai detect");
@@ -884,6 +933,18 @@ mod tests {
         assert!(
             spans.iter().any(|s| &text[s.start..s.end] == "Ab3$zQ9!xL"),
             "単独コロン挟みラベル直後の値スパンが検知されていません: {spans:?}"
+        );
+        assert!(
+            spans.iter().any(|s| &text[s.start..s.end] == "W7#pN2qR"),
+            "全角スペース＋全角コロン挟みラベル直後の値スパンが検知されていません: {spans:?}"
+        );
+        assert!(
+            spans.iter().any(|s| &text[s.start..s.end] == "Secret123"),
+            "カギ括弧付き日本語ラベル値が検知されていません: {spans:?}"
+        );
+        assert!(
+            spans.iter().any(|s| &text[s.start..s.end] == "Abc9876"),
+            "無空白日本語助詞連結の値が検知されていません: {spans:?}"
         );
         assert!(
             spans.iter().any(|s| &text[s.start..s.end] == "admin:Sup3rSecr3t!"),

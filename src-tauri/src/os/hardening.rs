@@ -1,11 +1,11 @@
 use serde::Serialize;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(windows)]
 use windows::Win32::{
-    Foundation::{CloseHandle, HANDLE, HWND, LPARAM, LRESULT, WPARAM},
+    Foundation::{CloseHandle, HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM},
     Security::{
         ACL, CreateWellKnownSid, GetTokenInformation, NO_INHERITANCE, PSID, TOKEN_QUERY,
         TOKEN_USER, TokenUser, WinLocalSystemSid,
@@ -20,12 +20,12 @@ use windows::Win32::{
         ProcessSignaturePolicy, SetProcessAffinityMask, SetProcessMitigationPolicy,
     },
     UI::WindowsAndMessaging::{
-        CallNextHookEx, DispatchMessageW, GetForegroundWindow, GetMessageW, HHOOK,
-        KBDLLHOOKSTRUCT, LLKHF_INJECTED, LLKHF_LOWER_IL_INJECTED, LLMHF_INJECTED,
-        LLMHF_LOWER_IL_INJECTED, MSG, MSLLHOOKSTRUCT, PostThreadMessageW,
-        SetWindowDisplayAffinity, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
-        WDA_EXCLUDEFROMCAPTURE, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_LBUTTONUP,
-        WM_MOUSEMOVE, WM_QUIT,
+        CallNextHookEx, DispatchMessageW, GA_ROOT, GetAncestor, GetForegroundWindow, GetMessageW,
+        GetWindowRect, HHOOK, KBDLLHOOKSTRUCT, LLKHF_INJECTED, LLKHF_LOWER_IL_INJECTED,
+        LLMHF_INJECTED, LLMHF_LOWER_IL_INJECTED, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, PeekMessageW,
+        PostThreadMessageW, SetWindowDisplayAffinity, SetWindowsHookExW, TranslateMessage,
+        UnhookWindowsHookEx, WDA_EXCLUDEFROMCAPTURE, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_LBUTTONDOWN,
+        WM_LBUTTONUP, WM_MOUSEMOVE, WM_QUIT,
     },
 };
 
@@ -114,9 +114,11 @@ fn now_millis() -> u64 {
         .unwrap_or(0)
 }
 
-/// 物理入力検証ガード（LLKHF_INJECTED / LLMHF_INJECTED 検知時は即座に許可を失効させる）
+/// 物理入力検証ガード（物理クリック必須、LLKHF_INJECTED / LLMHF_INJECTED 検知時は即時許可失効）
 pub struct PhysicalInputGuard {
-    last_physical_ms: AtomicU64,
+    last_physical_click_ms: AtomicU64,
+    last_click_x: AtomicI32,
+    last_click_y: AtomicI32,
     physical_seq: AtomicU64,
     rejected_injected_count: AtomicU64,
     hooks_active: AtomicBool,
@@ -131,7 +133,9 @@ impl Default for PhysicalInputGuard {
 impl PhysicalInputGuard {
     pub fn new() -> Self {
         Self {
-            last_physical_ms: AtomicU64::new(0),
+            last_physical_click_ms: AtomicU64::new(0),
+            last_click_x: AtomicI32::new(0),
+            last_click_y: AtomicI32::new(0),
             physical_seq: AtomicU64::new(0),
             rejected_injected_count: AtomicU64::new(0),
             hooks_active: AtomicBool::new(false),
@@ -139,16 +143,16 @@ impl PhysicalInputGuard {
     }
 
     /// テスト・フック双方から呼び出されるキーボードイベント処理
+    /// 通常の物理キー入力では物理クリック確認を更新せず（バイパス防止）、偽装フラグ検知時のみ即失効させる
     pub fn record_keyboard_event(&self, flags: u32) -> InputValidation {
         match validate_keyboard_input_flags(flags) {
             InputValidation::PhysicalAllowed => {
-                self.last_physical_ms.store(now_millis(), Ordering::SeqCst);
                 self.physical_seq.fetch_add(1, Ordering::SeqCst);
                 InputValidation::PhysicalAllowed
             }
             InputValidation::RejectedInjected => {
-                // 偽装入力を検知したら直前の物理許可を即時失効（ハイジャック遮断）
-                self.last_physical_ms.store(0, Ordering::SeqCst);
+                // 偽装入力を検知したら直前の物理クリック許可を即時失効（ハイジャック遮断）
+                self.last_physical_click_ms.store(0, Ordering::SeqCst);
                 self.rejected_injected_count.fetch_add(1, Ordering::SeqCst);
                 InputValidation::RejectedInjected
             }
@@ -156,16 +160,18 @@ impl PhysicalInputGuard {
         }
     }
 
-    /// テスト・フック双方から呼び出されるマウスイベント処理
-    /// WM_MOUSEMOVE 等では許可を与えず、物理左クリック(WM_LBUTTONDOWN/WM_LBUTTONUP)のみ許可する
-    pub fn record_mouse_event(&self, msg: u32, flags: u32) -> InputValidation {
+    /// 座標付きマウスイベント処理（WM_LBUTTONDOWN / WM_LBUTTONUP の物理クリックのみ許可）
+    pub fn record_mouse_event_at(&self, msg: u32, flags: u32, x: i32, y: i32) -> InputValidation {
         if validate_mouse_input_flags(flags) == InputValidation::RejectedInjected {
-            self.last_physical_ms.store(0, Ordering::SeqCst);
+            self.last_physical_click_ms.store(0, Ordering::SeqCst);
             self.rejected_injected_count.fetch_add(1, Ordering::SeqCst);
             return InputValidation::RejectedInjected;
         }
         if msg == MOUSE_MSG_LBUTTONDOWN || msg == MOUSE_MSG_LBUTTONUP {
-            self.last_physical_ms.store(now_millis(), Ordering::SeqCst);
+            self.last_click_x.store(x, Ordering::SeqCst);
+            self.last_click_y.store(y, Ordering::SeqCst);
+            self.last_physical_click_ms
+                .store(now_millis(), Ordering::SeqCst);
             self.physical_seq.fetch_add(1, Ordering::SeqCst);
             InputValidation::PhysicalAllowed
         } else {
@@ -173,29 +179,69 @@ impl PhysicalInputGuard {
         }
     }
 
-    /// 直近 max_age_ms 以内に物理クリック／物理キー確認がある場合のみワンタイム許可し、消費する
+    /// 座標指定省略版（単体テスト互換用）
+    pub fn record_mouse_event(&self, msg: u32, flags: u32) -> InputValidation {
+        self.record_mouse_event_at(msg, flags, 0, 0)
+    }
+
+    /// 直近 max_age_ms 以内に物理クリック確認がある場合のみワンタイム許可し、消費する（座標確認なし）
     pub fn consume_physical_confirmation(
         &self,
         max_age_ms: u64,
         require_hooks_active: bool,
     ) -> Result<(), String> {
+        self.consume_physical_inner(max_age_ms, require_hooks_active, None)
+    }
+
+    /// 対象ウィンドウ矩形内への直近物理クリックであることを検証してワンタイム消費する（#17是正）
+    pub fn consume_physical_click_in_window(
+        &self,
+        max_age_ms: u64,
+        require_hooks_active: bool,
+        hwnd_raw: isize,
+    ) -> Result<(), String> {
+        self.consume_physical_inner(max_age_ms, require_hooks_active, Some(hwnd_raw))
+    }
+
+    fn consume_physical_inner(
+        &self,
+        max_age_ms: u64,
+        require_hooks_active: bool,
+        hwnd_check: Option<isize>,
+    ) -> Result<(), String> {
         if require_hooks_active && !self.hooks_active.load(Ordering::SeqCst) {
-            self.last_physical_ms.store(0, Ordering::SeqCst);
+            self.last_physical_click_ms.store(0, Ordering::SeqCst);
             return Err(
                 "物理入力監視フックが非アクティブなため、安全側(フェイルクローズ)としてアンマスクを拒否しました"
                     .to_string(),
             );
         }
-        let recorded = self.last_physical_ms.swap(0, Ordering::SeqCst);
+        let recorded = self.last_physical_click_ms.swap(0, Ordering::SeqCst);
         if recorded == 0 {
             return Err(
-                "物理マウスクリックの直接操作が確認できないため拒否しました（移動・偽装入力ブロック）"
+                "物理マウスクリックの直接操作が確認できないため拒否しました（移動・キー打鍵・偽装入力ブロック）"
                     .to_string(),
             );
         }
         let elapsed = now_millis().saturating_sub(recorded);
         if elapsed > max_age_ms {
             return Err("物理クリックの確認有効期限が切れました。再度クリックしてください".to_string());
+        }
+
+        if let Some(hwnd_raw) = hwnd_check {
+            #[cfg(windows)]
+            {
+                let x = self.last_click_x.load(Ordering::SeqCst);
+                let y = self.last_click_y.load(Ordering::SeqCst);
+                if !is_point_in_window(hwnd_raw, x, y) {
+                    return Err(
+                        "KuroNuri ウィンドウ領域外のクリックであったため安全側で拒否しました"
+                            .to_string(),
+                    );
+                }
+            }
+            #[cfg(not(windows))]
+            let _ = hwnd_raw;
         }
         Ok(())
     }
@@ -235,19 +281,24 @@ unsafe extern "system" fn ll_mouse_proc(code: i32, wparam: WPARAM, lparam: LPARA
     if code >= 0 && lparam.0 != 0 {
         let info = &*(lparam.0 as *const MSLLHOOKSTRUCT);
         let msg = wparam.0 as u32;
-        let _ = global_physical_guard().record_mouse_event(msg, info.flags);
+        let _ = global_physical_guard().record_mouse_event_at(msg, info.flags, info.pt.x, info.pt.y);
     }
     CallNextHookEx(HHOOK::default(), code, wparam, lparam)
 }
 
-/// 対象ウィンドウが現在フォアグラウンド（ユーザー操作対象）であるか検証する
+/// 対象ウィンドウ（またはその子ウィンドウ）が現在フォアグラウンドであるか検証する（#6是正）
 pub fn is_window_foreground(hwnd_raw: isize) -> bool {
     #[cfg(windows)]
     unsafe {
         if hwnd_raw == 0 {
             return false;
         }
-        GetForegroundWindow() == HWND(hwnd_raw as *mut core::ffi::c_void)
+        let target = HWND(hwnd_raw as *mut core::ffi::c_void);
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() {
+            return false;
+        }
+        fg == target || GetAncestor(fg, GA_ROOT) == target
     }
     #[cfg(not(windows))]
     {
@@ -256,10 +307,26 @@ pub fn is_window_foreground(hwnd_raw: isize) -> bool {
     }
 }
 
+#[cfg(windows)]
+fn is_point_in_window(hwnd_raw: isize, x: i32, y: i32) -> bool {
+    if hwnd_raw == 0 {
+        return false;
+    }
+    unsafe {
+        let mut rect = RECT::default();
+        if GetWindowRect(HWND(hwnd_raw as *mut core::ffi::c_void), &mut rect).is_err() {
+            return false;
+        }
+        x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom
+    }
+}
+
 pub struct PhysicalInputMonitorHandle {
     stop_flag: Arc<AtomicBool>,
     #[cfg(windows)]
     thread_id: Arc<std::sync::atomic::AtomicU32>,
+    #[cfg(windows)]
+    join_handle: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 impl PhysicalInputMonitorHandle {
@@ -269,8 +336,17 @@ impl PhysicalInputMonitorHandle {
         {
             let tid = self.thread_id.load(Ordering::SeqCst);
             if tid != 0 {
-                unsafe {
-                    let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
+                for _ in 0..10 {
+                    let posted = unsafe { PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0)) };
+                    if posted.is_ok() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            }
+            if let Ok(mut slot) = self.join_handle.lock() {
+                if let Some(jh) = slot.take() {
+                    let _ = jh.join();
                 }
             }
         }
@@ -284,15 +360,17 @@ pub fn start_physical_input_monitor() -> PhysicalInputMonitorHandle {
     let thread_id = Arc::new(std::sync::atomic::AtomicU32::new(0));
 
     #[cfg(windows)]
-    {
+    let join_handle = {
         let guard = global_physical_guard();
         if !guard.hooks_active() {
             let stop = stop_flag.clone();
             let tid_slot = thread_id.clone();
             let (tx, rx) = std::sync::mpsc::sync_channel::<bool>(1);
-            if std::thread::Builder::new()
+            let jh = std::thread::Builder::new()
                 .name("kuronuri-ll-input".to_string())
                 .spawn(move || unsafe {
+                    let mut msg = MSG::default();
+                    let _ = PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_NOREMOVE);
                     tid_slot.store(GetCurrentThreadId(), Ordering::SeqCst);
                     let kb_hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), None, 0);
                     let ms_hook = SetWindowsHookExW(WH_MOUSE_LL, Some(ll_mouse_proc), None, 0);
@@ -301,7 +379,6 @@ pub fn start_physical_input_monitor() -> PhysicalInputMonitorHandle {
                         guard.set_hooks_active(true);
                     }
                     let _ = tx.send(active);
-                    let mut msg = MSG::default();
                     while !stop.load(Ordering::SeqCst)
                         && GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool()
                     {
@@ -316,17 +393,22 @@ pub fn start_physical_input_monitor() -> PhysicalInputMonitorHandle {
                     }
                     guard.set_hooks_active(false);
                 })
-                .is_ok()
-            {
+                .ok();
+            if jh.is_some() {
                 let _ = rx.recv_timeout(std::time::Duration::from_millis(500));
             }
+            Mutex::new(jh)
+        } else {
+            Mutex::new(None)
         }
-    }
+    };
 
     PhysicalInputMonitorHandle {
         stop_flag,
         #[cfg(windows)]
         thread_id,
+        #[cfg(windows)]
+        join_handle,
     }
 }
 
@@ -605,6 +687,13 @@ mod tests {
         assert_eq!(
             guard.record_mouse_event(MOUSE_MSG_MOUSEMOVE, 0),
             InputValidation::IgnoredNonClickMove
+        );
+        assert!(guard.consume_physical_confirmation(2_000, true).is_err());
+
+        // 物理キーボード打鍵だけでは物理クリック必須確認を通過できないこと (#17是正)
+        assert_eq!(
+            guard.record_keyboard_event(0),
+            InputValidation::PhysicalAllowed
         );
         assert!(guard.consume_physical_confirmation(2_000, true).is_err());
 

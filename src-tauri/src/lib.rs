@@ -503,18 +503,37 @@ fn unmask_text_in_viewer(
     if !one_time_confirmed {
         return Err("ワンタイム確認が選択されていません".to_string());
     }
-    if let Some(win) = app.get_webview_window("main") {
-        #[cfg(windows)]
-        if let Ok(hwnd) = win.hwnd() {
-            if !os::hardening::is_window_foreground(hwnd.0 as isize) {
-                return Err("KuroNuri ウィンドウがアクティブではないためアンマスクを拒否しました".to_string());
-            }
-        }
+    let excluded = state
+        .hardening_report
+        .lock()
+        .map(|r| r.window_capture_excluded)
+        .unwrap_or(false);
+    if !excluded {
+        return Err(
+            "画面盗撮防止(WDA_EXCLUDEFROMCAPTURE)が適用されていないため表示を安全側で拒否しました"
+                .to_string(),
+        );
     }
-    // 物理クリックの直前操作確認（WM_MOUSEMOVE / LLKHF_INJECTED は完全拒否、フック未稼働時はフェイルクローズ）
+
+    let win = app
+        .get_webview_window("main")
+        .ok_or_else(|| "KuroNuri ウィンドウが取得できないためアンマスクを拒否しました".to_string())?;
+    #[cfg(windows)]
+    let hwnd_raw: isize = win
+        .hwnd()
+        .map(|h| h.0 as isize)
+        .map_err(|e| format!("ウィンドウハンドル取得失敗のためアンマスクを拒否しました: {e}"))?;
+    #[cfg(not(windows))]
+    let hwnd_raw: isize = 0;
+
+    #[cfg(windows)]
+    if !os::hardening::is_window_foreground(hwnd_raw) {
+        return Err("KuroNuri ウィンドウがアクティブではないためアンマスクを拒否しました".to_string());
+    }
+    // ウィンドウ矩形内の物理マウスクリック直前確認（移動・キー打鍵・領域外・偽装入力・フック未稼働はすべて拒否）
     state
         .physical_guard
-        .consume_physical_confirmation(2_000, true)?;
+        .consume_physical_click_in_window(2_000, true, hwnd_raw)?;
 
     let mut vault = state.vault.lock().map_err(|_| "Vaultロック失敗".to_string())?;
     let restored = vault.unmask_text(&masked_text)?;
@@ -531,17 +550,24 @@ fn copy_unmasked_with_auto_clear(
     if !one_time_confirmed {
         return Err("ワンタイム確認が選択されていません".to_string());
     }
-    if let Some(win) = app.get_webview_window("main") {
-        #[cfg(windows)]
-        if let Ok(hwnd) = win.hwnd() {
-            if !os::hardening::is_window_foreground(hwnd.0 as isize) {
-                return Err("KuroNuri ウィンドウがアクティブではないためコピーを拒否しました".to_string());
-            }
-        }
+    let win = app
+        .get_webview_window("main")
+        .ok_or_else(|| "KuroNuri ウィンドウが取得できないためコピーを拒否しました".to_string())?;
+    #[cfg(windows)]
+    let hwnd_raw: isize = win
+        .hwnd()
+        .map(|h| h.0 as isize)
+        .map_err(|e| format!("ウィンドウハンドル取得失敗のためコピーを拒否しました: {e}"))?;
+    #[cfg(not(windows))]
+    let hwnd_raw: isize = 0;
+
+    #[cfg(windows)]
+    if !os::hardening::is_window_foreground(hwnd_raw) {
+        return Err("KuroNuri ウィンドウがアクティブではないためコピーを拒否しました".to_string());
     }
     state
         .physical_guard
-        .consume_physical_confirmation(2_000, true)?;
+        .consume_physical_click_in_window(2_000, true, hwnd_raw)?;
 
     let auto_clear_secs = state
         .config
@@ -717,6 +743,7 @@ pub fn run_self_check_hardening() -> Result<(), String> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    os::capture::enable_high_dpi_awareness();
     let config_dir = default_config_dir();
     let config_path = config_dir.join("config.toml");
     let dict_path = config_dir.join("dictionary.enc");
