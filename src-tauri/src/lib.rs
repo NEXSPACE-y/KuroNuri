@@ -365,38 +365,42 @@ fn cleanup_on_exit(app_handle: &AppHandle) {
         *img = None;
     }
     st.loop_guard.clear_pending_if_still_active();
-    if let Some(act) = st
-        .activation_handle
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take()
-    {
+    let act = {
+        st.activation_handle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    };
+    if let Some(act) = act {
         act.stop();
     }
-    if let Some(wh) = st
-        .watch_handle
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take()
-    {
+    let wh = {
+        st.watch_handle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    };
+    if let Some(wh) = wh {
         wh.stop();
     }
-    if let Some(hk) = st
-        .hotkey_handle
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take()
-    {
+    let hk = {
+        st.hotkey_handle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    };
+    if let Some(hk) = hk {
         hk.stop();
     }
-    if let Some(mon) = st
-        .physical_monitor_handle
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take()
-    {
-        mon.stop();
+    let mon = {
+        st.physical_monitor_handle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
     };
+    if let Some(mon) = mon {
+        mon.stop();
+    }
 }
 
 #[tauri::command]
@@ -965,12 +969,17 @@ fn commit_image_redaction(
 }
 
 #[tauri::command]
-fn discard_image_session(state: tauri::State<'_, AppState>) -> Result<(), String> {
+fn discard_image_session(
+    state: tauri::State<'_, AppState>,
+    expected_generation: u64,
+) -> Result<(), String> {
     let mut slot = state
         .active_image
         .lock()
         .map_err(|_| "画像セッションロック失敗".to_string())?;
-    *slot = None;
+    if slot.as_ref().is_some_and(|s| s.generation == expected_generation) {
+        *slot = None;
+    }
     Ok(())
 }
 
@@ -1196,13 +1205,16 @@ pub fn run() {
                 *rep = full_report;
             }
 
-            // Snipping Tool 連携クリップボード監視起動
+            // Snipping Tool 連携クリップボード監視起動（AB-BA デッドロック防止のため非同期タスクへ即オフロード）
             let handle_clip = handle.clone();
             let watch = start_clipboard_watcher(
                 config.snipping_watch_enabled,
                 loop_guard.clone(),
                 move |img| {
-                    store_new_image_session(&handle_clip, img, "clipboard");
+                    let app = handle_clip.clone();
+                    tauri::async_runtime::spawn(async move {
+                        store_new_image_session(&app, img, "clipboard");
+                    });
                 },
             );
             if let Ok(mut slot) = handle.state::<AppState>().watch_handle.lock() {

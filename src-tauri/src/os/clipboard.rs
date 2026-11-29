@@ -59,6 +59,11 @@ impl ClipboardLoopGuard {
     pub fn end_self_write(&self, post_write_sequence: u32) {
         self.last_self_sequence
             .store(post_write_sequence, Ordering::SeqCst);
+        self.cancel_self_write_without_seq_update();
+    }
+
+    /// クリップボード未開錠等で変更を行わずに中断した場合、外部シーケンス番号を汚染せず書き込み中フラグのみ解除する
+    pub fn cancel_self_write_without_seq_update(&self) {
         let _ = self
             .active_writes
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
@@ -185,8 +190,8 @@ pub fn write_protected_text(
     unsafe {
         let _lock = guard.write_mutex.lock().unwrap_or_else(|e| e.into_inner());
         guard.begin_self_write();
-        let res = (|| -> Result<u32, String> {
-            open_clipboard_with_retry()?;
+        let res: Result<u32, (Option<u32>, String)> = (|| {
+            open_clipboard_with_retry().map_err(|e| (None, e))?;
             let inner = (|| -> Result<u32, String> {
                 EmptyClipboard().map_err(|e| format!("EmptyClipboard 失敗: {e}"))?;
                 // 平文設定より先にプライバシー除外フラグを登録（部分失敗時露出防止）
@@ -200,11 +205,14 @@ pub fn write_protected_text(
                 alloc_and_set_clipboard(CF_UNICODETEXT_FMT, bytes)?;
                 Ok(GetClipboardSequenceNumber())
             })();
-            if inner.is_err() {
+            let rollback_seq = if inner.is_err() {
                 let _ = EmptyClipboard();
-            }
+                Some(GetClipboardSequenceNumber())
+            } else {
+                None
+            };
             let _ = CloseClipboard();
-            inner
+            inner.map_err(|e| (rollback_seq, e))
         })();
 
         match res {
@@ -216,8 +224,12 @@ pub fn write_protected_text(
                 }
                 Ok(())
             }
-            Err(e) => {
-                guard.end_self_write(GetClipboardSequenceNumber());
+            Err((Some(rollback_seq), e)) => {
+                guard.end_self_write(rollback_seq);
+                Err(e)
+            }
+            Err((None, e)) => {
+                guard.cancel_self_write_without_seq_update();
                 Err(e)
             }
         }
@@ -241,8 +253,8 @@ pub fn write_clean_image(
     unsafe {
         let _lock = guard.write_mutex.lock().unwrap_or_else(|e| e.into_inner());
         guard.begin_self_write();
-        let res = (|| -> Result<u32, String> {
-            open_clipboard_with_retry()?;
+        let res: Result<u32, (Option<u32>, String)> = (|| {
+            open_clipboard_with_retry().map_err(|e| (None, e))?;
             let inner = (|| -> Result<u32, String> {
                 EmptyClipboard().map_err(|e| format!("EmptyClipboard 失敗: {e}"))?;
                 set_clipboard_privacy_flags()?;
@@ -253,11 +265,14 @@ pub fn write_clean_image(
                 alloc_and_set_clipboard(CF_DIB_FMT, &clean_dib)?;
                 Ok(GetClipboardSequenceNumber())
             })();
-            if inner.is_err() {
+            let rollback_seq = if inner.is_err() {
                 let _ = EmptyClipboard();
-            }
+                Some(GetClipboardSequenceNumber())
+            } else {
+                None
+            };
             let _ = CloseClipboard();
-            inner
+            inner.map_err(|e| (rollback_seq, e))
         })();
 
         match res {
@@ -265,8 +280,12 @@ pub fn write_clean_image(
                 guard.end_self_write(seq);
                 Ok(())
             }
-            Err(e) => {
-                guard.end_self_write(GetClipboardSequenceNumber());
+            Err((Some(rollback_seq), e)) => {
+                guard.end_self_write(rollback_seq);
+                Err(e)
+            }
+            Err((None, e)) => {
+                guard.cancel_self_write_without_seq_update();
                 Err(e)
             }
         }
@@ -615,5 +634,11 @@ mod tests {
         guard.clear_pending_seq_if_matches(199);
         guard.set_pending_auto_clear_seq(201);
         guard.clear_pending_seq_if_matches(201);
+
+        // R13: 未変更失敗パスでの外部シーケンス番号非汚染検証
+        guard.begin_self_write();
+        guard.cancel_self_write_without_seq_update();
+        assert!(!guard.should_process_update(105));
+        assert!(guard.should_process_update(300));
     }
 }
