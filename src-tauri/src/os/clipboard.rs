@@ -592,10 +592,30 @@ pub fn read_clipboard_text() -> Result<Zeroizing<String>, String> {
 
 /// クリップボードから画像（PNG 優先、無ければ CF_DIB）を読み取る（バッファコピー直後にロック解放）
 pub fn read_clipboard_image() -> Result<RawRgbaImage, String> {
+    read_clipboard_image_inner(None)?
+        .ok_or_else(|| "クリップボード画像データがありません".to_string())
+}
+
+/// 監視リスナー向け：OpenClipboard 内でも自アプリ書き込みシーケンスを再検証し、外部由来の画像のみデコードする
+pub fn read_clipboard_image_if_external(
+    guard: &ClipboardLoopGuard,
+) -> Result<Option<RawRgbaImage>, String> {
+    read_clipboard_image_inner(Some(guard))
+}
+
+fn read_clipboard_image_inner(
+    guard: Option<&ClipboardLoopGuard>,
+) -> Result<Option<RawRgbaImage>, String> {
     #[cfg(windows)]
     unsafe {
         open_clipboard_with_retry()?;
-        let raw_copy = (|| -> Result<(Zeroizing<Vec<u8>>, bool), String> {
+        let raw_copy = (|| -> Result<Option<(Zeroizing<Vec<u8>>, bool)>, String> {
+            if let Some(g) = guard {
+                let locked_seq = GetClipboardSequenceNumber();
+                if !g.should_process_update(locked_seq) {
+                    return Ok(None);
+                }
+            }
             let png_fmt = RegisterClipboardFormatW(w!("PNG"));
             let has_png = png_fmt != 0 && IsClipboardFormatAvailable(png_fmt).is_ok();
             let has_dib = IsClipboardFormatAvailable(CF_DIB_FMT).is_ok();
@@ -625,18 +645,22 @@ pub fn read_clipboard_image() -> Result<RawRgbaImage, String> {
             }
             let bytes = Zeroizing::new(std::slice::from_raw_parts(ptr as *const u8, size).to_vec());
             let _ = GlobalUnlock(hmem);
-            Ok((bytes, is_png))
+            Ok(Some((bytes, is_png)))
         })();
         let _ = CloseClipboard();
-        let (bytes, is_png) = raw_copy?;
-        if is_png {
-            RawRgbaImage::decode_from_encoded(&bytes)
+        let Some((bytes, is_png)) = raw_copy? else {
+            return Ok(None);
+        };
+        let img = if is_png {
+            RawRgbaImage::decode_from_encoded(&bytes)?
         } else {
-            RawRgbaImage::decode_from_dib(&bytes)
-        }
+            RawRgbaImage::decode_from_dib(&bytes)?
+        };
+        Ok(Some(img))
     }
     #[cfg(not(windows))]
     {
+        let _ = guard;
         Err("Windows 環境でのみ利用可能です".to_string())
     }
 }
@@ -705,14 +729,14 @@ unsafe extern "system" fn clipboard_wnd_proc(
 ) -> LRESULT {
     if msg == WM_CLIPBOARDUPDATE {
         let seq = GetClipboardSequenceNumber();
-        // M-03是正: Mutexロックを解放した上で画像デコードとコールバック通知を実行する（デッドロック防止）
-        let callback_opt = {
+        // M-03是正: Mutexロックを解放した上で OpenClipboard 内再検証・画像デコード・コールバック通知を実行する
+        let target_opt = {
             if let Ok(guard_opt) = WATCH_CONTEXT.lock() {
                 if let Some(ctx) = guard_opt.as_ref() {
                     if ctx.watch_enabled.load(Ordering::SeqCst)
                         && ctx.loop_guard.should_process_update(seq)
                     {
-                        Some(ctx.on_external_image.clone())
+                        Some((ctx.loop_guard.clone(), ctx.on_external_image.clone()))
                     } else {
                         None
                     }
@@ -724,8 +748,8 @@ unsafe extern "system" fn clipboard_wnd_proc(
             }
         };
 
-        if let Some(callback) = callback_opt {
-            if let Ok(img) = read_clipboard_image() {
+        if let Some((loop_guard, callback)) = target_opt {
+            if let Ok(Some(img)) = read_clipboard_image_if_external(&loop_guard) {
                 callback(img);
             }
         }
@@ -935,5 +959,19 @@ mod tests {
         assert!(validate_clipboard_text_size(0).is_err());
         assert!(validate_clipboard_text_size(MAX_CLIPBOARD_TEXT_BYTES + 1).is_err());
         assert!(validate_clipboard_text_size(2).is_ok());
+    }
+
+    #[test]
+    fn r17_31_locked_sequence_recheck_blocks_self_write_toctou() {
+        let guard = ClipboardLoopGuard::new();
+        // OpenClipboard 前の事前チェック (seq=10) は外部更新として通過する
+        assert!(guard.should_process_update(10));
+
+        // 別の書き込みスレッドが先に自アプリ書き込み (seq=11) を完了させた場合、
+        // OpenClipboard 内での再検証 (locked_seq=11) で自アプリ由来として遮断されること
+        guard.begin_self_write();
+        guard.end_self_write(11);
+        assert!(!guard.should_process_update(11));
+        assert!(guard.should_process_update(12));
     }
 }
