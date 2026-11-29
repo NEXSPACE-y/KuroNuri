@@ -903,17 +903,27 @@ fn trim_outer_quotes(s: &str) -> &str {
 }
 
 fn split_inline_assignment(token: &str, base_offset: usize) -> Option<(&str, &str, usize)> {
+    // URL (`scheme://...`) は URI 認証情報・クエリ/フラグメント専用抽出へ委譲する
+    if token.contains("://") {
+        return None;
+    }
+    let mut prev_sep_end = 0usize;
     for (idx, c) in token.char_indices() {
         if matches!(c, '=' | ':' | '：') {
-            let lhs = trim_outer_quotes(token[..idx].trim());
+            let full_lhs = trim_outer_quotes(token[..idx].trim());
+            let seg_lhs = trim_outer_quotes(token[prev_sep_end..idx].trim());
             let rhs_raw = token[idx + c.len_utf8()..].trim();
             let rhs = trim_outer_quotes(rhs_raw);
             let rhs_offset = base_offset + (rhs.as_ptr() as usize - token.as_ptr() as usize);
-            // `https://` 等を誤認しないよう `//` 始まりの右辺は除外
-            if rhs.starts_with("//") {
-                return None;
+            if !rhs.is_empty() {
+                if is_sensitive_label(seg_lhs) {
+                    return Some((seg_lhs, rhs, rhs_offset));
+                }
+                if is_sensitive_label(full_lhs) {
+                    return Some((full_lhs, rhs, rhs_offset));
+                }
             }
-            return Some((lhs, rhs, rhs_offset));
+            prev_sep_end = idx + c.len_utf8();
         }
     }
     None
@@ -1362,6 +1372,30 @@ mod tests {
         assert!(
             sp3.iter().any(|s| &n3[s.start..s.end] == "太郎"),
             "Spaced given name after particle missed: {sp3:?}"
+        );
+    }
+
+    #[test]
+    fn r16_13_detects_prefixed_keys_and_url_fragment_tokens() {
+        let detector = BuiltinAiDetector::new();
+        let cfg = DetectorConfig::default();
+
+        let p1 = "db:pin=1234 / app:password=abc12345";
+        let sp1 = detector.detect_spans(p1, &cfg).expect("prefixed keys");
+        assert!(
+            sp1.iter().any(|s| &p1[s.start..s.end] == "1234"),
+            "Prefixed pin missed: {sp1:?}"
+        );
+        assert!(
+            sp1.iter().any(|s| &p1[s.start..s.end] == "abc12345"),
+            "Prefixed password missed: {sp1:?}"
+        );
+
+        let frag = "https://example.com/app#access_token=AbcDef12345";
+        let sp2 = detector.detect_spans(frag, &cfg).expect("fragment token");
+        assert!(
+            sp2.iter().any(|s| &frag[s.start..s.end] == "AbcDef12345"),
+            "URL fragment access_token missed: {sp2:?}"
         );
     }
 }
