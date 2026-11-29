@@ -1345,6 +1345,15 @@ pub fn run() {
                                 }
                             }
                             Err(err) => {
+                                let tray_sync = app_h
+                                    .state::<AppState>()
+                                    .config
+                                    .lock()
+                                    .ok()
+                                    .map(|c| (c.language, c.snipping_watch_enabled));
+                                if let Some((lang, enabled)) = tray_sync {
+                                    refresh_tray_menu(app_h, lang, enabled);
+                                }
                                 emit_operation_alert(
                                     app_h,
                                     true,
