@@ -417,6 +417,8 @@ fn capture_via_gdi(bounds: VirtualScreenRect) -> Result<RawRgbaImage, String> {
             bounds.y,
             SRCCOPY | CAPTUREBLT,
         );
+        // Win32 GetDIBits 要件: 呼び出し中は対象 bitmap を mem_dc から選択解除しておく
+        let _ = SelectObject(mem_dc, old_obj);
 
         let result = (|| -> Result<RawRgbaImage, String> {
             blt_res.map_err(|e| format!("GDI BitBlt に失敗しました: {e}"))?;
@@ -459,7 +461,6 @@ fn capture_via_gdi(bounds: VirtualScreenRect) -> Result<RawRgbaImage, String> {
             RawRgbaImage::from_rgba_zeroizing(bounds.width, bounds.height, bgra)
         })();
 
-        let _ = SelectObject(mem_dc, old_obj);
         let _ = DeleteObject(bitmap);
         let _ = DeleteDC(mem_dc);
         let _ = ReleaseDC(HWND::default(), screen_dc);
