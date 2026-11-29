@@ -211,8 +211,12 @@ pub fn is_invisible_or_zero_width(ch: char) -> bool {
             | '\u{200B}'..='\u{200F}'
             | '\u{202A}'..='\u{202E}'
             | '\u{2060}'..='\u{206F}'
+            | '\u{FE00}'..='\u{FE0F}'
             | '\u{FEFF}'
-    )
+            | '\u{E0000}'..='\u{E007F}'
+            | '\u{E0100}'..='\u{E01EF}'
+            | '\u{007F}'
+    ) || (ch <= '\u{001F}' && !matches!(ch, '\t' | '\n' | '\r'))
 }
 
 fn has_prev_ascii_alnum(text: &str, start: usize) -> bool {
@@ -820,5 +824,23 @@ mod tests {
             "Trailing card group leaked: {}",
             res.masked_text
         );
+    }
+
+    #[test]
+    fn r16_11_strips_variation_selectors_tag_chars_and_c0_controls() {
+        let mut dict = EncryptedDictionary::new();
+        dict.try_add_term("極秘\u{FE0F}案件ゼウス").expect("add dict with VS");
+        dict.try_add_term("プロジェクトX").expect("add clean dict");
+        let mut vault = UnmaskVault::new(600);
+        let cfg = DetectorConfig::default();
+
+        let input = "極秘\u{FE0F}案件ゼウス / プロジェクト\u{FE0F}X / 090\u{FE0F}-1234-5678 / taro\u{FE0F}@example.co.jp / sk-proj-\u{0000}abcDEF1234567890xyz / mail2\u{E0020}@example.net";
+        let res = mask_text(input, &dict, &cfg, &mut vault).expect("r16_11");
+        assert!(!res.masked_text.contains("案件ゼウス"), "{}", res.masked_text);
+        assert!(!res.masked_text.contains("プロジェクト"), "{}", res.masked_text);
+        assert!(!res.masked_text.contains("1234-5678"), "{}", res.masked_text);
+        assert!(!res.masked_text.contains("taro"), "{}", res.masked_text);
+        assert!(!res.masked_text.contains("abcDEF1234567890xyz"), "{}", res.masked_text);
+        assert!(!res.masked_text.contains("mail2"), "{}", res.masked_text);
     }
 }

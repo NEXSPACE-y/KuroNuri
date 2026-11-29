@@ -1,5 +1,5 @@
 use crate::core::detector_ai::{DetectedSpan, DetectorError};
-use crate::core::text_masker::is_combining_cluster_continuation;
+use crate::core::text_masker::{is_combining_cluster_continuation, is_invisible_or_zero_width};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -41,20 +41,6 @@ impl Drop for DictPayloadV1 {
     }
 }
 
-fn is_invisible_control(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{00AD}'
-            | '\u{034F}'
-            | '\u{061C}'
-            | '\u{180E}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'..='\u{206F}'
-            | '\u{FEFF}'
-    )
-}
-
 fn is_dash_or_minus(ch: char) -> bool {
     matches!(
         ch,
@@ -82,7 +68,7 @@ fn push_str_zeroizing(buf: &mut Zeroizing<String>, s: &str) {
 pub fn normalize_dict_term(term: &str) -> Zeroizing<String> {
     let mut codes: Zeroizing<Vec<u32>> = Zeroizing::new(Vec::with_capacity(term.len()));
     for ch in term.chars() {
-        if is_invisible_control(ch) {
+        if is_invisible_or_zero_width(ch) {
             continue;
         }
         codes.push(ch as u32);
@@ -125,7 +111,7 @@ pub fn normalize_dict_term(term: &str) -> Zeroizing<String> {
             }
         }
         for n in cluster.nfkc() {
-            if is_invisible_control(n) {
+            if is_invisible_or_zero_width(n) {
                 continue;
             }
             let mapped = if is_dash_or_minus(n) { '-' } else { n };
