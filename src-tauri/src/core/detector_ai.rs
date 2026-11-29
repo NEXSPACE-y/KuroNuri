@@ -994,7 +994,11 @@ fn is_sensitive_label(s: &str) -> bool {
         if !trimmed.is_char_boundary(split_at) || !b[split_at..].eq_ignore_ascii_case(lb) {
             return false;
         }
-        if lbl.is_ascii() && split_at > 0 && b[split_at - 1].is_ascii_alphabetic() {
+        if lbl.is_ascii()
+            && split_at > 0
+            && b[split_at - 1].is_ascii_alphabetic()
+            && !(b[split_at - 1].is_ascii_lowercase() && b[split_at].is_ascii_uppercase())
+        {
             return false;
         }
         true
@@ -1416,6 +1420,28 @@ mod tests {
         assert!(
             !spans.iter().any(|s| &text[s.start..s.end] == "normalword"),
             "Empty quoted value should clear label window and not flag normalword: {spans:?}"
+        );
+    }
+
+    #[test]
+    fn r16_14_preserves_camelcase_sensitive_keys_while_blocking_spin() {
+        let detector = BuiltinAiDetector::new();
+        let cfg = DetectorConfig::default();
+
+        let camel = "userPassword=Secret12345 accessToken=Tok987654 clientSecret=ClSec999 userPin=9876";
+        let sp = detector.detect_spans(camel, &cfg).expect("camelCase keys");
+        for expected in ["Secret12345", "Tok987654", "ClSec999", "9876"] {
+            assert!(
+                sp.iter().any(|s| &camel[s.start..s.end] == expected),
+                "camelCase key value missed ({expected}): {sp:?}"
+            );
+        }
+
+        let safe = "spin: 12345 Chopin: Nocturne";
+        let sp_safe = detector.detect_spans(safe, &cfg).expect("safe words");
+        assert!(
+            sp_safe.is_empty(),
+            "False positive on spin/Chopin: {sp_safe:?}"
         );
     }
 }
