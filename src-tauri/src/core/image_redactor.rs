@@ -41,6 +41,14 @@ pub const MAX_IMAGE_PIXELS: usize = (MAX_IMAGE_DIM as usize) * (MAX_IMAGE_DIM as
 
 impl RawRgbaImage {
     pub fn from_rgba(width: u32, height: u32, pixels: Vec<u8>) -> Result<Self, String> {
+        Self::from_rgba_zeroizing(width, height, Zeroizing::new(pixels))
+    }
+
+    pub(crate) fn from_rgba_zeroizing(
+        width: u32,
+        height: u32,
+        pixels: Zeroizing<Vec<u8>>,
+    ) -> Result<Self, String> {
         if width == 0 || height == 0 || width > MAX_IMAGE_DIM || height > MAX_IMAGE_DIM {
             return Err(format!(
                 "画像解像度が許容範囲外です: {width}x{height} (上限 {MAX_IMAGE_DIM})"
@@ -62,19 +70,28 @@ impl RawRgbaImage {
         Ok(Self {
             width,
             height,
-            pixels: Zeroizing::new(pixels),
+            pixels,
         })
     }
 
     pub fn filled(width: u32, height: u32, rgba: [u8; 4]) -> Result<Self, String> {
+        if width == 0 || height == 0 || width > MAX_IMAGE_DIM || height > MAX_IMAGE_DIM {
+            return Err(format!(
+                "画像解像度が許容範囲外です: {width}x{height} (上限 {MAX_IMAGE_DIM})"
+            ));
+        }
         let total = (width as usize)
             .checked_mul(height as usize)
+            .filter(|&n| n <= MAX_IMAGE_PIXELS)
+            .ok_or_else(|| "画像総ピクセル数が上限を超過しました".to_string())?;
+        let byte_len = total
+            .checked_mul(4)
             .ok_or_else(|| "画像サイズがオーバーフローしました".to_string())?;
-        let mut buf = Vec::with_capacity(total * 4);
+        let mut buf = Zeroizing::new(Vec::with_capacity(byte_len));
         for _ in 0..total {
             buf.extend_from_slice(&rgba);
         }
-        Self::from_rgba(width, height, buf)
+        Self::from_rgba_zeroizing(width, height, buf)
     }
 
     /// 矩形範囲を新しい生 RGBA 画像として切り出す（元バッファは変更しない）
@@ -85,13 +102,13 @@ impl RawRgbaImage {
         if cw == 0 || ch == 0 {
             return Err("選択範囲の幅または高さが 0 です".to_string());
         }
-        let mut out = Vec::with_capacity((cw as usize) * (ch as usize) * 4);
+        let mut out = Zeroizing::new(Vec::with_capacity((cw as usize) * (ch as usize) * 4));
         for y in y0..y1 {
             let row_start = ((y as usize) * (self.width as usize) + (x0 as usize)) * 4;
             let row_end = row_start + (cw as usize) * 4;
             out.extend_from_slice(&self.pixels[row_start..row_end]);
         }
-        Self::from_rgba(cw, ch, out)
+        Self::from_rgba_zeroizing(cw, ch, out)
     }
 
     /// 不可逆な破壊的マスキング（生ピクセル直接上書きのみ。ブラー・透過オーバーレイ禁止）
@@ -116,7 +133,7 @@ impl RawRgbaImage {
                     }
                 }
                 RedactMethod::DestructiveDummyMosaic { block_size, seed } => {
-                    let bsize = block_size.max(2);
+                    let bsize = block_size.clamp(2, MAX_IMAGE_DIM);
                     let mut seed_bytes = seed.unwrap_or_else(|| {
                         let mut s = [0u8; 32];
                         OsRng.fill_bytes(&mut s);
@@ -142,10 +159,10 @@ impl RawRgbaImage {
                             rng.fill_bytes(&mut color[..3]);
                             color[3] = 255;
 
-                            let py_start = y0 + by * bsize;
-                            let py_end = (py_start + bsize).min(y1);
-                            let px_start = x0 + bx * bsize;
-                            let px_end = (px_start + bsize).min(x1);
+                            let py_start = y0.saturating_add(by.saturating_mul(bsize)).min(y1);
+                            let py_end = py_start.saturating_add(bsize).min(y1);
+                            let px_start = x0.saturating_add(bx.saturating_mul(bsize)).min(x1);
+                            let px_end = px_start.saturating_add(bsize).min(x1);
 
                             for py in py_start..py_end {
                                 let row_base = (py as usize) * (self.width as usize);
@@ -218,9 +235,16 @@ impl RawRgbaImage {
 
     /// 任意のエンコード済み画像バイト列から生 RGBA8 のみを抽出（メタデータ・余剰データ破棄）
     pub fn decode_from_encoded(bytes: &[u8]) -> Result<Self, String> {
-        let dyn_img = image::load_from_memory(bytes)
+        let mut dyn_img = image::load_from_memory(bytes)
             .map_err(|e| format!("画像デコードに失敗しました: {e}"))?;
-        let rgba = dyn_img.into_rgba8();
+        let rgba = match dyn_img {
+            image::DynamicImage::ImageRgba8(img) => img,
+            _ => {
+                let converted = dyn_img.to_rgba8();
+                zeroize_dynamic_image(&mut dyn_img);
+                converted
+            }
+        };
         let (w, h) = rgba.dimensions();
         Self::from_rgba(w, h, rgba.into_raw())
     }
@@ -238,6 +262,7 @@ impl RawRgbaImage {
         let height_i = i32::from_le_bytes([dib[8], dib[9], dib[10], dib[11]]);
         let bpp = u16::from_le_bytes([dib[14], dib[15]]);
         let compression = u32::from_le_bytes([dib[16], dib[17], dib[18], dib[19]]);
+        let bi_clr_used = u32::from_le_bytes([dib[32], dib[33], dib[34], dib[35]]) as usize;
 
         if width_i <= 0 || height_i == 0 {
             return Err("CF_DIB 解像度が不正です".to_string());
@@ -251,11 +276,26 @@ impl RawRgbaImage {
             ));
         }
 
-        // 32bit BI_RGB(0) または BI_BITFIELDS(3) の場合と、24bit BI_RGB(0) に対応
-        let mut color_table_bytes = 0usize;
-        if compression == 3 && header_size == 40 {
-            color_table_bytes = 12;
-        }
+        let palette_entries = if bpp <= 8 {
+            if bi_clr_used > 0 {
+                bi_clr_used.min(1usize << bpp)
+            } else {
+                1usize << bpp
+            }
+        } else if bi_clr_used > 0 {
+            bi_clr_used.min(65_536)
+        } else {
+            0
+        };
+        let mask_bytes = if compression == 3 && header_size == 40 {
+            12usize
+        } else {
+            0usize
+        };
+        let color_table_bytes = palette_entries
+            .checked_mul(4)
+            .and_then(|p| p.checked_add(mask_bytes))
+            .ok_or_else(|| "CF_DIB カラーテーブルサイズがオーバーフローしました".to_string())?;
         let data_offset = header_size
             .checked_add(color_table_bytes)
             .ok_or_else(|| "CF_DIB オフセットがオーバーフローしました".to_string())?;
@@ -271,7 +311,6 @@ impl RawRgbaImage {
         let rgba_bytes = total_pixels
             .checked_mul(4)
             .ok_or_else(|| "CF_DIB RGBA サイズがオーバーフローしました".to_string())?;
-        let mut rgba = vec![0u8; rgba_bytes];
 
         match bpp {
             32 if compression == 0 || compression == 3 => {
@@ -288,7 +327,13 @@ impl RawRgbaImage {
                     let r_mask = u32::from_le_bytes([dib[40], dib[41], dib[42], dib[43]]);
                     let g_mask = u32::from_le_bytes([dib[44], dib[45], dib[46], dib[47]]);
                     let b_mask = u32::from_le_bytes([dib[48], dib[49], dib[50], dib[51]]);
-                    if r_mask != 0 && g_mask != 0 && b_mask != 0 {
+                    if r_mask != 0 || g_mask != 0 || b_mask != 0 {
+                        if !is_contiguous_mask(r_mask)
+                            || !is_contiguous_mask(g_mask)
+                            || !is_contiguous_mask(b_mask)
+                        {
+                            return Err("CF_DIB BI_BITFIELDS のカラーマスクが非連続または不正です".to_string());
+                        }
                         Some((r_mask, g_mask, b_mask))
                     } else {
                         None
@@ -297,6 +342,7 @@ impl RawRgbaImage {
                     None
                 };
 
+                let mut rgba = Zeroizing::new(vec![0u8; rgba_bytes]);
                 for y in 0..height {
                     let src_y = if top_down { y } else { height - 1 - y };
                     let s_row = (src_y as usize) * stride;
@@ -323,6 +369,7 @@ impl RawRgbaImage {
                         }
                     }
                 }
+                Self::from_rgba_zeroizing(width, height, rgba)
             }
             24 if compression == 0 => {
                 let row_raw = (width as usize)
@@ -338,6 +385,7 @@ impl RawRgbaImage {
                 if pixel_data.len() < required {
                     return Err("24bit CF_DIB データ長が不足しています".to_string());
                 }
+                let mut rgba = Zeroizing::new(vec![0u8; rgba_bytes]);
                 for y in 0..height {
                     let src_y = if top_down { y } else { height - 1 - y };
                     let s_row = (src_y as usize) * stride;
@@ -351,9 +399,10 @@ impl RawRgbaImage {
                         rgba[d + 3] = 255;
                     }
                 }
+                Self::from_rgba_zeroizing(width, height, rgba)
             }
             _ => {
-                // その他の形式は BMP ファイルヘッダを付けて image クレートへフォールバック（サイズ検証付き）
+                // その他の形式は BMP ファイルヘッダを付けて image クレートへフォールバック（サイズ・パレット検証付き）
                 let file_size = 14usize
                     .checked_add(dib.len())
                     .ok_or_else(|| "CF_DIB BMP 変換サイズがオーバーフローしました".to_string())?;
@@ -363,17 +412,40 @@ impl RawRgbaImage {
                     .checked_add(data_offset)
                     .and_then(|v| u32::try_from(v).ok())
                     .ok_or_else(|| "CF_DIB オフセットが u32 範囲外です".to_string())?;
-                let mut bmp = Vec::with_capacity(file_size);
+                let mut bmp = Zeroizing::new(Vec::with_capacity(file_size));
                 bmp.extend_from_slice(b"BM");
                 bmp.extend_from_slice(&file_size_u32.to_le_bytes());
                 bmp.extend_from_slice(&0u32.to_le_bytes());
                 bmp.extend_from_slice(&bf_off_bits.to_le_bytes());
                 bmp.extend_from_slice(dib);
-                return Self::decode_from_encoded(&bmp);
+                Self::decode_from_encoded(&bmp)
             }
         }
-        Self::from_rgba(width, height, rgba)
     }
+}
+
+fn zeroize_dynamic_image(img: &mut image::DynamicImage) {
+    match img {
+        image::DynamicImage::ImageLuma8(b) => b.as_flat_samples_mut().samples.zeroize(),
+        image::DynamicImage::ImageLumaA8(b) => b.as_flat_samples_mut().samples.zeroize(),
+        image::DynamicImage::ImageRgb8(b) => b.as_flat_samples_mut().samples.zeroize(),
+        image::DynamicImage::ImageRgba8(b) => b.as_flat_samples_mut().samples.zeroize(),
+        image::DynamicImage::ImageLuma16(b) => b.as_flat_samples_mut().samples.zeroize(),
+        image::DynamicImage::ImageLumaA16(b) => b.as_flat_samples_mut().samples.zeroize(),
+        image::DynamicImage::ImageRgb16(b) => b.as_flat_samples_mut().samples.zeroize(),
+        image::DynamicImage::ImageRgba16(b) => b.as_flat_samples_mut().samples.zeroize(),
+        image::DynamicImage::ImageRgb32F(b) => b.as_flat_samples_mut().samples.fill(0.0),
+        image::DynamicImage::ImageRgba32F(b) => b.as_flat_samples_mut().samples.fill(0.0),
+        _ => {}
+    }
+}
+
+fn is_contiguous_mask(mask: u32) -> bool {
+    if mask == 0 {
+        return false;
+    }
+    let shifted = mask >> mask.trailing_zeros();
+    (shifted & shifted.wrapping_add(1)) == 0
 }
 
 fn extract_masked_channel(pixel: u32, mask: u32) -> u8 {
@@ -386,8 +458,8 @@ fn extract_masked_channel(pixel: u32, mask: u32) -> u8 {
     if bits >= 8 {
         ((raw >> (bits - 8)) & 0xFF) as u8
     } else if bits > 0 {
-        let max_val = (1u32 << bits) - 1;
-        ((raw * 255) / max_val) as u8
+        let max_val = ((1u64 << bits) - 1).max(1);
+        (((raw as u64) * 255) / max_val).min(255) as u8
     } else {
         0
     }
@@ -574,5 +646,33 @@ mod tests {
 
         let decoded = RawRgbaImage::decode_from_dib(&bf_dib).expect("decode BI_BITFIELDS");
         assert_eq!(&*decoded.pixels, &[210, 40, 15, 255]);
+
+        // R10: 非連続 BI_BITFIELDS マスク拒否
+        let mut bad_bf = bf_dib.clone();
+        bad_bf[40..44].copy_from_slice(&0x8000_0001u32.to_le_bytes());
+        assert!(RawRgbaImage::decode_from_dib(&bad_bf).is_err());
+    }
+
+    #[test]
+    fn r10_mosaic_overflow_and_filled_bounds_are_safe() {
+        assert!(RawRgbaImage::filled(100_000, 100_000, [0, 0, 0, 255]).is_err());
+
+        let mut img = RawRgbaImage::filled(40, 40, [255, 0, 0, 255]).expect("filled");
+        img.apply_redactions(
+            &[RedactRect {
+                x: 5,
+                y: 5,
+                width: 20,
+                height: 20,
+            }],
+            RedactMethod::DestructiveDummyMosaic {
+                block_size: u32::MAX,
+                seed: Some([7u8; 32]),
+            },
+        )
+        .expect("saturating mosaic block_size");
+        // 内部領域ピクセルが元赤から変化していること
+        let center_idx = (15 * 40 + 15) * 4;
+        assert_ne!(&img.pixels[center_idx..center_idx + 4], &[255, 0, 0, 255]);
     }
 }

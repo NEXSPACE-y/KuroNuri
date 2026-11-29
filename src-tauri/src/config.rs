@@ -57,6 +57,8 @@ impl Default for AppConfig {
     }
 }
 
+static CONFIG_TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 impl AppConfig {
     pub fn validate(&self) -> Result<(), String> {
         if self.vault_ttl_secs == 0 || self.vault_ttl_secs > 86_400 {
@@ -112,26 +114,31 @@ impl AppConfig {
         }
         let serialized = toml::to_string_pretty(self)
             .map_err(|e| format!("config.toml のシリアライズに失敗しました: {e}"))?;
+        let seq = CONFIG_TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let tmp_name = format!(
-            "config.toml.tmp.{}.{}",
+            "config.toml.tmp.{}.{}.{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_nanos())
-                .unwrap_or(0)
+                .unwrap_or(0),
+            seq
         );
         let tmp_path = path.with_file_name(tmp_name);
         {
             let mut f = OpenOptions::new()
-                .create(true)
+                .create_new(true)
                 .write(true)
-                .truncate(true)
                 .open(&tmp_path)
                 .map_err(|e| format!("config.toml 一時ファイル作成に失敗しました: {e}"))?;
-            f.write_all(serialized.as_bytes())
-                .map_err(|e| format!("config.toml 一時書き込みに失敗しました: {e}"))?;
-            f.sync_all()
-                .map_err(|e| format!("config.toml の sync_all に失敗しました: {e}"))?;
+            if let Err(e) = f.write_all(serialized.as_bytes()) {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(format!("config.toml 一時書き込みに失敗しました: {e}"));
+            }
+            if let Err(e) = f.sync_all() {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(format!("config.toml の sync_all に失敗しました: {e}"));
+            }
         }
         if let Err(err) = atomic_replace_file(&tmp_path, path) {
             let _ = fs::remove_file(&tmp_path);

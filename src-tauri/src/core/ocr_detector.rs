@@ -3,6 +3,7 @@ use crate::core::image_redactor::RawRgbaImage;
 use crate::core::text_masker::{NormalizedMapping, detect_regex_spans};
 use crate::storage::encrypted_dict::EncryptedDictionary;
 use serde::Serialize;
+use zeroize::Zeroizing;
 
 #[cfg(windows)]
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
@@ -41,25 +42,51 @@ fn is_ascii_word_char(c: char) -> bool {
     c.is_ascii_graphic()
 }
 
-/// M-02是正: 日本語文字(CJK)間は無空白連結し、ASCII語彙間のみスペース挿入する
-fn should_insert_space(prev_word: &str, next_word: &str) -> bool {
+fn is_contact_or_id_separator(c: char) -> bool {
+    matches!(c, '-' | '@' | '.' | '_' | ':' | '/' | '+')
+}
+
+/// M-02是正: 日本語文字(CJK)間および近接する記号区切り断片は無空白連結し、分離したASCII語彙間のみスペース挿入する
+fn should_insert_space(
+    prev_word: &str,
+    prev_x: u32,
+    prev_w: u32,
+    prev_h: u32,
+    next_word: &str,
+    next_x: u32,
+    next_h: u32,
+) -> bool {
     let Some(last) = prev_word.chars().next_back() else {
         return false;
     };
     let Some(first) = next_word.chars().next() else {
         return false;
     };
-    is_ascii_word_char(last) && is_ascii_word_char(first)
+    if !(is_ascii_word_char(last) && is_ascii_word_char(first)) {
+        return false;
+    }
+    if is_contact_or_id_separator(last) || is_contact_or_id_separator(first) {
+        let prev_right = prev_x.saturating_add(prev_w);
+        let gap = next_x.saturating_sub(prev_right);
+        let char_h = prev_h.max(next_h).max(1);
+        if gap <= (char_h / 2).max(4) {
+            return false;
+        }
+    }
+    true
 }
 
-fn join_ocr_words(raw_words: Vec<(String, u32, u32, u32, u32)>) -> (String, Vec<WordBox>) {
-    let mut joined = String::new();
+fn join_ocr_words(
+    raw_words: Vec<(Zeroizing<String>, u32, u32, u32, u32)>,
+) -> (Zeroizing<String>, Vec<WordBox>) {
+    let total_cap: usize = raw_words.iter().map(|(s, ..)| s.len() + 1).sum();
+    let mut joined = Zeroizing::new(String::with_capacity(total_cap));
     let mut boxes = Vec::with_capacity(raw_words.len());
-    let mut prev_text: Option<String> = None;
+    let mut prev: Option<(Zeroizing<String>, u32, u32, u32)> = None;
 
     for (w_text, x, y, width, height) in raw_words {
-        if let Some(ref prev) = prev_text {
-            if should_insert_space(prev, &w_text) {
+        if let Some((ref prev_text, prev_x, prev_w, prev_h)) = prev {
+            if should_insert_space(prev_text, prev_x, prev_w, prev_h, &w_text, x, height) {
                 joined.push(' ');
             }
         }
@@ -74,7 +101,7 @@ fn join_ocr_words(raw_words: Vec<(String, u32, u32, u32, u32)>) -> (String, Vec<
             width,
             height,
         });
-        prev_text = Some(w_text);
+        prev = Some((w_text, x, width, height));
     }
 
     (joined, boxes)
@@ -118,7 +145,8 @@ fn match_line_words_to_suggestions(
         return Ok(Vec::new());
     }
 
-    let mapping = NormalizedMapping::build(line_text);
+    let mapping = NormalizedMapping::build_limited(line_text, detector_cfg.max_input_bytes)
+        .map_err(|e| format!("OCR 入力前処理フェイルクローズ: {e}"))?;
     let norm = mapping.normalized.as_str();
     let ai = BuiltinAiDetector::new();
 
@@ -160,13 +188,17 @@ fn match_line_words_to_suggestions(
             let pad_y0 = min_y.saturating_sub(OCR_PADDING_PX);
             let pad_x1 = max_x.saturating_add(OCR_PADDING_PX).min(image_width.max(1));
             let pad_y1 = max_y.saturating_add(OCR_PADDING_PX).min(image_height.max(1));
-            suggestions.push(OcrSuggestion {
-                x: pad_x0,
-                y: pad_y0,
-                width: pad_x1.saturating_sub(pad_x0),
-                height: pad_y1.saturating_sub(pad_y0),
-                category: span.category.to_string(),
-            });
+            let w = pad_x1.saturating_sub(pad_x0);
+            let h = pad_y1.saturating_sub(pad_y0);
+            if w > 0 && h > 0 {
+                suggestions.push(OcrSuggestion {
+                    x: pad_x0,
+                    y: pad_y0,
+                    width: w,
+                    height: h,
+                    category: span.category.to_string(),
+                });
+            }
         }
     }
 
@@ -245,7 +277,7 @@ fn detect_ocr_suggestions_winrt(
                 let Ok(w_text_h) = word.Text() else {
                     continue;
                 };
-                let w_text = w_text_h.to_string_lossy();
+                let w_text = Zeroizing::new(w_text_h.to_string_lossy());
                 let Ok(rect) = word.BoundingRect() else {
                     continue;
                 };
@@ -258,7 +290,7 @@ fn detect_ocr_suggestions_winrt(
 
             let (joined_line, word_boxes) = join_ocr_words(raw_words);
             let matched = match_line_words_to_suggestions(
-                &joined_line,
+                joined_line.as_str(),
                 &word_boxes,
                 dict,
                 detector_cfg,
@@ -292,11 +324,8 @@ pub fn detect_ocr_suggestions(
         }
         let width = image.width;
         let height = image.height;
-        let pixels = zeroize::Zeroizing::new(image.pixels.as_slice().to_vec());
-        let mut dict_snapshot = EncryptedDictionary::new();
-        for term in dict.list_terms() {
-            dict_snapshot.add_term(&term);
-        }
+        let pixels = Zeroizing::new(image.pixels.as_slice().to_vec());
+        let dict_snapshot = dict.clone_protected();
         let cfg_clone = detector_cfg.clone();
 
         let join_res = std::thread::Builder::new()
@@ -330,23 +359,30 @@ mod tests {
 
         // Windows.Media.Ocr の日本語分割（1文字ずつ等）を再現
         let raw_words = vec![
-            ("担当".to_string(), 10, 10, 30, 20),
-            ("黒".to_string(), 50, 10, 16, 20),
-            ("塗".to_string(), 66, 10, 16, 20),
-            ("株".to_string(), 82, 10, 16, 20),
-            ("式".to_string(), 98, 10, 16, 20),
-            ("会".to_string(), 114, 10, 16, 20),
-            ("社".to_string(), 130, 10, 16, 20),
-            ("alice@example.com".to_string(), 160, 10, 150, 20),
-            ("sk-proj-AbCdEfGhIjKlMnOpQr".to_string(), 320, 10, 180, 20),
+            (Zeroizing::new("担当".to_string()), 10, 10, 30, 20),
+            (Zeroizing::new("黒".to_string()), 50, 10, 16, 20),
+            (Zeroizing::new("塗".to_string()), 66, 10, 16, 20),
+            (Zeroizing::new("株".to_string()), 82, 10, 16, 20),
+            (Zeroizing::new("式".to_string()), 98, 10, 16, 20),
+            (Zeroizing::new("会".to_string()), 114, 10, 16, 20),
+            (Zeroizing::new("社".to_string()), 130, 10, 16, 20),
+            (Zeroizing::new("alice@example.com".to_string()), 160, 10, 150, 20),
+            (Zeroizing::new("sk-proj-AbCdEfGhIjKlMnOpQr".to_string()), 320, 10, 180, 20),
         ];
 
         let (line, boxes) = join_ocr_words(raw_words);
         assert!(line.contains("黒塗株式会社"));
         assert!(line.contains("alice@example.com sk-proj-AbCdEfGhIjKlMnOpQr"));
 
-        let matched =
-            match_line_words_to_suggestions(&line, &boxes, &dict, &cfg, 600, 100).expect("match");
+        let matched = match_line_words_to_suggestions(
+            line.as_str(),
+            &boxes,
+            &dict,
+            &cfg,
+            600,
+            100,
+        )
+        .expect("match");
         let deduped = deduplicate_suggestions(matched);
         assert_eq!(deduped.len(), 3, "deduped={deduped:?}");
         // OCR_PADDING_PX (3px) が付与され境界内へクランプされること
@@ -354,6 +390,36 @@ mod tests {
         assert_eq!(deduped[0].width, 102);
         assert_eq!(deduped[1].x, 157);
         assert_eq!(deduped[2].x, 317);
+    }
+
+    #[test]
+    fn r10_ocr_joins_punctuated_secret_fragments_and_skips_zero_dim_boxes() {
+        let dict = EncryptedDictionary::new();
+        let cfg = DetectorConfig::default();
+
+        let split_words = vec![
+            (Zeroizing::new("090".to_string()), 10, 10, 30, 20),
+            (Zeroizing::new("-".to_string()), 41, 10, 8, 20),
+            (Zeroizing::new("1234".to_string()), 50, 10, 40, 20),
+            (Zeroizing::new("-".to_string()), 91, 10, 8, 20),
+            (Zeroizing::new("5678".to_string()), 100, 10, 40, 20),
+            (Zeroizing::new("taro".to_string()), 170, 10, 35, 20),
+            (Zeroizing::new("@".to_string()), 206, 10, 14, 20),
+            (Zeroizing::new("example.com".to_string()), 221, 10, 90, 20),
+            // 画像右外(>= 400px)にある0幅境界外単語は除外されること
+            (Zeroizing::new("192.168.10.25".to_string()), 500, 10, 80, 20),
+        ];
+
+        let (line, boxes) = join_ocr_words(split_words);
+        assert!(line.contains("090-1234-5678"), "line={}", line.as_str());
+        assert!(line.contains("taro@example.com"), "line={}", line.as_str());
+
+        let matched =
+            match_line_words_to_suggestions(line.as_str(), &boxes, &dict, &cfg, 400, 100)
+                .expect("match");
+        let deduped = deduplicate_suggestions(matched);
+        assert_eq!(deduped.len(), 2, "expected phone + email only: {deduped:?}");
+        assert!(deduped.iter().all(|s| s.width > 0 && s.height > 0));
     }
 
     #[cfg(windows)]

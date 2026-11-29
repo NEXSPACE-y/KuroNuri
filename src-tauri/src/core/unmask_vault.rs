@@ -67,10 +67,17 @@ unsafe fn try_virtual_lock_with_working_set_expand(
 impl ProtectedMemorySlot {
     fn seal(plain: &[u8]) -> Result<Self, String> {
         let block = CRYPTPROTECTMEMORY_BLOCK_SIZE as usize;
+        let plain_len_u32 = u32::try_from(plain.len())
+            .map_err(|_| "Vault エントリ長が u32 を超過しました".to_string())?;
         let needed = 4usize
             .checked_add(plain.len())
             .ok_or_else(|| "Vault エントリサイズ上限を超過しました".to_string())?;
-        let alloc_len = needed.div_ceil(block) * block;
+        let alloc_len = needed
+            .div_ceil(block)
+            .checked_mul(block)
+            .ok_or_else(|| "Vault ブロックサイズ計算がオーバーフローしました".to_string())?;
+        let alloc_len_u32 = u32::try_from(alloc_len)
+            .map_err(|_| "Vault アロケーション長が u32 を超過しました".to_string())?;
 
         #[cfg(windows)]
         let ptr = unsafe {
@@ -112,9 +119,7 @@ impl ProtectedMemorySlot {
         unsafe {
             let buf = std::slice::from_raw_parts_mut(ptr, alloc_len);
             buf.fill(0);
-            let len_bytes = u32::try_from(plain.len())
-                .map_err(|_| "Vault エントリ長が u32 を超過しました".to_string())?
-                .to_le_bytes();
+            let len_bytes = plain_len_u32.to_le_bytes();
             buf[..4].copy_from_slice(&len_bytes);
             buf[4..4 + plain.len()].copy_from_slice(plain);
 
@@ -122,7 +127,7 @@ impl ProtectedMemorySlot {
             {
                 if let Err(e) = CryptProtectMemory(
                     ptr as *mut core::ffi::c_void,
-                    alloc_len as u32,
+                    alloc_len_u32,
                     CRYPTPROTECTMEMORY_SAME_PROCESS,
                 ) {
                     secure_zero_raw(ptr, alloc_len);
@@ -321,7 +326,34 @@ impl UnmaskVault {
             return Err("Vault が空のため復元できるトークンがありません".to_string());
         }
 
-        let mut out = Zeroizing::new(String::with_capacity(masked_text.len()));
+        // 1パス目で復元後総バイト長を厳密算出し、String再確保による旧ヒープバッファへの平文残留を防止
+        let mut exact_len = 0usize;
+        let mut scan_cursor = 0usize;
+        while scan_cursor < masked_text.len() {
+            if let Some(rel_start) = masked_text[scan_cursor..].find("[KN:") {
+                let tok_start = scan_cursor + rel_start;
+                exact_len = exact_len.saturating_add(tok_start - scan_cursor);
+                if let Some(rel_end) = masked_text[tok_start..].find(']') {
+                    let tok_end = tok_start + rel_end + 1;
+                    let candidate = &masked_text[tok_start..tok_end];
+                    if let Some(slot) = self.token_to_slot.get(candidate) {
+                        exact_len = exact_len.saturating_add(slot.plain_len);
+                        scan_cursor = tok_end;
+                    } else {
+                        exact_len = exact_len.saturating_add(4);
+                        scan_cursor = tok_start + 4;
+                    }
+                } else {
+                    exact_len = exact_len.saturating_add(masked_text.len() - tok_start);
+                    break;
+                }
+            } else {
+                exact_len = exact_len.saturating_add(masked_text.len() - scan_cursor);
+                break;
+            }
+        }
+
+        let mut out = Zeroizing::new(String::with_capacity(exact_len));
         let mut cursor = 0usize;
         let mut restored_count = 0usize;
 
@@ -456,5 +488,20 @@ mod tests {
         vault.clear();
         assert_eq!(vault.stats().entry_count, 0);
         assert!(vault.unmask_text(&masked3).is_err());
+    }
+
+    #[test]
+    fn r10_two_pass_exact_capacity_restores_multiple_long_secrets_without_reallocation() {
+        let mut vault = UnmaskVault::new(600);
+        let s1 = "taro.yamada@example.co.jp-very-long-secret-01";
+        let s2 = "sk-proj-abcDEF1234567890xyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+        let t1 = vault.store_or_get_token(s1).expect("store s1");
+        let t2 = vault.store_or_get_token(s2).expect("store s2");
+        let masked = format!("first=[KN:fake {t1} second={t2} tail=[KN:");
+        let restored = vault.unmask_text(&masked).expect("two pass restore");
+        assert_eq!(
+            restored.as_str(),
+            format!("first=[KN:fake {s1} second={s2} tail=[KN:")
+        );
     }
 }

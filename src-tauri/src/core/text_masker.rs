@@ -9,6 +9,44 @@ use std::sync::OnceLock;
 use unicode_normalization::UnicodeNormalization;
 use zeroize::Zeroizing;
 
+fn is_dash_or_minus(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{2212}' | '\u{2010}'..='\u{2015}' | '\u{FF0D}' | '\u{FE63}'
+    )
+}
+
+pub(crate) fn is_combining_cluster_continuation(ch: char) -> bool {
+    unicode_normalization::char::canonical_combining_class(ch) != 0
+        || matches!(
+            ch,
+            '\u{0300}'..='\u{036F}'
+                | '\u{1AB0}'..='\u{1AFF}'
+                | '\u{1DC0}'..='\u{1DFF}'
+                | '\u{20D0}'..='\u{20FF}'
+                | '\u{3099}'..='\u{309A}'
+                | '\u{FE20}'..='\u{FE2F}'
+                | '\u{FF9E}'..='\u{FF9F}'
+        )
+}
+
+fn push_str_zeroizing(buf: &mut Zeroizing<String>, s: &str) {
+    if s.is_empty() {
+        return;
+    }
+    if buf.len() + s.len() > buf.capacity() {
+        let needed = buf.len() + s.len();
+        let new_cap = (buf.capacity().saturating_mul(2)).max(needed).max(64);
+        let mut next = Zeroizing::new(String::with_capacity(new_cap));
+        next.push_str(buf);
+        next.push_str(s);
+        // 旧 buf は Zeroizing の Drop により解放前に確実にゼロクリアされる
+        *buf = next;
+    } else {
+        buf.push_str(s);
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MaskError {
     AiFailClosed(DetectorError),
@@ -42,65 +80,97 @@ pub struct NormalizedMapping {
 
 impl NormalizedMapping {
     pub fn build(original: &str) -> Self {
-        let chars: Vec<(usize, char)> = original.char_indices().collect();
-        let mut normalized = String::with_capacity(original.len());
-        let mut byte_start_map = Vec::with_capacity(original.len() + 1);
-        let mut byte_end_map = Vec::with_capacity(original.len() + 1);
+        Self::build_limited(original, usize::MAX).expect("unbounded NormalizedMapping")
+    }
 
-        for (idx, &(orig_start, ch)) in chars.iter().enumerate() {
-            let orig_end = orig_start + ch.len_utf8();
+    pub fn build_limited(original: &str, max_bytes: usize) -> Result<Self, DetectorError> {
+        let mut codes: Zeroizing<Vec<u32>> = Zeroizing::new(Vec::with_capacity(original.len()));
+        let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(original.len());
+
+        // 先に不可視制御文字を除外してから長音隣接判定を行う（不可視文字挟みバイパス対策）
+        for (orig_start, ch) in original.char_indices() {
             if is_invisible_or_zero_width(ch) {
                 continue;
             }
+            codes.push(ch as u32);
+            ranges.push((orig_start, orig_start + ch.len_utf8()));
+        }
 
-            // 数字に挟まれた全角長音 'ー' / 'ｰ' やマイナス記号類を ASCII '-' へ正規化（電話番号すり抜け対策）
-            let mapped_ch = if matches!(
-                ch,
-                '\u{2212}' | '\u{2010}'..='\u{2015}' | '\u{FF0D}' | '\u{FE63}'
-            ) {
-                '-'
-            } else if matches!(ch, '\u{30FC}' | '\u{FF70}') {
-                let prev_is_digit = idx > 0 && is_ascii_or_fullwidth_digit(chars[idx - 1].1);
-                let next_is_digit =
-                    idx + 1 < chars.len() && is_ascii_or_fullwidth_digit(chars[idx + 1].1);
-                if prev_is_digit && next_is_digit {
-                    '-'
-                } else {
-                    ch
-                }
-            } else {
-                ch
+        // 数字に挟まれた全角長音 'ー' / 'ｰ' やマイナス記号類を ASCII '-' へ正規化
+        for idx in 0..codes.len() {
+            let Some(ch) = char::from_u32(codes[idx]) else {
+                continue;
             };
+            if is_dash_or_minus(ch) {
+                codes[idx] = '-' as u32;
+            } else if matches!(ch, '\u{30FC}' | '\u{FF70}') {
+                let prev_is_digit = idx > 0
+                    && char::from_u32(codes[idx - 1]).is_some_and(is_ascii_or_fullwidth_digit);
+                let next_is_digit = idx + 1 < codes.len()
+                    && char::from_u32(codes[idx + 1]).is_some_and(is_ascii_or_fullwidth_digit);
+                if prev_is_digit && next_is_digit {
+                    codes[idx] = '-' as u32;
+                }
+            }
+        }
 
-            for norm_ch in std::iter::once(mapped_ch).nfkc() {
+        let mut normalized = Zeroizing::new(String::with_capacity(original.len()));
+        let mut byte_start_map = Vec::with_capacity(original.len() + 1);
+        let mut byte_end_map = Vec::with_capacity(original.len() + 1);
+        let mut cluster = Zeroizing::new(String::with_capacity(16));
+
+        let mut i = 0usize;
+        while i < codes.len() {
+            let start_i = i;
+            i += 1;
+            while i < codes.len()
+                && char::from_u32(codes[i]).is_some_and(is_combining_cluster_continuation)
+            {
+                i += 1;
+            }
+            let cluster_orig_start = ranges[start_i].0;
+            let cluster_orig_end = ranges[i - 1].1;
+
+            cluster.clear();
+            for &code in &codes[start_i..i] {
+                if let Some(c) = char::from_u32(code) {
+                    push_str_zeroizing(&mut cluster, c.encode_utf8(&mut [0u8; 4]));
+                }
+            }
+
+            for norm_ch in cluster.nfkc() {
                 if is_invisible_or_zero_width(norm_ch) {
                     continue;
                 }
-                let norm_mapped = if matches!(
-                    norm_ch,
-                    '\u{2212}' | '\u{2010}'..='\u{2015}' | '\u{FF0D}' | '\u{FE63}'
-                ) {
+                let norm_mapped = if is_dash_or_minus(norm_ch) {
                     '-'
                 } else {
                     norm_ch
                 };
                 let mut buf = [0u8; 4];
                 let encoded = norm_mapped.encode_utf8(&mut buf);
-                for _ in encoded.as_bytes() {
-                    byte_start_map.push(orig_start);
-                    byte_end_map.push(orig_end);
+                let next_len = normalized.len().saturating_add(encoded.len());
+                if next_len > max_bytes {
+                    return Err(DetectorError::InputTooLarge {
+                        bytes: next_len,
+                        limit: max_bytes,
+                    });
                 }
-                normalized.push(norm_mapped);
+                for _ in encoded.as_bytes() {
+                    byte_start_map.push(cluster_orig_start);
+                    byte_end_map.push(cluster_orig_end);
+                }
+                push_str_zeroizing(&mut normalized, encoded);
             }
         }
         byte_start_map.push(original.len());
         byte_end_map.push(original.len());
 
-        Self {
-            normalized: Zeroizing::new(normalized),
+        Ok(Self {
+            normalized,
             byte_start_map,
             byte_end_map,
-        }
+        })
     }
 
     /// 正規化後バイト範囲 [norm_start, norm_end) を元文字列の有効な UTF-8 境界範囲へ変換する
@@ -353,19 +423,35 @@ pub fn detect_regex_spans(normalized_text: &str) -> Vec<DetectedSpan> {
         let Some(m) = bank.card_candidate.find_at(normalized_text, card_pos) else {
             break;
         };
-        let trimmed = m.as_str().trim_matches(|c: char| c == ' ' || c == '-');
+        let digit_ends: Vec<usize> = m
+            .as_str()
+            .char_indices()
+            .filter_map(|(rel, ch)| {
+                if ch.is_ascii_digit() {
+                    Some(m.start() + rel + ch.len_utf8())
+                } else {
+                    None
+                }
+            })
+            .collect();
+
         let mut matched_valid = false;
-        if !trimmed.is_empty() {
-            let offset = trimmed.as_ptr() as usize - normalized_text.as_ptr() as usize;
-            let end = offset + trimmed.len();
-            if is_ascii_alnum_boundary(normalized_text, offset, end) && luhn_valid(trimmed) {
-                spans.push(DetectedSpan {
-                    start: offset,
-                    end,
-                    category: "regex_credit_card",
-                });
-                card_pos = end;
-                matched_valid = true;
+        if digit_ends.len() >= 13 {
+            // 貪欲一致の直後に有効期限数字（"08/29" 等）が続く場合でも13〜19桁プレフィックスを順に検証
+            for &cand_end in digit_ends[12..].iter().rev() {
+                let candidate = &normalized_text[m.start()..cand_end];
+                if is_ascii_alnum_boundary(normalized_text, m.start(), cand_end)
+                    && luhn_valid(candidate)
+                {
+                    spans.push(DetectedSpan {
+                        start: m.start(),
+                        end: cand_end,
+                        category: "regex_credit_card",
+                    });
+                    card_pos = cand_end;
+                    matched_valid = true;
+                    break;
+                }
             }
         }
         if !matched_valid {
@@ -414,7 +500,8 @@ pub fn mask_text_with_detector<D: AdditiveSpanDetector>(
         }));
     }
 
-    let mapping = NormalizedMapping::build(raw_text);
+    let mapping = NormalizedMapping::build_limited(raw_text, detector_cfg.max_input_bytes)
+        .map_err(MaskError::AiFailClosed)?;
     let norm = mapping.normalized.as_str();
 
     // 3層を独立実行し、和集合（OR）で統合する（AIに解除権限は存在しない）
@@ -607,6 +694,35 @@ mod tests {
         };
         assert!(matches!(
             mask_text(&huge, &dict, &strict_cfg, &mut vault),
+            Err(MaskError::AiFailClosed(DetectorError::InputTooLarge { .. }))
+        ));
+    }
+
+    #[test]
+    fn r10_nfd_invisible_dash_greedy_card_and_nfkc_expansion_are_handled_safely() {
+        let mut dict = EncryptedDictionary::new();
+        dict.add_term("極秘案件ゼウス");
+        let mut vault = UnmaskVault::new(600);
+        let cfg = DetectorConfig::default();
+
+        // 1. macOS由来 NFD 結合濁点・半濁点 / 半角カナ / 不可視文字挟み長音 / 有効期限付きカード / 末尾数字付きカード
+        let nfd_input = "ハ\u{309A}スワート\u{3099}: MySecret1234 / 案件: 極秘案件セ\u{3099}ウス / 電話 090\u{200B}ー1234ー5678 / カード 4532015112830366 08/29 と 4111-1111-1111-1111 123";
+        let res = mask_text(nfd_input, &dict, &cfg, &mut vault).expect("r10 nfd & card");
+        assert!(!res.masked_text.contains("MySecret1234"), "NFDラベル経由マスク漏れ: {}", res.masked_text);
+        assert!(!res.masked_text.contains("極秘案件セ\u{3099}ウス"), "NFD辞書マスク漏れ: {}", res.masked_text);
+        assert!(!res.masked_text.contains("1234"), "不可視文字挟み長音電話マスク漏れ: {}", res.masked_text);
+        assert!(!res.masked_text.contains("4532015112830366"), "有効期限付きカードマスク漏れ: {}", res.masked_text);
+        assert!(!res.masked_text.contains("4111-1111-1111-1111"), "ハイフン付きカードマスク漏れ: {}", res.masked_text);
+
+        // 2. NFKC増幅(U+FDFA: 3B -> 33B)が展開中に max_input_bytes 上限で即フェイルクローズすること
+        let amp = "\u{FDFA}".repeat(40); // 元バイト 120B (max=512 未満), NFKC後 > 1300B
+        let small_cfg = DetectorConfig {
+            timeout_ms: 500,
+            caution_threshold: 0.65,
+            max_input_bytes: 512,
+        };
+        assert!(matches!(
+            mask_text(&amp, &dict, &small_cfg, &mut vault),
             Err(MaskError::AiFailClosed(DetectorError::InputTooLarge { .. }))
         ));
     }

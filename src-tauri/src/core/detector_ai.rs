@@ -682,7 +682,11 @@ fn extract_candidates_linear(
         }
 
         // ラベル自体であれば直後トークンへの近接窓を設定（全角記号・空白挟みに備え+16バイト）
-        let clean_label = trimmed.trim_end_matches(|c| matches!(c, ':' | '：' | '=' | 'は' | 'を'));
+        let clean_label = trim_outer_quotes(
+            trimmed
+                .trim_end_matches(|c| matches!(c, ':' | '：' | '=' | 'は' | 'を'))
+                .trim(),
+        );
         if is_sensitive_label(clean_label) {
             recent_label_until = Some(t_end.saturating_add(16));
             continue;
@@ -780,13 +784,23 @@ fn is_token_delimiter(c: char) -> bool {
 fn split_japanese_particle_assignment(token: &str, base_offset: usize) -> Option<(usize, usize)> {
     for pat in ["は", "を"] {
         if let Some((lhs, rhs_raw)) = token.split_once(pat) {
-            let clean_lhs = lhs.trim_end_matches(|c| matches!(c, ':' | '：' | '='));
+            let clean_lhs = trim_outer_quotes(
+                lhs.trim_end_matches(|c| matches!(c, ':' | '：' | '='))
+                    .trim(),
+            );
             if is_sensitive_label(clean_lhs) {
                 let clean_rhs = trim_outer_quotes(rhs_raw)
                     .trim_end_matches(|c| matches!(c, 'で' | 'す'));
-                if clean_rhs.chars().count() >= 3
-                    && clean_rhs.chars().any(|c| c.is_ascii_alphanumeric())
-                {
+                let allow_non_ascii = ["氏名", "本名", "住所"]
+                    .iter()
+                    .any(|lbl| clean_lhs.ends_with(lbl));
+                let valid_rhs = if allow_non_ascii {
+                    clean_rhs.chars().count() >= 2
+                } else {
+                    clean_rhs.chars().count() >= 3
+                        && clean_rhs.chars().any(|c| c.is_ascii_alphanumeric())
+                };
+                if valid_rhs {
                     let start = base_offset + (clean_rhs.as_ptr() as usize - token.as_ptr() as usize);
                     let end = start + clean_rhs.len();
                     return Some((start, end));
@@ -804,8 +818,8 @@ fn trim_outer_quotes(s: &str) -> &str {
 fn split_inline_assignment(token: &str, base_offset: usize) -> Option<(&str, &str, usize)> {
     for (idx, c) in token.char_indices() {
         if matches!(c, '=' | ':' | '：') {
-            let lhs = &token[..idx];
-            let rhs_raw = &token[idx + c.len_utf8()..];
+            let lhs = trim_outer_quotes(token[..idx].trim());
+            let rhs_raw = token[idx + c.len_utf8()..].trim();
             let rhs = trim_outer_quotes(rhs_raw);
             let rhs_offset = base_offset + (rhs.as_ptr() as usize - token.as_ptr() as usize);
             // `https://` 等を誤認しないよう `//` 始まりの右辺は除外
@@ -822,8 +836,10 @@ fn find_uri_credentials(token: &str, base_offset: usize) -> Option<(usize, usize
     let scheme_pos = token.find("://")?;
     let after_scheme = scheme_pos + 3;
     let rest = &token[after_scheme..];
-    let at_pos = rest.find('@')?;
-    let userinfo = &rest[..at_pos];
+    let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..auth_end];
+    let at_pos = authority.rfind('@')?;
+    let userinfo = &authority[..at_pos];
     if userinfo.contains(':') && !userinfo.is_empty() {
         let start = base_offset + after_scheme;
         let end = base_offset + after_scheme + at_pos;
@@ -834,8 +850,16 @@ fn find_uri_credentials(token: &str, base_offset: usize) -> Option<(usize, usize
 }
 
 fn is_sensitive_label(s: &str) -> bool {
-    let lower = s.trim().to_ascii_lowercase();
-    SENSITIVE_LABELS.iter().any(|lbl| lower == *lbl || lower.ends_with(lbl))
+    let trimmed = trim_outer_quotes(s.trim());
+    let b = trimmed.as_bytes();
+    SENSITIVE_LABELS.iter().any(|lbl| {
+        let lb = lbl.as_bytes();
+        if b.len() < lb.len() {
+            return false;
+        }
+        let split_at = b.len() - lb.len();
+        trimmed.is_char_boundary(split_at) && b[split_at..].eq_ignore_ascii_case(lb)
+    })
 }
 
 fn compute_numeric_features(slice: &str, label_proximity: f64, structured_signal: f64) -> [f64; 8] {
@@ -1010,5 +1034,63 @@ mod tests {
         let res = detector.detect_spans(&single_giant_token, &fast_timeout_cfg);
         assert!(started.elapsed() < Duration::from_secs(2));
         assert!(matches!(res, Err(DetectorError::TimeoutFailClosed { .. })));
+    }
+
+    #[test]
+    fn r10_detects_json_quoted_labels_uri_at_passwords_and_japanese_names() {
+        let detector = BuiltinAiDetector::new();
+        let cfg = DetectorConfig::default();
+
+        // JSON / クォート付きキー形式
+        let json_sample = r#"{"password": "Secret123", "pin":"1234"} 'token': 'abcXYZ987'"#;
+        let spans = detector.detect_spans(json_sample, &cfg).expect("json spans");
+        let covered = |needle: &str| {
+            let pos = json_sample.find(needle).unwrap();
+            spans
+                .iter()
+                .any(|s| s.start <= pos && s.end >= pos + needle.len())
+        };
+        assert!(covered("Secret123"), "JSON password missed: {spans:?}");
+        assert!(covered("1234"), "JSON compact pin missed: {spans:?}");
+        assert!(covered("abcXYZ987"), "Single-quoted token missed: {spans:?}");
+
+        // URI パスワード内 `@` を含む全資格情報保護、およびパス部 `@` 非誤爆
+        let uri_sample = "postgres://admin:P@ssw0rd!@localhost:5432/prod https://example.com:8443/@username";
+        let uri_spans = detector.detect_spans(uri_sample, &cfg).expect("uri spans");
+        let cred_pos = uri_sample.find("admin:P@ssw0rd!").unwrap();
+        assert!(
+            uri_spans
+                .iter()
+                .any(|s| s.start <= cred_pos && s.end >= cred_pos + "admin:P@ssw0rd!".len()),
+            "URI credentials with '@' missed: {uri_spans:?}"
+        );
+        assert_eq!(
+            find_uri_credentials("https://example.com:8443/@username", 0),
+            None,
+            "Public handle URI must not be misidentified as credentials"
+        );
+        let handle_pos = uri_sample.find("example.com:8443/").unwrap();
+        assert!(
+            !uri_spans
+                .iter()
+                .any(|s| s.category == "ai_secret" && s.start == handle_pos && s.end == handle_pos + "example.com:8443/".len()),
+            "Public handle URI falsely flagged as ai_secret credentials: {uri_spans:?}"
+        );
+
+        // 純日本語の氏名・住所
+        let jp_sample = "氏名は山田太郎です 住所は東京都港区";
+        let jp_spans = detector.detect_spans(jp_sample, &cfg).expect("jp spans");
+        assert!(
+            jp_spans
+                .iter()
+                .any(|s| &jp_sample[s.start..s.end] == "山田太郎"),
+            "Japanese name missed: {jp_spans:?}"
+        );
+        assert!(
+            jp_spans
+                .iter()
+                .any(|s| &jp_sample[s.start..s.end] == "東京都港区"),
+            "Japanese address missed: {jp_spans:?}"
+        );
     }
 }

@@ -1,10 +1,14 @@
 use crate::core::detector_ai::DetectedSpan;
+use crate::core::text_masker::is_combining_cluster_continuation;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use unicode_normalization::UnicodeNormalization;
 use zeroize::{Zeroize, Zeroizing};
+
+static DICT_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(windows)]
 use windows::core::PCWSTR;
@@ -25,6 +29,15 @@ struct DictPayloadV1 {
     terms: Vec<String>,
 }
 
+impl Drop for DictPayloadV1 {
+    fn drop(&mut self) {
+        for t in &mut self.terms {
+            t.zeroize();
+        }
+        self.terms.clear();
+    }
+}
+
 fn is_invisible_control(ch: char) -> bool {
     matches!(
         ch,
@@ -39,43 +52,97 @@ fn is_invisible_control(ch: char) -> bool {
     )
 }
 
-/// 辞書語登録・検索共通の正規化（不可視制御文字除去＋ダッシュ統一＋NFKC＋トリム）
-pub fn normalize_dict_term(term: &str) -> String {
-    let chars: Vec<char> = term.chars().collect();
-    let mut out = String::with_capacity(term.len());
-    for (idx, &ch) in chars.iter().enumerate() {
+fn is_dash_or_minus(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{2212}' | '\u{2010}'..='\u{2015}' | '\u{FF0D}' | '\u{FE63}'
+    )
+}
+
+fn push_str_zeroizing(buf: &mut Zeroizing<String>, s: &str) {
+    if s.is_empty() {
+        return;
+    }
+    if buf.len() + s.len() > buf.capacity() {
+        let needed = buf.len() + s.len();
+        let new_cap = (buf.capacity().saturating_mul(2)).max(needed).max(32);
+        let mut next = Zeroizing::new(String::with_capacity(new_cap));
+        next.push_str(buf);
+        next.push_str(s);
+        *buf = next;
+    } else {
+        buf.push_str(s);
+    }
+}
+
+/// 辞書語登録・検索共通の正規化（不可視制御文字先行除去＋ダッシュ統一＋結合クラスタNFKC＋トリム）
+pub fn normalize_dict_term(term: &str) -> Zeroizing<String> {
+    let mut codes: Zeroizing<Vec<u32>> = Zeroizing::new(Vec::with_capacity(term.len()));
+    for ch in term.chars() {
         if is_invisible_control(ch) {
             continue;
         }
-        let mapped = if matches!(
-            ch,
-            '\u{2212}' | '\u{2010}'..='\u{2015}' | '\u{FF0D}' | '\u{FE63}'
-        ) {
-            '-'
-        } else if matches!(ch, '\u{30FC}' | '\u{FF70}') {
-            let prev_digit =
-                idx > 0 && (chars[idx - 1].is_ascii_digit() || ('０'..='９').contains(&chars[idx - 1]));
-            let next_digit = idx + 1 < chars.len()
-                && (chars[idx + 1].is_ascii_digit() || ('０'..='９').contains(&chars[idx + 1]));
-            if prev_digit && next_digit { '-' } else { ch }
-        } else {
-            ch
+        codes.push(ch as u32);
+    }
+
+    for idx in 0..codes.len() {
+        let Some(ch) = char::from_u32(codes[idx]) else {
+            continue;
         };
-        for n in std::iter::once(mapped).nfkc() {
-            if is_invisible_control(n) {
-                continue;
-            }
-            if matches!(
-                n,
-                '\u{2212}' | '\u{2010}'..='\u{2015}' | '\u{FF0D}' | '\u{FE63}'
-            ) {
-                out.push('-');
-            } else {
-                out.push(n);
+        if is_dash_or_minus(ch) {
+            codes[idx] = '-' as u32;
+        } else if matches!(ch, '\u{30FC}' | '\u{FF70}') {
+            let prev_digit = idx > 0
+                && char::from_u32(codes[idx - 1])
+                    .is_some_and(|c| c.is_ascii_digit() || ('０'..='９').contains(&c));
+            let next_digit = idx + 1 < codes.len()
+                && char::from_u32(codes[idx + 1])
+                    .is_some_and(|c| c.is_ascii_digit() || ('０'..='９').contains(&c));
+            if prev_digit && next_digit {
+                codes[idx] = '-' as u32;
             }
         }
     }
-    out.trim().to_string()
+
+    let mut out = Zeroizing::new(String::with_capacity(term.len()));
+    let mut cluster = Zeroizing::new(String::with_capacity(16));
+    let mut i = 0usize;
+    while i < codes.len() {
+        let start_i = i;
+        i += 1;
+        while i < codes.len()
+            && char::from_u32(codes[i]).is_some_and(is_combining_cluster_continuation)
+        {
+            i += 1;
+        }
+        cluster.clear();
+        for &code in &codes[start_i..i] {
+            if let Some(c) = char::from_u32(code) {
+                push_str_zeroizing(&mut cluster, c.encode_utf8(&mut [0u8; 4]));
+            }
+        }
+        for n in cluster.nfkc() {
+            if is_invisible_control(n) {
+                continue;
+            }
+            let mapped = if is_dash_or_minus(n) { '-' } else { n };
+            let mut buf = [0u8; 4];
+            let encoded = mapped.encode_utf8(&mut buf);
+            push_str_zeroizing(&mut out, encoded);
+        }
+    }
+
+    while out.ends_with(char::is_whitespace) {
+        out.pop();
+    }
+    let lead = out.len().saturating_sub(out.trim_start().len());
+    if lead > 0 {
+        let mut trimmed = Zeroizing::new(String::with_capacity(out.len() - lead));
+        trimmed.push_str(&out[lead..]);
+        trimmed
+    } else {
+        out
+    }
 }
 
 /// DPAPI で暗号化保存されるカスタム辞書（平文でのディスク保存は行わない）
@@ -103,6 +170,12 @@ impl EncryptedDictionary {
         self.terms.clear();
     }
 
+    pub fn clone_protected(&self) -> Self {
+        Self {
+            terms: self.terms.clone(),
+        }
+    }
+
     pub fn add_term(&mut self, term: &str) -> bool {
         let trimmed = normalize_dict_term(term);
         if trimmed.is_empty() {
@@ -111,11 +184,11 @@ impl EncryptedDictionary {
         if self
             .terms
             .iter()
-            .any(|t| t.as_str().eq_ignore_ascii_case(&trimmed))
+            .any(|t| t.as_str().eq_ignore_ascii_case(trimmed.as_str()))
         {
             return false;
         }
-        self.terms.push(Zeroizing::new(trimmed));
+        self.terms.push(trimmed);
         // 最長一致優先（バイト長降順）
         self.terms
             .sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
@@ -124,11 +197,9 @@ impl EncryptedDictionary {
 
     pub fn remove_term(&mut self, term: &str) -> bool {
         let trimmed = normalize_dict_term(term);
-        if let Some(pos) = self
-            .terms
-            .iter()
-            .position(|t| t.as_str() == trimmed || t.as_str().eq_ignore_ascii_case(&trimmed))
-        {
+        if let Some(pos) = self.terms.iter().position(|t| {
+            t.as_str() == trimmed.as_str() || t.as_str().eq_ignore_ascii_case(trimmed.as_str())
+        }) {
             let mut removed = self.terms.remove(pos);
             removed.zeroize();
             return true;
@@ -148,7 +219,7 @@ impl EncryptedDictionary {
         self.terms.is_empty()
     }
 
-    /// 正規化済みテキストから辞書エントリを大文字小文字非区別・最長一致優先で検知する
+    /// 正規化済みテキストから辞書エントリを大文字小文字非区別・網羅的に検知する
     pub fn find_matches(&self, normalized_text: &str) -> Vec<DetectedSpan> {
         if self.terms.is_empty() || normalized_text.is_empty() {
             return Vec::new();
@@ -162,7 +233,6 @@ impl EncryptedDictionary {
         }
 
         let mut spans = Vec::new();
-        let mut occupied = vec![false; normalized_text.len()];
 
         for term in &self.terms {
             let pat = Zeroizing::new(term.as_str().to_ascii_lowercase());
@@ -177,19 +247,17 @@ impl EncryptedDictionary {
                 let start = search_from + rel_idx;
                 let end = start + pat.len();
                 if normalized_text.is_char_boundary(start) && normalized_text.is_char_boundary(end) {
-                    let overlaps = occupied[start..end].iter().any(|&used| used);
-                    if !overlaps {
-                        for slot in &mut occupied[start..end] {
-                            *slot = true;
-                        }
-                        spans.push(DetectedSpan {
-                            start,
-                            end,
-                            category: "encrypted_dict",
-                        });
-                    }
+                    spans.push(DetectedSpan {
+                        start,
+                        end,
+                        category: "encrypted_dict",
+                    });
                 }
-                search_from = end;
+                let step = lower_text[start..]
+                    .chars()
+                    .next()
+                    .map_or(1, char::len_utf8);
+                search_from = start + step;
             }
         }
         spans
@@ -197,7 +265,7 @@ impl EncryptedDictionary {
 
     /// DPAPI (`CryptProtectData`) を用いて `dictionary.enc` へ原子的に暗号化保存する
     pub fn save_encrypted(&self, path: &Path) -> Result<(), String> {
-        let mut payload = DictPayloadV1 {
+        let payload = DictPayloadV1 {
             version: 1,
             terms: self.terms.iter().map(|t| t.as_str().to_string()).collect(),
         };
@@ -205,9 +273,7 @@ impl EncryptedDictionary {
             serde_json::to_vec(&payload)
                 .map_err(|e| format!("暗号化辞書のシリアライズに失敗しました: {e}"))?,
         );
-        for t in &mut payload.terms {
-            t.zeroize();
-        }
+        drop(payload);
         let cipher = dpapi_protect(&serialized)?;
 
         if let Some(parent) = path.parent() {
@@ -215,18 +281,19 @@ impl EncryptedDictionary {
                 .map_err(|e| format!("暗号化辞書ディレクトリの作成に失敗しました: {e}"))?;
         }
 
+        let seq = DICT_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let tmp_name = format!(
-            "{}.tmp.{}",
+            "{}.tmp.{}.{}",
             path.file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("dictionary.enc"),
-            std::process::id()
+            std::process::id(),
+            seq
         );
         let tmp_path = path.with_file_name(tmp_name);
         {
             let mut f = OpenOptions::new()
-                .create(true)
-                .truncate(true)
+                .create_new(true)
                 .write(true)
                 .open(&tmp_path)
                 .map_err(|e| format!("一時辞書ファイルの作成に失敗しました: {e}"))?;
@@ -257,21 +324,22 @@ impl EncryptedDictionary {
         if cipher.is_empty() {
             return Err("暗号化辞書ファイルが 0 バイトに破損しています（フェイルクローズ）".to_string());
         }
-        let plain = dpapi_unprotect(&cipher)?;
-        let text = Zeroizing::new(
-            String::from_utf8(plain.to_vec())
-                .map_err(|_| "暗号化辞書のUTF-8デコードに失敗しました".to_string())?,
-        );
+        let mut plain = dpapi_unprotect(&cipher)?;
+        let plain_vec = std::mem::take(&mut *plain);
+        let text = Zeroizing::new(String::from_utf8(plain_vec).map_err(|e| {
+            let mut bad = e.into_bytes();
+            bad.zeroize();
+            "暗号化辞書のUTF-8デコードに失敗しました".to_string()
+        })?);
 
         let mut dict = Self::new();
-        if let Ok(mut payload) = serde_json::from_str::<DictPayloadV1>(&text) {
+        if text.trim_start().starts_with('{') {
+            let mut payload = serde_json::from_str::<DictPayloadV1>(&text)
+                .map_err(|e| format!("暗号化辞書 JSON が破損しています（フェイルクローズ）: {e}"))?;
             if payload.version != 1 {
-                for t in &mut payload.terms {
-                    t.zeroize();
-                }
                 return Err(format!("未対応の辞書フォーマットバージョン: {}", payload.version));
             }
-            for mut term in payload.terms {
+            for mut term in payload.terms.drain(..) {
                 dict.add_term(&term);
                 term.zeroize();
             }
@@ -329,8 +397,18 @@ fn dpapi_protect(plain: &[u8]) -> Result<Vec<u8>, String> {
         )
         .map_err(|e| format!("DPAPI暗号化(CryptProtectData)に失敗しました: {e}"))?;
 
-        let slice = std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize);
-        let result = slice.to_vec();
+        if out_blob.pbData.is_null() {
+            if out_blob.cbData == 0 {
+                return Ok(Vec::new());
+            }
+            return Err("DPAPI暗号化出力ポインタが空です".to_string());
+        }
+        let len = out_blob.cbData as usize;
+        let result = if len > 0 {
+            std::slice::from_raw_parts(out_blob.pbData, len).to_vec()
+        } else {
+            Vec::new()
+        };
         let _ = LocalFree(HLOCAL(out_blob.pbData as *mut core::ffi::c_void));
         Ok(result)
     }
@@ -358,10 +436,23 @@ fn dpapi_unprotect(cipher: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> {
         )
         .map_err(|e| format!("DPAPI復号(CryptUnprotectData)に失敗しました: {e}"))?;
 
-        let slice = std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize);
-        let mut result = Zeroizing::new(slice.to_vec());
-        // OS側の一時復号領域もゼロクリアしてから解放
-        std::ptr::write_bytes(out_blob.pbData, 0, out_blob.cbData as usize);
+        if out_blob.pbData.is_null() {
+            if out_blob.cbData == 0 {
+                return Ok(Zeroizing::new(Vec::new()));
+            }
+            return Err("DPAPI復号出力ポインタが空です".to_string());
+        }
+        let len = out_blob.cbData as usize;
+        let mut result = Zeroizing::new(if len > 0 {
+            std::slice::from_raw_parts(out_blob.pbData, len).to_vec()
+        } else {
+            Vec::new()
+        });
+        // OS側の一時復号領域を volatile ゼロクリア（DSE防止）してから解放
+        for idx in 0..len {
+            std::ptr::write_volatile(out_blob.pbData.add(idx), 0);
+        }
+        std::sync::atomic::compiler_fence(Ordering::SeqCst);
         let _ = LocalFree(HLOCAL(out_blob.pbData as *mut core::ffi::c_void));
         let _ = &mut result;
         Ok(result)
@@ -416,6 +507,29 @@ mod tests {
 
         fs::write(&path, b"CORRUPTED_CIPHER_BYTES").expect("write corrupt");
         assert!(EncryptedDictionary::load_encrypted(&path).is_err());
+
+        // R10: 破損 JSON が旧改行フォーマットへフォールバックせずフェイルクローズすること
+        #[cfg(windows)]
+        {
+            let broken_json = br#"{"version": 1, "terms": ["secret""#;
+            let encrypted_broken = dpapi_protect(broken_json).expect("dpapi protect broken json");
+            fs::write(&path, &encrypted_broken).expect("write broken json");
+            assert!(EncryptedDictionary::load_encrypted(&path).is_err());
+        }
+
+        // R10: 部分重複語と連続オーバーラップ語がドロップされないこと
+        let mut overlap_dict = EncryptedDictionary::new();
+        overlap_dict.add_term("プロジェクトAlpha");
+        overlap_dict.add_term("Alpha極秘");
+        overlap_dict.add_term("XXXX_AB");
+        overlap_dict.add_term("ABAB");
+
+        let sample_overlap = "プロジェクトAlpha極秘 と XXXX_ABABAB";
+        let ov_matches = overlap_dict.find_matches(sample_overlap);
+        assert!(ov_matches.iter().any(|m| &sample_overlap[m.start..m.end] == "プロジェクトAlpha"));
+        assert!(ov_matches.iter().any(|m| &sample_overlap[m.start..m.end] == "Alpha極秘"));
+        assert!(ov_matches.iter().any(|m| &sample_overlap[m.start..m.end] == "XXXX_AB"));
+        assert!(ov_matches.iter().any(|m| &sample_overlap[m.start..m.end] == "ABAB"));
 
         let _ = fs::remove_dir_all(&dir);
     }
