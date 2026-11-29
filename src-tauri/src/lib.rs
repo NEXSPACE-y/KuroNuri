@@ -1,5 +1,6 @@
 pub mod config;
 pub mod core;
+pub mod os;
 pub mod storage;
 
 use config::{default_config_dir, AppConfig};

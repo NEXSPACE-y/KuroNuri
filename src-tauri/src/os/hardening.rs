@@ -1,0 +1,503 @@
+use serde::Serialize;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[cfg(windows)]
+use windows::Win32::{
+    Foundation::{CloseHandle, HANDLE, HWND, LPARAM, LRESULT, WPARAM},
+    Security::{
+        ACL, GetTokenInformation, NO_INHERITANCE, PSID, TOKEN_QUERY, TOKEN_USER, TokenUser,
+    },
+    Security::Authorization::{
+        EXPLICIT_ACCESS_W, GRANT_ACCESS, SE_KERNEL_OBJECT, SET_ACCESS, SetEntriesInAclW,
+        SetSecurityInfo, TRUSTEE_IS_SID, TRUSTEE_IS_USER, TRUSTEE_W,
+    },
+    System::Threading::{
+        GetCurrentProcess, GetProcessAffinityMask, OpenProcessToken, ProcessDynamicCodePolicy,
+        ProcessExtensionPointDisablePolicy, ProcessImageLoadPolicy, ProcessSignaturePolicy,
+        SetProcessAffinityMask, SetProcessMitigationPolicy,
+    },
+    UI::WindowsAndMessaging::{
+        CallNextHookEx, DispatchMessageW, GetMessageW, HHOOK, KBDLLHOOKSTRUCT,
+        LLKHF_INJECTED, LLKHF_LOWER_IL_INJECTED, LLMHF_INJECTED, LLMHF_LOWER_IL_INJECTED, MSG,
+        MSLLHOOKSTRUCT, SetWindowDisplayAffinity, SetWindowsHookExW, TranslateMessage,
+        UnhookWindowsHookEx, WDA_EXCLUDEFROMCAPTURE, WH_KEYBOARD_LL, WH_MOUSE_LL,
+    },
+};
+
+#[cfg(windows)]
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct MitigationPolicyFlags {
+    flags: u32,
+}
+
+#[cfg(not(windows))]
+const LLKHF_INJECTED_FLAG: u32 = 0x10;
+#[cfg(not(windows))]
+const LLKHF_LOWER_IL_INJECTED_FLAG: u32 = 0x02;
+#[cfg(windows)]
+const LLKHF_INJECTED_FLAG: u32 = LLKHF_INJECTED.0;
+#[cfg(windows)]
+const LLKHF_LOWER_IL_INJECTED_FLAG: u32 = LLKHF_LOWER_IL_INJECTED.0;
+
+#[cfg(not(windows))]
+const LLMHF_INJECTED_FLAG: u32 = 0x01;
+#[cfg(not(windows))]
+const LLMHF_LOWER_IL_INJECTED_FLAG: u32 = 0x02;
+#[cfg(windows)]
+const LLMHF_INJECTED_FLAG: u32 = LLMHF_INJECTED;
+#[cfg(windows)]
+const LLMHF_LOWER_IL_INJECTED_FLAG: u32 = LLMHF_LOWER_IL_INJECTED;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct HardeningReport {
+    pub cpu_affinity_applied: bool,
+    pub cpu_allowed_cores: usize,
+    pub cpu_total_cores: usize,
+    pub dynamic_code_acg: bool,
+    pub signature_policy: bool,
+    pub extension_point_disable: bool,
+    pub image_load_policy: bool,
+    pub process_dacl_hardened: bool,
+    pub notes: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputValidation {
+    PhysicalAllowed,
+    RejectedInjected,
+}
+
+/// 低レベルキーボードフックのフラグ検証（SendInput / keybd_event 等の注入入力を完全拒否）
+pub fn validate_keyboard_input_flags(flags: u32) -> InputValidation {
+    if (flags & (LLKHF_INJECTED_FLAG | LLKHF_LOWER_IL_INJECTED_FLAG)) != 0 {
+        InputValidation::RejectedInjected
+    } else {
+        InputValidation::PhysicalAllowed
+    }
+}
+
+/// 低レベルマウスフックのフラグ検証（SendInput / mouse_event 等の注入入力を完全拒否）
+pub fn validate_mouse_input_flags(flags: u32) -> InputValidation {
+    if (flags & (LLMHF_INJECTED_FLAG | LLMHF_LOWER_IL_INJECTED_FLAG)) != 0 {
+        InputValidation::RejectedInjected
+    } else {
+        InputValidation::PhysicalAllowed
+    }
+}
+
+fn now_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// 物理入力検証ガード（LLKHF_INJECTED / LLMHF_INJECTED 検知時は即座に許可を失効させる）
+pub struct PhysicalInputGuard {
+    last_physical_ms: AtomicU64,
+    physical_seq: AtomicU64,
+    rejected_injected_count: AtomicU64,
+    hooks_active: AtomicBool,
+}
+
+impl Default for PhysicalInputGuard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PhysicalInputGuard {
+    pub fn new() -> Self {
+        Self {
+            last_physical_ms: AtomicU64::new(0),
+            physical_seq: AtomicU64::new(0),
+            rejected_injected_count: AtomicU64::new(0),
+            hooks_active: AtomicBool::new(false),
+        }
+    }
+
+    /// テスト・フック双方から呼び出されるキーボードイベント処理
+    pub fn record_keyboard_event(&self, flags: u32) -> InputValidation {
+        match validate_keyboard_input_flags(flags) {
+            InputValidation::PhysicalAllowed => {
+                self.last_physical_ms.store(now_millis(), Ordering::SeqCst);
+                self.physical_seq.fetch_add(1, Ordering::SeqCst);
+                InputValidation::PhysicalAllowed
+            }
+            InputValidation::RejectedInjected => {
+                // 偽装入力を検知したら直前の物理許可を即時失効（ハイジャック遮断）
+                self.last_physical_ms.store(0, Ordering::SeqCst);
+                self.rejected_injected_count.fetch_add(1, Ordering::SeqCst);
+                InputValidation::RejectedInjected
+            }
+        }
+    }
+
+    /// テスト・フック双方から呼び出されるマウスイベント処理
+    pub fn record_mouse_event(&self, flags: u32) -> InputValidation {
+        match validate_mouse_input_flags(flags) {
+            InputValidation::PhysicalAllowed => {
+                self.last_physical_ms.store(now_millis(), Ordering::SeqCst);
+                self.physical_seq.fetch_add(1, Ordering::SeqCst);
+                InputValidation::PhysicalAllowed
+            }
+            InputValidation::RejectedInjected => {
+                self.last_physical_ms.store(0, Ordering::SeqCst);
+                self.rejected_injected_count.fetch_add(1, Ordering::SeqCst);
+                InputValidation::RejectedInjected
+            }
+        }
+    }
+
+    /// 直近 max_age_ms 以内に物理入力が確認されている場合のみワンタイム許可し、消費する
+    pub fn consume_physical_confirmation(&self, max_age_ms: u64) -> Result<(), String> {
+        let recorded = self.last_physical_ms.swap(0, Ordering::SeqCst);
+        if recorded == 0 {
+            return Err(
+                "物理キーボードまたは物理マウスの直接操作が確認できないため拒否しました（偽装入力ブロック）"
+                    .to_string(),
+            );
+        }
+        let elapsed = now_millis().saturating_sub(recorded);
+        if elapsed > max_age_ms {
+            return Err("物理操作の確認有効期限が切れました。再度クリックしてください".to_string());
+        }
+        Ok(())
+    }
+
+    pub fn rejected_count(&self) -> u64 {
+        self.rejected_injected_count.load(Ordering::SeqCst)
+    }
+
+    pub fn set_hooks_active(&self, active: bool) {
+        self.hooks_active.store(active, Ordering::SeqCst);
+    }
+
+    pub fn hooks_active(&self) -> bool {
+        self.hooks_active.load(Ordering::SeqCst)
+    }
+}
+
+static GLOBAL_PHYSICAL_GUARD: OnceLock<Arc<PhysicalInputGuard>> = OnceLock::new();
+
+pub fn global_physical_guard() -> Arc<PhysicalInputGuard> {
+    GLOBAL_PHYSICAL_GUARD
+        .get_or_init(|| Arc::new(PhysicalInputGuard::new()))
+        .clone()
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code >= 0 && lparam.0 != 0 {
+        let info = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
+        let _ = global_physical_guard().record_keyboard_event(info.flags.0);
+    }
+    CallNextHookEx(HHOOK::default(), code, wparam, lparam)
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn ll_mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code >= 0 && lparam.0 != 0 {
+        let info = &*(lparam.0 as *const MSLLHOOKSTRUCT);
+        let _ = global_physical_guard().record_mouse_event(info.flags);
+    }
+    CallNextHookEx(HHOOK::default(), code, wparam, lparam)
+}
+
+/// 低レベル物理入力監視フックを起動（常駐バックグラウンドスレッド）
+pub fn start_physical_input_monitor() {
+    #[cfg(windows)]
+    {
+        let guard = global_physical_guard();
+        if guard.hooks_active() {
+            return;
+        }
+        std::thread::Builder::new()
+            .name("kuronuri-ll-input".to_string())
+            .spawn(move || unsafe {
+                let kb_hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), None, 0);
+                let ms_hook = SetWindowsHookExW(WH_MOUSE_LL, Some(ll_mouse_proc), None, 0);
+                if kb_hook.is_ok() && ms_hook.is_ok() {
+                    guard.set_hooks_active(true);
+                }
+                let mut msg = MSG::default();
+                while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                if let Ok(h) = kb_hook {
+                    let _ = UnhookWindowsHookEx(h);
+                }
+                if let Ok(h) = ms_hook {
+                    let _ = UnhookWindowsHookEx(h);
+                }
+                guard.set_hooks_active(false);
+            })
+            .ok();
+    }
+}
+
+/// 論理コア数の 80% 上限を計算（6コア機では 4コア = 66.7%）
+pub fn compute_80_percent_core_cap(total_cores: usize) -> usize {
+    let total = total_cores.max(1);
+    ((total * 80) / 100).max(1)
+}
+
+/// プロセス要塞化＆CPU 80% アフィニティ上限制御を適用する
+/// （環境・WebView2都合で一部緩和フラグがOSから拒否された場合は詳細を記録して残余防御を継続）
+pub fn apply_process_hardening(apply_strict_mitigations: bool) -> HardeningReport {
+    let total_cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    let allowed_cores = compute_80_percent_core_cap(total_cores);
+    let mut report = HardeningReport {
+        cpu_affinity_applied: false,
+        cpu_allowed_cores: allowed_cores,
+        cpu_total_cores: total_cores,
+        dynamic_code_acg: false,
+        signature_policy: false,
+        extension_point_disable: false,
+        image_load_policy: false,
+        process_dacl_hardened: false,
+        notes: Vec::new(),
+    };
+
+    #[cfg(windows)]
+    unsafe {
+        let proc_handle = GetCurrentProcess();
+
+        // 1. CPU アフィニティ 80% 上限制御
+        let mut proc_mask = 0usize;
+        let mut sys_mask = 0usize;
+        if GetProcessAffinityMask(proc_handle, &mut proc_mask, &mut sys_mask).is_ok() {
+            let mut target_mask = 0usize;
+            let mut count = 0usize;
+            for bit in 0..(usize::BITS as usize) {
+                let candidate = 1usize << bit;
+                if (sys_mask & candidate) != 0 {
+                    target_mask |= candidate;
+                    count += 1;
+                    if count >= allowed_cores {
+                        break;
+                    }
+                }
+            }
+            if target_mask != 0 && SetProcessAffinityMask(proc_handle, target_mask).is_ok() {
+                report.cpu_affinity_applied = true;
+            } else {
+                report
+                    .notes
+                    .push("CPU アフィニティ制限の適用に失敗しました".to_string());
+            }
+        }
+
+        if apply_strict_mitigations {
+            // 2. 拡張ポイント無効化 (DLLフック系インジェクション緩和)
+            let ext_policy = MitigationPolicyFlags { flags: 1 };
+            match SetProcessMitigationPolicy(
+                ProcessExtensionPointDisablePolicy,
+                &ext_policy as *const _ as *const core::ffi::c_void,
+                std::mem::size_of::<MitigationPolicyFlags>(),
+            ) {
+                Ok(_) => report.extension_point_disable = true,
+                Err(e) => report
+                    .notes
+                    .push(format!("ExtensionPointDisable 未適用(環境互換): {e}")),
+            }
+
+            // 3. イメージロードポリシー（リモート共有・低整合性イメージの読み込み拒否）
+            let img_policy = MitigationPolicyFlags { flags: 0b111 };
+            match SetProcessMitigationPolicy(
+                ProcessImageLoadPolicy,
+                &img_policy as *const _ as *const core::ffi::c_void,
+                std::mem::size_of::<MitigationPolicyFlags>(),
+            ) {
+                Ok(_) => report.image_load_policy = true,
+                Err(e) => report
+                    .notes
+                    .push(format!("ImageLoadPolicy 未適用(環境互換): {e}")),
+            }
+
+            // 4. 未署名DLL拒否（MicrosoftSignedOnly: WebView2互換性の都合で拒否された場合記録のみ）
+            let sig_policy = MitigationPolicyFlags { flags: 1 };
+            match SetProcessMitigationPolicy(
+                ProcessSignaturePolicy,
+                &sig_policy as *const _ as *const core::ffi::c_void,
+                std::mem::size_of::<MitigationPolicyFlags>(),
+            ) {
+                Ok(_) => report.signature_policy = true,
+                Err(e) => report
+                    .notes
+                    .push(format!("SignaturePolicy 未適用(環境互換): {e}")),
+            }
+
+            // 5. 動的コード生成禁止 (ACG)
+            let acg_policy = MitigationPolicyFlags { flags: 1 };
+            match SetProcessMitigationPolicy(
+                ProcessDynamicCodePolicy,
+                &acg_policy as *const _ as *const core::ffi::c_void,
+                std::mem::size_of::<MitigationPolicyFlags>(),
+            ) {
+                Ok(_) => report.dynamic_code_acg = true,
+                Err(e) => report
+                    .notes
+                    .push(format!("DynamicCodePolicy(ACG) 未適用(WebView2互換): {e}")),
+            }
+        }
+
+        // 6. プロセス DACL 強化（現在ユーザーへ最小権限のみ許可し、他プロセスからの VM_READ/WRITE を遮断）
+        match harden_current_process_dacl(proc_handle) {
+            Ok(_) => report.process_dacl_hardened = true,
+            Err(e) => report.notes.push(format!("DACL強化記録: {e}")),
+        }
+    }
+
+    report
+}
+
+#[cfg(windows)]
+unsafe fn harden_current_process_dacl(proc_handle: HANDLE) -> Result<(), String> {
+    let mut token = HANDLE::default();
+    OpenProcessToken(proc_handle, TOKEN_QUERY, &mut token)
+        .map_err(|e| format!("OpenProcessToken 失敗: {e}"))?;
+
+    let mut needed = 0u32;
+    let _ = GetTokenInformation(token, TokenUser, None, 0, &mut needed);
+    if needed == 0 {
+        let _ = CloseHandle(token);
+        return Err("TokenUser サイズ取得失敗".to_string());
+    }
+    let mut buf = vec![0u8; needed as usize];
+    if let Err(e) = GetTokenInformation(
+        token,
+        TokenUser,
+        Some(buf.as_mut_ptr() as *mut core::ffi::c_void),
+        needed,
+        &mut needed,
+    ) {
+        let _ = CloseHandle(token);
+        return Err(format!("GetTokenInformation 失敗: {e}"));
+    }
+    let _ = CloseHandle(token);
+
+    let token_user = &*(buf.as_ptr() as *const TOKEN_USER);
+    let user_sid: PSID = token_user.User.Sid;
+
+    // 現在ユーザーにのみ限定権限を付与（他プロセスからのデバッグ/メモリダンプを遮断）
+    const PROCESS_QUERY_LIMITED_INFO: u32 = 0x1000;
+    const SYNCHRONIZE_RIGHT: u32 = 0x0010_0000;
+    const PROCESS_TERMINATE_RIGHT: u32 = 0x0001;
+
+    let ea = EXPLICIT_ACCESS_W {
+        grfAccessPermissions: PROCESS_QUERY_LIMITED_INFO | SYNCHRONIZE_RIGHT | PROCESS_TERMINATE_RIGHT,
+        grfAccessMode: GRANT_ACCESS,
+        grfInheritance: NO_INHERITANCE,
+        Trustee: TRUSTEE_W {
+            pMultipleTrustee: std::ptr::null_mut(),
+            MultipleTrusteeOperation: windows::Win32::Security::Authorization::NO_MULTIPLE_TRUSTEE,
+            TrusteeForm: TRUSTEE_IS_SID,
+            TrusteeType: TRUSTEE_IS_USER,
+            ptstrName: windows::core::PWSTR(user_sid.0 as *mut u16),
+        },
+    };
+    let _ = SET_ACCESS;
+
+    let mut new_dacl: *mut ACL = std::ptr::null_mut();
+    let acl_err = SetEntriesInAclW(Some(&[ea]), None, &mut new_dacl);
+    if acl_err.0 != 0 {
+        return Err(format!("SetEntriesInAclW エラー: {}", acl_err.0));
+    }
+
+    const DACL_SEC_INFO: u32 = 0x0000_0004;
+    const PROTECTED_DACL_SEC_INFO: u32 = 0x8000_0000;
+    let sec_err = SetSecurityInfo(
+        proc_handle,
+        SE_KERNEL_OBJECT,
+        windows::Win32::Security::OBJECT_SECURITY_INFORMATION(DACL_SEC_INFO | PROTECTED_DACL_SEC_INFO),
+        None,
+        None,
+        Some(new_dacl),
+        None,
+    );
+    if !new_dacl.is_null() {
+        let _ = windows::Win32::Foundation::LocalFree(windows::Win32::Foundation::HLOCAL(
+            new_dacl as *mut core::ffi::c_void,
+        ));
+    }
+    if sec_err.0 != 0 {
+        return Err(format!("SetSecurityInfo エラー: {}", sec_err.0));
+    }
+    Ok(())
+}
+
+/// 対象ウィンドウへ WDA_EXCLUDEFROMCAPTURE を適用（画面録画・画面共有から完全不可視化）
+pub fn apply_exclude_from_capture(hwnd_raw: isize) -> Result<(), String> {
+    #[cfg(windows)]
+    unsafe {
+        let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+        SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)
+            .map_err(|e| format!("SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) 失敗: {e}"))?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = hwnd_raw;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn t07_part1_rejects_injected_input_and_allows_only_physical_input() {
+        let guard = PhysicalInputGuard::new();
+
+        // 物理入力前は確認拒否
+        assert!(guard.consume_physical_confirmation(5_000).is_err());
+
+        // 偽装入力 (LLKHF_INJECTED / LLMHF_INJECTED) は拒否されること
+        assert_eq!(
+            guard.record_keyboard_event(LLKHF_INJECTED_FLAG),
+            InputValidation::RejectedInjected
+        );
+        assert_eq!(
+            guard.record_keyboard_event(LLKHF_LOWER_IL_INJECTED_FLAG),
+            InputValidation::RejectedInjected
+        );
+        assert_eq!(
+            guard.record_mouse_event(LLMHF_INJECTED_FLAG),
+            InputValidation::RejectedInjected
+        );
+        assert_eq!(
+            guard.record_mouse_event(LLMHF_LOWER_IL_INJECTED_FLAG),
+            InputValidation::RejectedInjected
+        );
+        assert_eq!(guard.rejected_count(), 4);
+        assert!(guard.consume_physical_confirmation(5_000).is_err());
+
+        // 物理クリック後に偽装入力が割り込んだ場合も即時失効すること
+        assert_eq!(guard.record_mouse_event(0), InputValidation::PhysicalAllowed);
+        assert_eq!(
+            guard.record_keyboard_event(LLKHF_INJECTED_FLAG),
+            InputValidation::RejectedInjected
+        );
+        assert!(guard.consume_physical_confirmation(5_000).is_err());
+
+        // 純粋な物理入力後はワンタイム許可され、2回目は消費済みで拒否されること
+        assert_eq!(guard.record_mouse_event(0), InputValidation::PhysicalAllowed);
+        assert!(guard.consume_physical_confirmation(5_000).is_ok());
+        assert!(guard.consume_physical_confirmation(5_000).is_err());
+    }
+
+    #[test]
+    fn cpu_80_percent_cap_calculation() {
+        assert_eq!(compute_80_percent_core_cap(6), 4);
+        assert_eq!(compute_80_percent_core_cap(8), 6);
+        assert_eq!(compute_80_percent_core_cap(1), 1);
+    }
+}
