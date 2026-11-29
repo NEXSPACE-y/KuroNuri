@@ -368,7 +368,7 @@ impl EncryptedDictionary {
                     } else {
                         term_ranges.push((start, end));
                     }
-                    if spans.len() >= MAX_DICT_MATCH_SPANS {
+                    if spans.len() >= MAX_DICT_MATCH_SPANS * 2 {
                         compact_dict_spans(&mut spans);
                         if spans.len() >= MAX_DICT_MATCH_SPANS {
                             return Err(DetectorError::NumericalFailClosed(
@@ -387,6 +387,14 @@ impl EncryptedDictionary {
             if !term_ranges.is_empty() {
                 covered.extend(term_ranges);
                 merge_covered_intervals(&mut covered);
+            }
+        }
+        if spans.len() > MAX_DICT_MATCH_SPANS {
+            compact_dict_spans(&mut spans);
+            if spans.len() > MAX_DICT_MATCH_SPANS {
+                return Err(DetectorError::NumericalFailClosed(
+                    "暗号化辞書の一致スパン数が上限を超過したためフェイルクローズしました",
+                ));
             }
         }
         Ok(spans)
@@ -910,5 +918,27 @@ mod tests {
                 "expected fail-closed span limit error, got {res:?}"
             );
         }
+    }
+
+    #[test]
+    fn r16_08_mixed_non_overlapping_and_overlapping_matches_stay_fast() {
+        let mut dict = EncryptedDictionary::new();
+        dict.try_add_term("bbb").expect("add bbb");
+        dict.try_add_term("aa").expect("add aa");
+
+        let input = format!("{}{}", "bbb ".repeat(99_998), "a".repeat(10_000));
+        let started = std::time::Instant::now();
+        let res = dict.find_matches_checked(&input, Duration::from_secs(2));
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "mixed compaction blowup elapsed={elapsed:?}"
+        );
+        let spans = res.expect("compacted mixed spans fit within limit");
+        assert!(
+            spans.len() <= MAX_DICT_MATCH_SPANS,
+            "spans exceeded MAX_DICT_MATCH_SPANS: {}",
+            spans.len()
+        );
     }
 }
