@@ -680,15 +680,21 @@ fn extract_candidates_linear(
         }
 
         // 無空白の日本語助詞連結（例: "パスワードはSecret123", "暗証番号は9876"）の抽出 (#21)
-        if let Some((rhs_start, rhs_end)) = split_japanese_particle_assignment(trimmed, t_offset) {
+        if let Some((rhs_start, rhs_end, personal)) =
+            split_japanese_particle_assignment(trimmed, t_offset)
+        {
             candidates.push(CandidateSpan {
                 start: rhs_start,
                 end: rhs_end,
                 label_proximity: 0.95,
                 structured_signal: 0.75,
-                is_personal_info: false,
+                is_personal_info: personal,
             });
-            recent_label_state = None;
+            if personal {
+                recent_label_state = Some((t_end.saturating_add(16), true, 1));
+            } else {
+                recent_label_state = None;
+            }
             continue;
         }
 
@@ -855,7 +861,10 @@ fn is_personal_info_label(label: &str) -> bool {
         .any(|lbl| label.ends_with(lbl))
 }
 
-fn split_japanese_particle_assignment(token: &str, base_offset: usize) -> Option<(usize, usize)> {
+fn split_japanese_particle_assignment(
+    token: &str,
+    base_offset: usize,
+) -> Option<(usize, usize, bool)> {
     for pat in ["は", "を"] {
         if let Some((lhs, rhs_raw)) = token.split_once(pat) {
             let clean_lhs = trim_outer_quotes(
@@ -863,11 +872,17 @@ fn split_japanese_particle_assignment(token: &str, base_offset: usize) -> Option
                     .trim(),
             );
             if is_sensitive_label(clean_lhs) {
-                let clean_rhs = trim_outer_quotes(rhs_raw)
-                    .trim_end_matches(|c| matches!(c, 'で' | 'す'));
+                let unquoted = trim_outer_quotes(rhs_raw);
+                let stripped = unquoted
+                    .strip_suffix("でした")
+                    .or_else(|| unquoted.strip_suffix("です"))
+                    .or_else(|| unquoted.strip_suffix("ます"))
+                    .unwrap_or(unquoted);
+                let clean_rhs = trim_outer_quotes(stripped);
                 let allow_non_ascii = is_personal_info_label(clean_lhs);
                 let valid_rhs = if allow_non_ascii {
-                    clean_rhs.chars().count() >= 2
+                    clean_rhs.chars().count() >= 1
+                        && !clean_rhs.chars().all(|c| c.is_ascii_punctuation())
                 } else {
                     clean_rhs.chars().count() >= 3
                         && clean_rhs.chars().any(|c| c.is_ascii_alphanumeric())
@@ -875,7 +890,7 @@ fn split_japanese_particle_assignment(token: &str, base_offset: usize) -> Option
                 if valid_rhs {
                     let start = base_offset + (clean_rhs.as_ptr() as usize - token.as_ptr() as usize);
                     let end = start + clean_rhs.len();
-                    return Some((start, end));
+                    return Some((start, end, allow_non_ascii));
                 }
             }
         }
@@ -1316,6 +1331,37 @@ mod tests {
         assert!(
             !spans2.iter().any(|s| &s2[s.start..s.end] == "が担当"),
             "Trailing predicate leaked: {spans2:?}"
+        );
+    }
+
+    #[test]
+    fn r16_12_particle_assignment_preserves_su_de_names_and_spaced_given_name() {
+        let detector = BuiltinAiDetector::new();
+        let cfg = DetectorConfig::default();
+
+        let n1 = "氏名はやす";
+        let sp1 = detector.detect_spans(n1, &cfg).expect("n1");
+        assert!(
+            sp1.iter().any(|s| &n1[s.start..s.end] == "やす"),
+            "Name ending in 'す' truncated/missed: {sp1:?}"
+        );
+
+        let n2 = "氏名はかえで";
+        let sp2 = detector.detect_spans(n2, &cfg).expect("n2");
+        assert!(
+            sp2.iter().any(|s| &n2[s.start..s.end] == "かえで"),
+            "Name ending in 'で' truncated: {sp2:?}"
+        );
+
+        let n3 = "氏名は山田 太郎";
+        let sp3 = detector.detect_spans(n3, &cfg).expect("n3");
+        assert!(
+            sp3.iter().any(|s| &n3[s.start..s.end] == "山田"),
+            "Surname missed: {sp3:?}"
+        );
+        assert!(
+            sp3.iter().any(|s| &n3[s.start..s.end] == "太郎"),
+            "Spaced given name after particle missed: {sp3:?}"
         );
     }
 }
