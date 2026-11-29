@@ -172,11 +172,19 @@ fn atomic_replace_file(tmp_path: &Path, dst_path: &Path) -> Result<(), String> {
 }
 
 pub fn default_config_dir() -> PathBuf {
-    if let Some(appdata) = std::env::var_os("APPDATA") {
-        PathBuf::from(appdata).join("KuroNuri")
-    } else {
-        std::env::temp_dir().join("KuroNuri")
+    if let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
+        return PathBuf::from(appdata).join("KuroNuri");
     }
+    if let Some(profile) = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
+        return PathBuf::from(profile)
+            .join("AppData")
+            .join("Roaming")
+            .join("KuroNuri");
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+        return PathBuf::from(local).join("KuroNuri");
+    }
+    std::env::temp_dir().join("KuroNuri")
 }
 
 #[cfg(test)]

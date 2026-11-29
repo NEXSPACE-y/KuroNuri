@@ -36,11 +36,22 @@ impl Drop for RawRgbaImage {
     }
 }
 
+pub const MAX_IMAGE_DIM: u32 = 16_384;
+pub const MAX_IMAGE_PIXELS: usize = (MAX_IMAGE_DIM as usize) * (MAX_IMAGE_DIM as usize);
+
 impl RawRgbaImage {
     pub fn from_rgba(width: u32, height: u32, pixels: Vec<u8>) -> Result<Self, String> {
-        let expected = (width as usize)
+        if width == 0 || height == 0 || width > MAX_IMAGE_DIM || height > MAX_IMAGE_DIM {
+            return Err(format!(
+                "画像解像度が許容範囲外です: {width}x{height} (上限 {MAX_IMAGE_DIM})"
+            ));
+        }
+        let pixel_count = (width as usize)
             .checked_mul(height as usize)
-            .and_then(|n| n.checked_mul(4))
+            .filter(|&n| n <= MAX_IMAGE_PIXELS)
+            .ok_or_else(|| "画像総ピクセル数が上限を超過しました".to_string())?;
+        let expected = pixel_count
+            .checked_mul(4)
             .ok_or_else(|| "画像サイズがオーバーフローしました".to_string())?;
         if pixels.len() != expected {
             return Err(format!(
@@ -209,7 +220,7 @@ impl RawRgbaImage {
     pub fn decode_from_encoded(bytes: &[u8]) -> Result<Self, String> {
         let dyn_img = image::load_from_memory(bytes)
             .map_err(|e| format!("画像デコードに失敗しました: {e}"))?;
-        let rgba = dyn_img.to_rgba8();
+        let rgba = dyn_img.into_rgba8();
         let (w, h) = rgba.dimensions();
         Self::from_rgba(w, h, rgba.into_raw())
     }
@@ -234,25 +245,58 @@ impl RawRgbaImage {
         let width = width_i as u32;
         let top_down = height_i < 0;
         let height = height_i.unsigned_abs();
+        if width > MAX_IMAGE_DIM || height > MAX_IMAGE_DIM {
+            return Err(format!(
+                "CF_DIB 解像度が上限({MAX_IMAGE_DIM})を超過しています: {width}x{height}"
+            ));
+        }
 
         // 32bit BI_RGB(0) または BI_BITFIELDS(3) の場合と、24bit BI_RGB(0) に対応
         let mut color_table_bytes = 0usize;
         if compression == 3 && header_size == 40 {
             color_table_bytes = 12;
         }
-        let data_offset = header_size + color_table_bytes;
+        let data_offset = header_size
+            .checked_add(color_table_bytes)
+            .ok_or_else(|| "CF_DIB オフセットがオーバーフローしました".to_string())?;
         if dib.len() < data_offset {
             return Err("CF_DIB ピクセルオフセットが範囲外です".to_string());
         }
         let pixel_data = &dib[data_offset..];
 
-        let mut rgba = vec![0u8; (width as usize) * (height as usize) * 4];
+        let total_pixels = (width as usize)
+            .checked_mul(height as usize)
+            .filter(|&n| n <= MAX_IMAGE_PIXELS)
+            .ok_or_else(|| "CF_DIB ピクセル数が上限を超過しました".to_string())?;
+        let rgba_bytes = total_pixels
+            .checked_mul(4)
+            .ok_or_else(|| "CF_DIB RGBA サイズがオーバーフローしました".to_string())?;
+        let mut rgba = vec![0u8; rgba_bytes];
+
         match bpp {
             32 if compression == 0 || compression == 3 => {
-                let stride = (width as usize) * 4;
-                if pixel_data.len() < stride * (height as usize) {
+                let stride = (width as usize)
+                    .checked_mul(4)
+                    .ok_or_else(|| "CF_DIB stride オーバーフロー".to_string())?;
+                let required = stride
+                    .checked_mul(height as usize)
+                    .ok_or_else(|| "32bit CF_DIB サイズがオーバーフローしました".to_string())?;
+                if pixel_data.len() < required {
                     return Err("32bit CF_DIB データ長が不足しています".to_string());
                 }
+                let bitfields = if compression == 3 && dib.len() >= 52 {
+                    let r_mask = u32::from_le_bytes([dib[40], dib[41], dib[42], dib[43]]);
+                    let g_mask = u32::from_le_bytes([dib[44], dib[45], dib[46], dib[47]]);
+                    let b_mask = u32::from_le_bytes([dib[48], dib[49], dib[50], dib[51]]);
+                    if r_mask != 0 && g_mask != 0 && b_mask != 0 {
+                        Some((r_mask, g_mask, b_mask))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
                 for y in 0..height {
                     let src_y = if top_down { y } else { height - 1 - y };
                     let s_row = (src_y as usize) * stride;
@@ -260,16 +304,38 @@ impl RawRgbaImage {
                     for x in 0..width as usize {
                         let s = s_row + x * 4;
                         let d = d_row + x * 4;
-                        rgba[d] = pixel_data[s + 2];
-                        rgba[d + 1] = pixel_data[s + 1];
-                        rgba[d + 2] = pixel_data[s];
-                        rgba[d + 3] = 255;
+                        if let Some((rm, gm, bm)) = bitfields {
+                            let px = u32::from_le_bytes([
+                                pixel_data[s],
+                                pixel_data[s + 1],
+                                pixel_data[s + 2],
+                                pixel_data[s + 3],
+                            ]);
+                            rgba[d] = extract_masked_channel(px, rm);
+                            rgba[d + 1] = extract_masked_channel(px, gm);
+                            rgba[d + 2] = extract_masked_channel(px, bm);
+                            rgba[d + 3] = 255;
+                        } else {
+                            rgba[d] = pixel_data[s + 2];
+                            rgba[d + 1] = pixel_data[s + 1];
+                            rgba[d + 2] = pixel_data[s];
+                            rgba[d + 3] = 255;
+                        }
                     }
                 }
             }
             24 if compression == 0 => {
-                let stride = ((width as usize) * 3).div_ceil(4) * 4;
-                if pixel_data.len() < stride * (height as usize) {
+                let row_raw = (width as usize)
+                    .checked_mul(3)
+                    .ok_or_else(|| "24bit CF_DIB 行幅がオーバーフローしました".to_string())?;
+                let stride = row_raw
+                    .checked_add(3)
+                    .map(|v| (v / 4) * 4)
+                    .ok_or_else(|| "24bit CF_DIB stride がオーバーフローしました".to_string())?;
+                let required = stride
+                    .checked_mul(height as usize)
+                    .ok_or_else(|| "24bit CF_DIB サイズがオーバーフローしました".to_string())?;
+                if pixel_data.len() < required {
                     return Err("24bit CF_DIB データ長が不足しています".to_string());
                 }
                 for y in 0..height {
@@ -287,18 +353,43 @@ impl RawRgbaImage {
                 }
             }
             _ => {
-                // その他の形式は BMP ファイルヘッダを付けて image クレートへフォールバック
-                let file_size = 14usize + dib.len();
+                // その他の形式は BMP ファイルヘッダを付けて image クレートへフォールバック（サイズ検証付き）
+                let file_size = 14usize
+                    .checked_add(dib.len())
+                    .ok_or_else(|| "CF_DIB BMP 変換サイズがオーバーフローしました".to_string())?;
+                let file_size_u32 = u32::try_from(file_size)
+                    .map_err(|_| "CF_DIB サイズが 4GB 上限を超過しています".to_string())?;
+                let bf_off_bits = 14usize
+                    .checked_add(data_offset)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .ok_or_else(|| "CF_DIB オフセットが u32 範囲外です".to_string())?;
                 let mut bmp = Vec::with_capacity(file_size);
                 bmp.extend_from_slice(b"BM");
-                bmp.extend_from_slice(&(file_size as u32).to_le_bytes());
+                bmp.extend_from_slice(&file_size_u32.to_le_bytes());
                 bmp.extend_from_slice(&0u32.to_le_bytes());
-                bmp.extend_from_slice(&((14 + data_offset) as u32).to_le_bytes());
+                bmp.extend_from_slice(&bf_off_bits.to_le_bytes());
                 bmp.extend_from_slice(dib);
                 return Self::decode_from_encoded(&bmp);
             }
         }
         Self::from_rgba(width, height, rgba)
+    }
+}
+
+fn extract_masked_channel(pixel: u32, mask: u32) -> u8 {
+    if mask == 0 {
+        return 0;
+    }
+    let shift = mask.trailing_zeros();
+    let bits = (mask >> shift).count_ones();
+    let raw = (pixel & mask) >> shift;
+    if bits >= 8 {
+        ((raw >> (bits - 8)) & 0xFF) as u8
+    } else if bits > 0 {
+        let max_val = (1u32 << bits) - 1;
+        ((raw * 255) / max_val) as u8
+    } else {
+        0
     }
 }
 
@@ -453,5 +544,35 @@ mod tests {
             clean_png.ends_with(&iend_marker),
             "出力PNGが IEND 直後で終端していません"
         );
+    }
+
+    #[test]
+    fn dib_rejects_oversized_dimensions_and_decodes_bi_bitfields_masks() {
+        // #5: 上限超過解像度をオーバーフロー/枯渇なしで拒否すること
+        let mut oversized_dib = vec![0u8; 40];
+        oversized_dib[0..4].copy_from_slice(&40u32.to_le_bytes());
+        oversized_dib[4..8].copy_from_slice(&100_000i32.to_le_bytes());
+        oversized_dib[8..12].copy_from_slice(&100_000i32.to_le_bytes());
+        oversized_dib[12..14].copy_from_slice(&1u16.to_le_bytes());
+        oversized_dib[14..16].copy_from_slice(&32u16.to_le_bytes());
+        assert!(RawRgbaImage::decode_from_dib(&oversized_dib).is_err());
+
+        // #15: 32bit BI_BITFIELDS (RGBA マスク順) で赤・青が反転しないこと
+        let mut bf_dib = vec![0u8; 40 + 12 + 4];
+        bf_dib[0..4].copy_from_slice(&40u32.to_le_bytes());
+        bf_dib[4..8].copy_from_slice(&1i32.to_le_bytes());
+        bf_dib[8..12].copy_from_slice(&(-1i32).to_le_bytes()); // top-down 1x1
+        bf_dib[12..14].copy_from_slice(&1u16.to_le_bytes());
+        bf_dib[14..16].copy_from_slice(&32u16.to_le_bytes());
+        bf_dib[16..20].copy_from_slice(&3u32.to_le_bytes()); // BI_BITFIELDS
+        // R=0x000000FF, G=0x0000FF00, B=0x00FF0000
+        bf_dib[40..44].copy_from_slice(&0x0000_00FFu32.to_le_bytes());
+        bf_dib[44..48].copy_from_slice(&0x0000_FF00u32.to_le_bytes());
+        bf_dib[48..52].copy_from_slice(&0x00FF_0000u32.to_le_bytes());
+        // ピクセル値: R=210, G=40, B=15, X=255
+        bf_dib[52..56].copy_from_slice(&[210, 40, 15, 255]);
+
+        let decoded = RawRgbaImage::decode_from_dib(&bf_dib).expect("decode BI_BITFIELDS");
+        assert_eq!(&*decoded.pixels, &[210, 40, 15, 255]);
     }
 }

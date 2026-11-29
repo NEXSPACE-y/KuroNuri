@@ -150,6 +150,7 @@ fn capture_via_dxgi(bounds: VirtualScreenRect) -> Result<RawRgbaImage, String> {
             .and_then(|n| n.checked_mul(4))
             .ok_or_else(|| "画面サイズがオーバーフローしました".to_string())?;
         let mut canvas = Zeroizing::new(vec![0u8; total_bytes]);
+        let mut expected_outputs = 0usize;
         let mut captured_outputs = 0usize;
 
         let mut adapter_idx = 0u32;
@@ -186,6 +187,7 @@ fn capture_via_dxgi(bounds: VirtualScreenRect) -> Result<RawRgbaImage, String> {
                 if !desc.AttachedToDesktop.as_bool() {
                     continue;
                 }
+                expected_outputs += 1;
                 let Ok(output1) = output.cast::<IDXGIOutput1>() else {
                     continue;
                 };
@@ -284,10 +286,10 @@ fn capture_via_dxgi(bounds: VirtualScreenRect) -> Result<RawRgbaImage, String> {
             }
         }
 
-        if captured_outputs == 0 {
-            return Err(
-                "DXGI Desktop Duplication で有効なフレームを取得できませんでした".to_string(),
-            );
+        if expected_outputs == 0 || captured_outputs < expected_outputs {
+            return Err(format!(
+                "DXGI Desktop Duplication で全モニターフレームを取得できませんでした ({captured_outputs}/{expected_outputs})。GDI へフォールバックします"
+            ));
         }
         RawRgbaImage::from_rgba(bounds.width, bounds.height, std::mem::take(&mut *canvas))
     }

@@ -8,5 +8,9 @@ fn main() {
         }
         return;
     }
+    let _single_instance = match kuronuri_lib::os::hardening::SingleInstanceGuard::acquire() {
+        Ok(guard) => guard,
+        Err(_) => return,
+    };
     kuronuri_lib::run()
 }
