@@ -17,7 +17,7 @@
 | Phase | 内容 | 状態 | 主な成果物・検証 |
 | :--- | :--- | :--- | :--- |
 | **Phase 0** | リポジトリ初期化・Tauri v2 基盤・CPU制限制御 | 完了 | `.cargo/config.toml`, `src-tauri/Cargo.toml`, `config.rs`, React/TS 基盤（`config` 単体テスト 2件 PASS） |
-| **Phase 1** | テキスト＆非言語判定AIコア | 未着手 | `detector_ai.rs`, `text_masker.rs`, `encrypted_dict.rs`, `unmask_vault.rs`（T-04 / T-05 / T-06） |
+| **Phase 1** | テキスト＆非言語判定AIコア | 完了 | `detector_ai.rs`, `text_masker.rs`, `encrypted_dict.rs`, `unmask_vault.rs`（`cargo test` 8件 PASS：T-04 / T-05 / T-06 含む） |
 | **Phase 2** | 画像破壊コア | 未着手 | `image_redactor.rs`（T-01 / T-02 / T-03） |
 | **Phase 3** | OS要塞化＆クリップボード基盤 | 未着手 | `hardening.rs`, `clipboard.rs`, `hotkey.rs`, `capture.rs`, `tray.rs`（T-07） |
 | **Phase 4** | Tauri v2 UI結合＆ローカルOCR | 未着手 | `ocr_detector.rs`, React UI 一式 |

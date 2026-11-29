@@ -1,0 +1,881 @@
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+/// 加点専用の検知スパン（正規表現や辞書の検知を解除する権限を一切持たない）
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DetectedSpan {
+    pub start: usize,
+    pub end: usize,
+    pub category: &'static str,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DetectorConfig {
+    pub timeout_ms: u64,
+    pub caution_threshold: f64,
+    pub max_input_bytes: usize,
+}
+
+impl Default for DetectorConfig {
+    fn default() -> Self {
+        Self {
+            timeout_ms: 500,
+            caution_threshold: 0.65,
+            max_input_bytes: 2_000_000,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DetectorError {
+    InputTooLarge { bytes: usize, limit: usize },
+    TimeoutFailClosed { elapsed_ms: u128, limit_ms: u64 },
+    NumericalFailClosed(&'static str),
+}
+
+impl std::fmt::Display for DetectorError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InputTooLarge { bytes, limit } => {
+                write!(f, "入力サイズ({bytes} bytes)が上限({limit} bytes)を超過したためフェイルクローズしました")
+            }
+            Self::TimeoutFailClosed { elapsed_ms, limit_ms } => {
+                write!(f, "判定AIの処理時間({elapsed_ms}ms)が上限({limit_ms}ms)を超過したためフェイルクローズしました")
+            }
+            Self::NumericalFailClosed(msg) => {
+                write!(f, "判定AIの数値演算異常によりフェイルクローズしました: {msg}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for DetectorError {}
+
+/// 非言語・自己構築の判定AIトレイト（加点専用：Result<Vec<DetectedSpan>, DetectorError> のみ返す）
+pub trait AdditiveSpanDetector {
+    fn detect_spans(
+        &self,
+        normalized_text: &str,
+        config: &DetectorConfig,
+    ) -> Result<Vec<DetectedSpan>, DetectorError>;
+}
+
+// ---------------------------------------------------------------------------
+// 純 Rust 決定論的 Isolation Forest（-AI- リポジトリ設計準拠）
+// ---------------------------------------------------------------------------
+
+struct SplitMix64(u64);
+
+impl SplitMix64 {
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e3779b97f4a7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+        z ^ (z >> 31)
+    }
+
+    fn below(&mut self, bound: usize) -> usize {
+        let bound = bound as u64;
+        let threshold = bound.wrapping_neg() % bound;
+        loop {
+            let v = self.next_u64();
+            if v >= threshold {
+                return (v % bound) as usize;
+            }
+        }
+    }
+
+    fn fraction(&mut self) -> f64 {
+        (self.next_u64() >> 11) as f64 * (1.0 / 9_007_199_254_740_992.0)
+    }
+}
+
+#[derive(Clone, Debug)]
+enum ForestNode {
+    Leaf { size: usize },
+    Branch {
+        feature: usize,
+        split: f64,
+        left: usize,
+        right: usize,
+    },
+}
+
+struct BuiltinIsolationForest {
+    sample_size: usize,
+    trees: Vec<Vec<ForestNode>>,
+    path_corrections: Vec<f64>,
+}
+
+impl BuiltinIsolationForest {
+    fn fit(rows: &[[f64; 8]], trees_count: usize, sample_size: usize, seed: u64) -> Result<Self, DetectorError> {
+        if rows.len() < 2 || sample_size < 2 || sample_size > rows.len() {
+            return Err(DetectorError::NumericalFailClosed("IsolationForest 初期化パラメータ不正"));
+        }
+        let mut path_corrections = Vec::with_capacity(sample_size + 1);
+        path_corrections.push(0.0);
+        path_corrections.push(0.0);
+        let mut harmonic = 0.0;
+        for n in 2..=sample_size {
+            harmonic += 1.0 / (n - 1) as f64;
+            path_corrections.push(2.0 * harmonic - 2.0 * (n - 1) as f64 / n as f64);
+        }
+        let height_limit = (usize::BITS - (sample_size - 1).leading_zeros()) as usize;
+        let mut rng = SplitMix64(seed);
+        let mut trees = Vec::with_capacity(trees_count);
+        for _ in 0..trees_count {
+            let mut indices = Vec::with_capacity(sample_size);
+            let mut used = vec![false; rows.len()];
+            for upper in (rows.len() - sample_size)..rows.len() {
+                let c = rng.below(upper + 1);
+                let idx = if !used[c] {
+                    used[c] = true;
+                    c
+                } else {
+                    used[upper] = true;
+                    upper
+                };
+                indices.push(idx);
+            }
+            let mut nodes = Vec::with_capacity(sample_size * 2);
+            build_iforest_node(rows, &mut indices, 0, height_limit, &mut nodes, &mut rng)?;
+            trees.push(nodes);
+        }
+        Ok(Self {
+            sample_size,
+            trees,
+            path_corrections,
+        })
+    }
+
+    fn score(&self, row: &[f64; 8]) -> Result<(f64, f64), DetectorError> {
+        for v in row {
+            if !v.is_finite() {
+                return Err(DetectorError::NumericalFailClosed("IsolationForest 入力が非有限"));
+            }
+        }
+        let mut total = 0.0;
+        for nodes in &self.trees {
+            let mut idx = 0;
+            let mut depth = 0;
+            loop {
+                match nodes[idx] {
+                    ForestNode::Leaf { size } => {
+                        total += depth as f64 + self.path_corrections[size];
+                        break;
+                    }
+                    ForestNode::Branch {
+                        feature,
+                        split,
+                        left,
+                        right,
+                    } => {
+                        idx = if row[feature] < split { left } else { right };
+                        depth += 1;
+                    }
+                }
+            }
+        }
+        let mean_path = total / self.trees.len() as f64;
+        let denom = self.path_corrections[self.sample_size];
+        if !mean_path.is_finite() || denom <= 0.0 {
+            return Err(DetectorError::NumericalFailClosed("IsolationForest スコア計算異常"));
+        }
+        let score = (-mean_path / denom).exp2();
+        let norm_path = (mean_path / self.sample_size as f64).clamp(0.0, 10.0);
+        if !score.is_finite() || !norm_path.is_finite() {
+            return Err(DetectorError::NumericalFailClosed("IsolationForest 出力が非有限"));
+        }
+        Ok((score, norm_path))
+    }
+}
+
+fn build_iforest_node(
+    rows: &[[f64; 8]],
+    indices: &mut [usize],
+    depth: usize,
+    height_limit: usize,
+    nodes: &mut Vec<ForestNode>,
+    rng: &mut SplitMix64,
+) -> Result<usize, DetectorError> {
+    let idx = nodes.len();
+    nodes.push(ForestNode::Leaf { size: indices.len() });
+    if depth >= height_limit || indices.len() <= 1 {
+        return Ok(idx);
+    }
+    let mut selected = None;
+    let mut varying = 0usize;
+    for feature in 0..8 {
+        let mut low = f64::INFINITY;
+        let mut high = f64::NEG_INFINITY;
+        for &r in indices.iter() {
+            low = low.min(rows[r][feature]);
+            high = high.max(rows[r][feature]);
+        }
+        if low < high {
+            varying += 1;
+            if rng.below(varying) == 0 {
+                selected = Some((feature, low, high));
+            }
+        }
+    }
+    let Some((feature, low, high)) = selected else {
+        return Ok(idx);
+    };
+    let frac = rng.fraction();
+    let mut split = low + (high - low) * frac;
+    if split <= low {
+        split = low.next_up();
+    } else if !split.is_finite() || split > high {
+        split = high;
+    }
+    let mut middle = 0;
+    for cursor in 0..indices.len() {
+        if rows[indices[cursor]][feature] < split {
+            indices.swap(middle, cursor);
+            middle += 1;
+        }
+    }
+    if middle == 0 || middle == indices.len() {
+        return Ok(idx);
+    }
+    let (left_slice, right_slice) = indices.split_at_mut(middle);
+    let left = build_iforest_node(rows, left_slice, depth + 1, height_limit, nodes, rng)?;
+    let right = build_iforest_node(rows, right_slice, depth + 1, height_limit, nodes, rng)?;
+    nodes[idx] = ForestNode::Branch {
+        feature,
+        split,
+        left,
+        right,
+    };
+    Ok(idx)
+}
+
+// ---------------------------------------------------------------------------
+// 純 Rust 決定論的 小規模 MLP（Jev 型 3値ジャッジ：Safe / Caution / Secret）
+// ---------------------------------------------------------------------------
+
+const MLP_IN: usize = 10;
+const MLP_HIDDEN: usize = 16;
+const MLP_CLASSES: usize = 3;
+
+struct BuiltinMlp {
+    w1: [f64; MLP_HIDDEN * MLP_IN],
+    b1: [f64; MLP_HIDDEN],
+    w2: [f64; MLP_CLASSES * MLP_HIDDEN],
+    b2: [f64; MLP_CLASSES],
+}
+
+impl BuiltinMlp {
+    fn fit(rows: &[[f64; MLP_IN]], labels: &[usize], epochs: usize, lr: f64, seed: u64) -> Result<Self, DetectorError> {
+        let mut rng = SplitMix64(seed);
+        let b_in = (6.0 / (MLP_IN + MLP_HIDDEN) as f64).sqrt();
+        let b_out = (6.0 / (MLP_HIDDEN + MLP_CLASSES) as f64).sqrt();
+        let mut mlp = Self {
+            w1: [0.0; MLP_HIDDEN * MLP_IN],
+            b1: [0.0; MLP_HIDDEN],
+            w2: [0.0; MLP_CLASSES * MLP_HIDDEN],
+            b2: [0.0; MLP_CLASSES],
+        };
+        for w in &mut mlp.w1 {
+            *w = (2.0 * rng.fraction() - 1.0) * b_in;
+        }
+        for w in &mut mlp.w2 {
+            *w = (2.0 * rng.fraction() - 1.0) * b_out;
+        }
+        let mut hidden = [0.0; MLP_HIDDEN];
+        let mut logits = [0.0; MLP_CLASSES];
+        let mut probs = [0.0; MLP_CLASSES];
+        let mut d_out = [0.0; MLP_CLASSES];
+        let mut d_hid = [0.0; MLP_HIDDEN];
+
+        for _ in 0..epochs {
+            for (row, &label) in rows.iter().zip(labels) {
+                mlp.forward_into(row, &mut hidden, &mut logits, &mut probs)?;
+                for c in 0..MLP_CLASSES {
+                    d_out[c] = probs[c] - if c == label { 1.0 } else { 0.0 };
+                }
+                for h in 0..MLP_HIDDEN {
+                    let mut acc = 0.0;
+                    for c in 0..MLP_CLASSES {
+                        acc += mlp.w2[c * MLP_HIDDEN + h] * d_out[c];
+                    }
+                    d_hid[h] = if hidden[h] > 0.0 { acc } else { 0.0 };
+                }
+                for c in 0..MLP_CLASSES {
+                    for h in 0..MLP_HIDDEN {
+                        let v = mlp.w2[c * MLP_HIDDEN + h] - lr * d_out[c] * hidden[h];
+                        if !v.is_finite() {
+                            return Err(DetectorError::NumericalFailClosed("MLP w2 更新が非有限"));
+                        }
+                        mlp.w2[c * MLP_HIDDEN + h] = v;
+                    }
+                    let vb = mlp.b2[c] - lr * d_out[c];
+                    if !vb.is_finite() {
+                        return Err(DetectorError::NumericalFailClosed("MLP b2 更新が非有限"));
+                    }
+                    mlp.b2[c] = vb;
+                }
+                for h in 0..MLP_HIDDEN {
+                    for i in 0..MLP_IN {
+                        let v = mlp.w1[h * MLP_IN + i] - lr * d_hid[h] * row[i];
+                        if !v.is_finite() {
+                            return Err(DetectorError::NumericalFailClosed("MLP w1 更新が非有限"));
+                        }
+                        mlp.w1[h * MLP_IN + i] = v;
+                    }
+                    let vb = mlp.b1[h] - lr * d_hid[h];
+                    if !vb.is_finite() {
+                        return Err(DetectorError::NumericalFailClosed("MLP b1 更新が非有限"));
+                    }
+                    mlp.b1[h] = vb;
+                }
+            }
+        }
+        Ok(mlp)
+    }
+
+    fn forward_into(
+        &self,
+        row: &[f64; MLP_IN],
+        hidden: &mut [f64; MLP_HIDDEN],
+        logits: &mut [f64; MLP_CLASSES],
+        probs: &mut [f64; MLP_CLASSES],
+    ) -> Result<(), DetectorError> {
+        for v in row {
+            if !v.is_finite() {
+                return Err(DetectorError::NumericalFailClosed("MLP 入力が非有限"));
+            }
+        }
+        for h in 0..MLP_HIDDEN {
+            let mut v = self.b1[h];
+            for i in 0..MLP_IN {
+                v += self.w1[h * MLP_IN + i] * row[i];
+            }
+            if !v.is_finite() {
+                return Err(DetectorError::NumericalFailClosed("MLP 隠れ層が非有限"));
+            }
+            hidden[h] = if v > 0.0 { v } else { 0.0 };
+        }
+        let mut max_logit = f64::NEG_INFINITY;
+        for c in 0..MLP_CLASSES {
+            let mut v = self.b2[c];
+            for h in 0..MLP_HIDDEN {
+                v += self.w2[c * MLP_HIDDEN + h] * hidden[h];
+            }
+            if !v.is_finite() {
+                return Err(DetectorError::NumericalFailClosed("MLP ロジットが非有限"));
+            }
+            logits[c] = v;
+            if v > max_logit {
+                max_logit = v;
+            }
+        }
+        let mut sum = 0.0;
+        for c in 0..MLP_CLASSES {
+            let e = (logits[c] - max_logit).exp();
+            if !e.is_finite() {
+                return Err(DetectorError::NumericalFailClosed("MLP exp が非有限"));
+            }
+            probs[c] = e;
+            sum += e;
+        }
+        if sum <= 0.0 || !sum.is_finite() {
+            return Err(DetectorError::NumericalFailClosed("MLP softmax 分母異常"));
+        }
+        for c in 0..MLP_CLASSES {
+            probs[c] /= sum;
+        }
+        Ok(())
+    }
+
+    fn predict(&self, row: &[f64; MLP_IN]) -> Result<(usize, [f64; MLP_CLASSES]), DetectorError> {
+        let mut hidden = [0.0; MLP_HIDDEN];
+        let mut logits = [0.0; MLP_CLASSES];
+        let mut probs = [0.0; MLP_CLASSES];
+        self.forward_into(row, &mut hidden, &mut logits, &mut probs)?;
+        let mut best_idx = 0;
+        for c in 1..MLP_CLASSES {
+            if probs[c] > probs[best_idx] {
+                best_idx = c;
+            }
+        }
+        Ok((best_idx, probs))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// バイナリ内蔵アンカープロトタイプ（8次元数値特徴 + ラベル）
+// [len_norm, entropy_norm, diversity, digit_ratio, symbol_density, label_prox, struct_sig, transition]
+// ---------------------------------------------------------------------------
+
+const ANCHOR_PROTOTYPES: [([f64; 8], usize); 18] = [
+    // Class 0: Safe（通常語彙・技術識別子・短文・一般日本語）
+    ([0.12, 0.30, 0.25, 0.00, 0.00, 0.00, 0.00, 0.05], 0),
+    ([0.20, 0.42, 0.25, 0.00, 0.05, 0.00, 0.00, 0.12], 0),
+    ([0.28, 0.48, 0.50, 0.05, 0.10, 0.00, 0.00, 0.20], 0),
+    ([0.18, 0.38, 0.25, 0.10, 0.00, 0.00, 0.00, 0.08], 0),
+    ([0.35, 0.52, 0.50, 0.00, 0.10, 0.00, 0.00, 0.30], 0),
+    ([0.10, 0.25, 0.25, 0.25, 0.00, 0.00, 0.00, 0.05], 0),
+    // Class 1: Caution（レビュー対象：やや高エントロピー・軽微ラベル近接・長めトークン）
+    ([0.42, 0.68, 0.75, 0.20, 0.12, 0.40, 0.00, 0.45], 1),
+    ([0.50, 0.72, 0.75, 0.25, 0.10, 0.30, 0.20, 0.50], 1),
+    ([0.32, 0.62, 0.50, 0.30, 0.15, 0.55, 0.00, 0.35], 1),
+    ([0.55, 0.70, 0.75, 0.15, 0.15, 0.20, 0.30, 0.55], 1),
+    // Class 2: Secret（高エントロピーランダム文字列・機密ラベル直後・認証URI・資格情報）
+    ([0.60, 0.85, 1.00, 0.25, 0.18, 0.90, 0.40, 0.65], 2),
+    ([0.75, 0.90, 0.75, 0.30, 0.12, 0.00, 0.50, 0.72], 2),
+    ([0.45, 0.76, 0.75, 0.20, 0.20, 1.00, 0.80, 0.55], 2),
+    ([0.30, 0.55, 0.50, 0.60, 0.10, 1.00, 0.60, 0.30], 2),
+    ([0.65, 0.84, 1.00, 0.20, 0.25, 0.50, 1.00, 0.60], 2),
+    ([0.25, 0.48, 0.50, 0.80, 0.10, 0.95, 0.80, 0.20], 2),
+    ([0.85, 0.94, 0.75, 0.28, 0.15, 0.00, 0.30, 0.78], 2),
+    ([0.38, 0.62, 0.50, 0.00, 0.05, 1.00, 0.70, 0.25], 2),
+];
+
+struct BuiltinJudgeEngine {
+    forest: BuiltinIsolationForest,
+    mlp: BuiltinMlp,
+}
+
+static BUILTIN_ENGINE: OnceLock<Result<BuiltinJudgeEngine, DetectorError>> = OnceLock::new();
+
+fn get_engine() -> Result<&'static BuiltinJudgeEngine, DetectorError> {
+    let res = BUILTIN_ENGINE.get_or_init(|| {
+        let feat_rows: Vec<[f64; 8]> = ANCHOR_PROTOTYPES.iter().map(|(f, _)| *f).collect();
+        let forest = BuiltinIsolationForest::fit(&feat_rows, 32, feat_rows.len(), 0x4B55_524F_4E55_5249)?;
+        let mut mlp_rows = Vec::with_capacity(ANCHOR_PROTOTYPES.len());
+        let mut labels = Vec::with_capacity(ANCHOR_PROTOTYPES.len());
+        for (f, label) in ANCHOR_PROTOTYPES {
+            let (anom, norm_path) = forest.score(&f)?;
+            let mut row10 = [0.0; MLP_IN];
+            row10[..8].copy_from_slice(&f);
+            row10[8] = anom;
+            row10[9] = norm_path;
+            mlp_rows.push(row10);
+            labels.push(label);
+        }
+        let mlp = BuiltinMlp::fit(&mlp_rows, &labels, 120, 0.06, 0x3630_4451_484D)?;
+        Ok(BuiltinJudgeEngine { forest, mlp })
+    });
+    res.as_ref().map_err(|e| e.clone())
+}
+
+// ---------------------------------------------------------------------------
+// 公開判定AI構造体
+// ---------------------------------------------------------------------------
+
+#[derive(Default, Clone, Copy, Debug)]
+pub struct BuiltinAiDetector;
+
+impl BuiltinAiDetector {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl AdditiveSpanDetector for BuiltinAiDetector {
+    fn detect_spans(
+        &self,
+        normalized_text: &str,
+        config: &DetectorConfig,
+    ) -> Result<Vec<DetectedSpan>, DetectorError> {
+        if normalized_text.len() > config.max_input_bytes {
+            return Err(DetectorError::InputTooLarge {
+                bytes: normalized_text.len(),
+                limit: config.max_input_bytes,
+            });
+        }
+        if !config.caution_threshold.is_finite()
+            || config.caution_threshold <= 0.0
+            || config.caution_threshold > 1.0
+        {
+            return Err(DetectorError::NumericalFailClosed("caution_threshold が不正"));
+        }
+
+        let start_time = Instant::now();
+        let timeout = Duration::from_millis(config.timeout_ms);
+        let engine = get_engine()?;
+
+        let mut results = Vec::new();
+        let candidates = extract_candidates_linear(normalized_text, start_time, timeout)?;
+
+        for (step, cand) in candidates.into_iter().enumerate() {
+            if step & 63 == 0 {
+                check_timeout(start_time, timeout)?;
+            }
+            let slice = &normalized_text[cand.start..cand.end];
+            let feat = compute_numeric_features(slice, cand.label_proximity, cand.structured_signal);
+            let (anom, norm_path) = engine.forest.score(&feat)?;
+            let mut row10 = [0.0; MLP_IN];
+            row10[..8].copy_from_slice(&feat);
+            row10[8] = anom;
+            row10[9] = norm_path;
+
+            let (class_idx, probs) = engine.mlp.predict(&row10)?;
+            let is_secret = class_idx == 2;
+            let is_caution_above = class_idx == 1 && probs[1] >= config.caution_threshold;
+            // ラベル直後または高エントロピーかつ構造的シグナルがある場合は安全側に計上
+            let high_entropy_secret = feat[0] >= 0.45 && feat[1] >= 0.80 && feat[2] >= 0.75;
+            let labeled_value = cand.label_proximity >= 0.90 && slice.chars().count() >= 4;
+
+            if is_secret || is_caution_above || high_entropy_secret || labeled_value {
+                results.push(DetectedSpan {
+                    start: cand.start,
+                    end: cand.end,
+                    category: if is_secret || high_entropy_secret || labeled_value {
+                        "ai_secret"
+                    } else {
+                        "ai_caution"
+                    },
+                });
+            }
+        }
+
+        Ok(results)
+    }
+}
+
+fn check_timeout(start: Instant, timeout: Duration) -> Result<(), DetectorError> {
+    let elapsed = start.elapsed();
+    if elapsed > timeout {
+        Err(DetectorError::TimeoutFailClosed {
+            elapsed_ms: elapsed.as_millis(),
+            limit_ms: timeout.as_millis() as u64,
+        })
+    } else {
+        Ok(())
+    }
+}
+
+struct CandidateSpan {
+    start: usize,
+    end: usize,
+    label_proximity: f64,
+    structured_signal: f64,
+}
+
+const SENSITIVE_LABELS: &[&str] = &[
+    "password",
+    "passwd",
+    "passcode",
+    "secret",
+    "api_key",
+    "apikey",
+    "access_token",
+    "auth_token",
+    "refresh_token",
+    "client_secret",
+    "private_key",
+    "token",
+    "pin",
+    "パスワード",
+    "暗証番号",
+    "秘密鍵",
+    "シークレット",
+    "トークン",
+    "口座番号",
+    "口座",
+    "社員番号",
+    "顧客id",
+    "会員番号",
+    "マイナンバー",
+    "生年月日",
+    "住所",
+    "氏名",
+    "本名",
+];
+
+/// Stage 1: 単一パス O(n) 候補スパン抽出（バックトラッキング無し）
+fn extract_candidates_linear(
+    text: &str,
+    start_time: Instant,
+    timeout: Duration,
+) -> Result<Vec<CandidateSpan>, DetectorError> {
+    let mut candidates = Vec::new();
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut step_count = 0usize;
+
+    let mut recent_label_until: Option<usize> = None;
+
+    while i < len {
+        step_count += 1;
+        if step_count & 1023 == 0 {
+            check_timeout(start_time, timeout)?;
+        }
+
+        let rest = &text[i..];
+        let ch = match rest.chars().next() {
+            Some(c) => c,
+            None => break,
+        };
+
+        if is_token_delimiter(ch) {
+            i += ch.len_utf8();
+            continue;
+        }
+
+        // 非区切り連続スパンを最後まで進める
+        let span_start = i;
+        let mut span_end = i + ch.len_utf8();
+        while span_end < len {
+            let next_ch = text[span_end..].chars().next().unwrap();
+            if is_token_delimiter(next_ch) {
+                break;
+            }
+            span_end += next_ch.len_utf8();
+        }
+        i = span_end;
+
+        let token = &text[span_start..span_end];
+        let trimmed = trim_outer_quotes(token);
+        if trimmed.is_empty() {
+            continue;
+        }
+        let t_offset = trimmed.as_ptr() as usize - text.as_ptr() as usize;
+        let t_end = t_offset + trimmed.len();
+
+        // `key=value` / `key:value` 形式の内部区切りチェック
+        if let Some((lhs, rhs, rhs_start)) = split_inline_assignment(trimmed, t_offset) {
+            if is_sensitive_label(lhs) && !rhs.is_empty() {
+                candidates.push(CandidateSpan {
+                    start: rhs_start,
+                    end: t_end,
+                    label_proximity: 1.0,
+                    structured_signal: 0.85,
+                });
+                recent_label_until = None;
+                continue;
+            }
+        }
+
+        // URI認証情報 `scheme://user:pass@host` チェック
+        if let Some((cred_start, cred_end)) = find_uri_credentials(trimmed, t_offset) {
+            candidates.push(CandidateSpan {
+                start: cred_start,
+                end: cred_end,
+                label_proximity: 0.6,
+                structured_signal: 1.0,
+            });
+            recent_label_until = None;
+            continue;
+        }
+
+        // ラベル自体であれば直後トークンへの近接窓を設定
+        let clean_label = trimmed.trim_end_matches(|c| matches!(c, ':' | '：' | '=' | 'は' | 'を'));
+        if is_sensitive_label(clean_label) {
+            recent_label_until = Some(t_end + 8);
+            continue;
+        }
+
+        let in_label_window = recent_label_until.is_some_and(|until| span_start <= until);
+        recent_label_until = None;
+        if in_label_window && trimmed.chars().count() >= 3 {
+            candidates.push(CandidateSpan {
+                start: t_offset,
+                end: t_end,
+                label_proximity: 1.0,
+                structured_signal: if trimmed.chars().all(|c| c.is_ascii_digit() || c == '-') {
+                    0.75
+                } else {
+                    0.65
+                },
+            });
+            continue;
+        }
+
+        // ラベル近傍でない通常トークンも、十分長いかランダム性候補なら数値判定へ渡す
+        if trimmed.len() >= 12 {
+            candidates.push(CandidateSpan {
+                start: t_offset,
+                end: t_end,
+                label_proximity: 0.0,
+                structured_signal: if trimmed.contains("://") { 0.4 } else { 0.0 },
+            });
+        }
+    }
+
+    Ok(candidates)
+}
+
+fn is_token_delimiter(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            ',' | '、' | '。' | ';' | '；' | '(' | ')' | '（' | '）' | '[' | ']' | '{' | '}' | '<' | '>'
+        )
+}
+
+fn trim_outer_quotes(s: &str) -> &str {
+    s.trim_matches(|c| matches!(c, '"' | '\'' | '`' | '「' | '」' | '『' | '』'))
+}
+
+fn split_inline_assignment(token: &str, base_offset: usize) -> Option<(&str, &str, usize)> {
+    for (idx, c) in token.char_indices() {
+        if matches!(c, '=' | ':' | '：') {
+            let lhs = &token[..idx];
+            let rhs_raw = &token[idx + c.len_utf8()..];
+            let rhs = trim_outer_quotes(rhs_raw);
+            let rhs_offset = base_offset + (rhs.as_ptr() as usize - token.as_ptr() as usize);
+            // `https://` 等を誤認しないよう `//` 始まりの右辺は除外
+            if rhs.starts_with("//") {
+                return None;
+            }
+            return Some((lhs, rhs, rhs_offset));
+        }
+    }
+    None
+}
+
+fn find_uri_credentials(token: &str, base_offset: usize) -> Option<(usize, usize)> {
+    let scheme_pos = token.find("://")?;
+    let after_scheme = scheme_pos + 3;
+    let rest = &token[after_scheme..];
+    let at_pos = rest.find('@')?;
+    let userinfo = &rest[..at_pos];
+    if userinfo.contains(':') && !userinfo.is_empty() {
+        let start = base_offset + after_scheme;
+        let end = base_offset + after_scheme + at_pos;
+        Some((start, end))
+    } else {
+        None
+    }
+}
+
+fn is_sensitive_label(s: &str) -> bool {
+    let lower = s.trim().to_ascii_lowercase();
+    SENSITIVE_LABELS.iter().any(|lbl| lower == *lbl || lower.ends_with(lbl))
+}
+
+fn compute_numeric_features(slice: &str, label_proximity: f64, structured_signal: f64) -> [f64; 8] {
+    let char_count = slice.chars().count().max(1);
+    let len_norm = (char_count as f64 / 40.0).clamp(0.0, 1.0);
+
+    // シャノンエントロピー計算（O(span_len)）
+    let mut freq = [0u32; 256];
+    let bytes = slice.as_bytes();
+    for &b in bytes {
+        freq[b as usize] += 1;
+    }
+    let total = bytes.len().max(1) as f64;
+    let mut entropy = 0.0;
+    for &count in &freq {
+        if count > 0 {
+            let p = count as f64 / total;
+            entropy -= p * p.log2();
+        }
+    }
+    let entropy_norm = (entropy / 6.0).clamp(0.0, 1.0);
+
+    let mut has_upper = false;
+    let mut has_lower = false;
+    let mut has_digit = false;
+    let mut has_symbol = false;
+    let mut digits = 0usize;
+    let mut symbols = 0usize;
+    let mut transitions = 0usize;
+    let mut prev_kind: Option<u8> = None;
+
+    for ch in slice.chars() {
+        let kind = if ch.is_ascii_uppercase() {
+            has_upper = true;
+            1
+        } else if ch.is_ascii_lowercase() {
+            has_lower = true;
+            2
+        } else if ch.is_ascii_digit() {
+            has_digit = true;
+            digits += 1;
+            3
+        } else if ch.is_ascii_punctuation() || matches!(ch, '_' | '-' | '+' | '/' | '=') {
+            has_symbol = true;
+            symbols += 1;
+            4
+        } else {
+            5
+        };
+        if let Some(pk) = prev_kind {
+            if pk != kind {
+                transitions += 1;
+            }
+        }
+        prev_kind = Some(kind);
+    }
+
+    let diversity = ([has_upper, has_lower, has_digit, has_symbol]
+        .iter()
+        .filter(|&&b| b)
+        .count() as f64)
+        / 4.0;
+    let digit_ratio = (digits as f64 / char_count as f64).clamp(0.0, 1.0);
+    let symbol_density = (symbols as f64 / char_count as f64).clamp(0.0, 1.0);
+    let transition_rate = if char_count > 1 {
+        (transitions as f64 / (char_count - 1) as f64).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+
+    [
+        len_norm,
+        entropy_norm,
+        diversity,
+        digit_ratio,
+        symbol_density,
+        label_proximity.clamp(0.0, 1.0),
+        structured_signal.clamp(0.0, 1.0),
+        transition_rate,
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detector_ai_flags_labeled_and_high_entropy_secrets() {
+        let detector = BuiltinAiDetector::new();
+        let text = "通常の会話文です。パスワード: Xy9#mK2pLq8!vR そして接続先は postgres://admin:Sup3rSecr3t!@db.local:5432/prod です。";
+        let spans = detector
+            .detect_spans(text, &DetectorConfig::default())
+            .expect("ai detect");
+        assert!(
+            spans.iter().any(|s| &text[s.start..s.end] == "Xy9#mK2pLq8!vR"),
+            "パスワード直後の値スパンが検知されていません: {spans:?}"
+        );
+        assert!(
+            spans.iter().any(|s| &text[s.start..s.end] == "admin:Sup3rSecr3t!"),
+            "URI認証情報が検知されていません: {spans:?}"
+        );
+    }
+
+    #[test]
+    fn detector_ai_fails_closed_on_huge_input_or_timeout() {
+        let detector = BuiltinAiDetector::new();
+        // 入力上限超過 -> FailClosed
+        let huge = "a".repeat(3000);
+        let cfg = DetectorConfig {
+            timeout_ms: 500,
+            caution_threshold: 0.65,
+            max_input_bytes: 1024,
+        };
+        assert!(matches!(
+            detector.detect_spans(&huge, &cfg),
+            Err(DetectorError::InputTooLarge { .. })
+        ));
+
+        // 0msタイムアウトによる超長文ReDoS模擬入力のフェイルクローズ
+        let redos_like = "password=".to_string() + &"A9z!".repeat(250_000);
+        let fast_timeout_cfg = DetectorConfig {
+            timeout_ms: 0,
+            caution_threshold: 0.65,
+            max_input_bytes: 5_000_000,
+        };
+        let started = Instant::now();
+        let res = detector.detect_spans(&redos_like, &fast_timeout_cfg);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(matches!(res, Err(DetectorError::TimeoutFailClosed { .. })));
+    }
+}
