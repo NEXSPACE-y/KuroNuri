@@ -81,8 +81,7 @@ pub struct CommitRedactionPayload {
     pub mode: ImageMaskMode,
     pub solid_rgba: Option<[u8; 4]>,
     pub block_size: Option<u32>,
-    #[serde(default)]
-    pub expected_generation: Option<u64>,
+    pub expected_generation: u64,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -848,7 +847,7 @@ fn get_active_image_preview(
 async fn run_local_ocr_suggestions(
     state: tauri::State<'_, AppState>,
     crop_rect: Option<RedactRect>,
-    expected_generation: Option<u64>,
+    expected_generation: u64,
 ) -> Result<Vec<OcrSuggestion>, String> {
     let cfg = state
         .config
@@ -868,13 +867,11 @@ async fn run_local_ocr_suggestions(
         let Some(session) = slot.as_ref() else {
             return Err("編集中の画像セッションがありません".to_string());
         };
-        if let Some(exp) = expected_generation {
-            if session.generation != exp {
-                return Err(format!(
-                    "画像セッションの世代が不一致のため OCR を中止しました (expected={exp}, current={})",
-                    session.generation
-                ));
-            }
+        if session.generation != expected_generation {
+            return Err(format!(
+                "画像セッションの世代が不一致のため OCR を中止しました (expected={expected_generation}, current={})",
+                session.generation
+            ));
         }
         let img = if let Some(crop) = crop_rect {
             session.image.crop(crop)?
@@ -933,13 +930,11 @@ fn commit_image_redaction(
     let Some(session) = slot.as_ref() else {
         return Err("編集中の画像セッションがありません".to_string());
     };
-    if let Some(exp) = payload.expected_generation {
-        if session.generation != exp {
-            return Err(format!(
-                "対象画像の世代が更新されているため確定を拒否しました (expected={exp}, current={})",
-                session.generation
-            ));
-        }
+    if session.generation != payload.expected_generation {
+        return Err(format!(
+            "対象画像の世代が更新されているため確定を拒否しました (expected={}, current={})",
+            payload.expected_generation, session.generation
+        ));
     }
 
     let mut target_img = if let Some(crop) = payload.crop_rect {

@@ -25,11 +25,11 @@ function rgbaToHex(rgba: [number, number, number, number]): string {
 }
 
 export default function ImageEditor({ t, config, onStatusMessage }: Props) {
+  const configSolidHex = rgbaToHex(config.solid_fill_rgba);
+
   const [preview, setPreview] = useState<ImagePreviewResponse | null>(null);
   const [mode, setMode] = useState<ImageMaskMode>(config.default_image_mask_mode);
-  const [solidColorHex, setSolidColorHex] = useState<string>(() =>
-    rgbaToHex(config.solid_fill_rgba)
-  );
+  const [solidColorHex, setSolidColorHex] = useState<string>(configSolidHex);
   const [tool, setTool] = useState<"redact" | "crop">("redact");
   const [cropRect, setCropRect] = useState<RedactRect | null>(null);
   const [rects, setRects] = useState<RedactRect[]>([]);
@@ -41,37 +41,111 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const loadedImgRef = useRef<HTMLImageElement | null>(null);
+  const previewReqSeqRef = useRef(0);
+  const activeGenerationRef = useRef<number | null>(null);
+  const cropVersionRef = useRef(0);
+  const mountedRef = useRef(true);
+  const dragStartClientRef = useRef<{ x: number; y: number } | null>(null);
+  const dragCurrentClientRef = useRef<{ x: number; y: number } | null>(null);
+  const handleMouseMoveRef = useRef<(e: MouseEvent) => void>(() => {});
   const handleMouseUpRef = useRef<() => void>(() => {});
 
+  const clearCanvasBacking = useCallback(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext("2d");
+    if (ctx && canvas.width > 0 && canvas.height > 0) {
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+    }
+    canvas.width = 0;
+    canvas.height = 0;
+  }, []);
+
+  const releasePreviewImage = useCallback(() => {
+    previewReqSeqRef.current += 1;
+    cropVersionRef.current += 1;
+    activeGenerationRef.current = null;
+    if (loadedImgRef.current) {
+      loadedImgRef.current.onload = null;
+      loadedImgRef.current.onerror = null;
+      loadedImgRef.current.src = "";
+      loadedImgRef.current = null;
+    }
+    clearCanvasBacking();
+    dragStartClientRef.current = null;
+    dragCurrentClientRef.current = null;
+    setDragStart(null);
+    setDragCurrent(null);
+    setPreview(null);
+    setRects([]);
+    setCropRect(null);
+    setOcrSuggestions([]);
+  }, [clearCanvasBacking]);
+
   const loadActivePreview = useCallback(async () => {
+    const reqId = ++previewReqSeqRef.current;
     try {
       const data = await invoke<ImagePreviewResponse | null>("get_active_image_preview");
+      if (
+        reqId !== previewReqSeqRef.current ||
+        !mountedRef.current ||
+        document.visibilityState === "hidden"
+      ) {
+        return;
+      }
+      activeGenerationRef.current = data?.generation ?? null;
+      cropVersionRef.current += 1;
+      dragStartClientRef.current = null;
+      dragCurrentClientRef.current = null;
+      setDragStart(null);
+      setDragCurrent(null);
+      if (!data) {
+        clearCanvasBacking();
+      }
       setPreview(data);
       setRects([]);
       setCropRect(null);
       setOcrSuggestions([]);
     } catch (e) {
-      onStatusMessage(String(e), true);
+      if (reqId === previewReqSeqRef.current && mountedRef.current) {
+        onStatusMessage(String(e), true);
+      }
     }
-  }, [onStatusMessage]);
+  }, [clearCanvasBacking, onStatusMessage]);
 
   useEffect(() => {
     setMode(config.default_image_mask_mode);
   }, [config.default_image_mask_mode]);
 
   useEffect(() => {
-    setSolidColorHex(rgbaToHex(config.solid_fill_rgba));
-  }, [config.solid_fill_rgba]);
+    setSolidColorHex(configSolidHex);
+  }, [configSolidHex]);
 
   useEffect(() => {
+    mountedRef.current = true;
     void loadActivePreview();
-    const unlistenPromise = listen<number>("kuronuri://image-session-ready", () => {
+    const unlistenReady = listen<number>("kuronuri://image-session-ready", () => {
       void loadActivePreview();
     });
-    return () => {
-      void unlistenPromise.then((fn) => fn());
+    const unlistenHidden = listen<boolean>("kuronuri://window-hidden", () => {
+      releasePreviewImage();
+    });
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "hidden") {
+        releasePreviewImage();
+      } else if (document.visibilityState === "visible") {
+        void loadActivePreview();
+      }
     };
-  }, [loadActivePreview]);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      mountedRef.current = false;
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      void unlistenReady.then((fn) => fn());
+      void unlistenHidden.then((fn) => fn());
+      releasePreviewImage();
+    };
+  }, [loadActivePreview, releasePreviewImage]);
 
   const drawCanvas = useCallback(() => {
     const canvas = canvasRef.current;
@@ -132,34 +206,19 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
     }
   }, [preview, cropRect, rects, ocrSuggestions, dragStart, dragCurrent, mode, solidColorHex, tool]);
 
-  const releasePreviewImage = useCallback(() => {
-    if (loadedImgRef.current) {
-      loadedImgRef.current.onload = null;
-      loadedImgRef.current.src = "";
-      loadedImgRef.current = null;
-    }
-    setPreview(null);
-    setRects([]);
-    setCropRect(null);
-    setOcrSuggestions([]);
-  }, []);
-
-  useEffect(() => {
-    return () => {
-      releasePreviewImage();
-    };
-  }, [releasePreviewImage]);
-
   useEffect(() => {
     if (!preview) {
       if (loadedImgRef.current) {
         loadedImgRef.current.onload = null;
+        loadedImgRef.current.onerror = null;
         loadedImgRef.current.src = "";
         loadedImgRef.current = null;
       }
+      clearCanvasBacking();
       return;
     }
     let cancelled = false;
+    clearCanvasBacking();
     const img = new Image();
     img.onload = () => {
       if (cancelled) {
@@ -169,43 +228,50 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
       loadedImgRef.current = img;
       setImgLoadedTick((n) => n + 1);
     };
+    img.onerror = () => {
+      if (cancelled) {
+        img.src = "";
+        return;
+      }
+      loadedImgRef.current = null;
+      clearCanvasBacking();
+      onStatusMessage("画像プレビューのデコードに失敗しました", true);
+    };
     img.src = preview.png_data_url;
     return () => {
       cancelled = true;
       img.onload = null;
+      img.onerror = null;
       img.src = "";
       if (loadedImgRef.current === img) {
         loadedImgRef.current = null;
       }
     };
-  }, [preview]);
+  }, [preview, clearCanvasBacking, onStatusMessage]);
 
   useEffect(() => {
     drawCanvas();
   }, [drawCanvas, imgLoadedTick]);
 
-  const toCanvasCoords = (e: React.MouseEvent<HTMLCanvasElement>) => {
+  const toCanvasCoordsFromClient = (clientX: number, clientY: number) => {
     const canvas = canvasRef.current;
     if (!canvas) return { x: 0, y: 0 };
     const rect = canvas.getBoundingClientRect();
     const scaleX = canvas.width / Math.max(1, rect.width);
     const scaleY = canvas.height / Math.max(1, rect.height);
     return {
-      x: Math.max(0, Math.min(canvas.width, Math.round((e.clientX - rect.left) * scaleX))),
-      y: Math.max(0, Math.min(canvas.height, Math.round((e.clientY - rect.top) * scaleY))),
+      x: Math.max(0, Math.min(canvas.width, Math.round((clientX - rect.left) * scaleX))),
+      y: Math.max(0, Math.min(canvas.height, Math.round((clientY - rect.top) * scaleY))),
     };
   };
 
   const handleMouseDown = (e: React.MouseEvent<HTMLCanvasElement>) => {
-    if (!preview) return;
-    const pt = toCanvasCoords(e);
+    if (!preview || busy || e.button !== 0) return;
+    const pt = toCanvasCoordsFromClient(e.clientX, e.clientY);
+    dragStartClientRef.current = { x: e.clientX, y: e.clientY };
+    dragCurrentClientRef.current = { x: e.clientX, y: e.clientY };
     setDragStart(pt);
     setDragCurrent(pt);
-  };
-
-  const handleMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
-    if (!dragStart) return;
-    setDragCurrent(toCanvasCoords(e));
   };
 
   const handleMouseUp = () => {
@@ -214,11 +280,18 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
     const y = Math.min(dragStart.y, dragCurrent.y);
     const width = Math.abs(dragCurrent.x - dragStart.x);
     const height = Math.abs(dragCurrent.y - dragStart.y);
+    const sc = dragStartClientRef.current;
+    const cc = dragCurrentClientRef.current;
+    const distCss = sc && cc ? Math.hypot(cc.x - sc.x, cc.y - sc.y) : Math.hypot(width, height);
+    dragStartClientRef.current = null;
+    dragCurrentClientRef.current = null;
     setDragStart(null);
     setDragCurrent(null);
 
-    // クリック扱い：OCR 赤枠候補がクリックされたらマスク領域へ個別採用
-    if (width < 4 || height < 4) {
+    if (busy) return;
+
+    // CSS ピクセル距離ベースのクリック扱い：高DPI/4K環境でも OCR 赤枠候補を正確に採用
+    if (distCss < 5) {
       const hitIdx = ocrSuggestions.findIndex(
         (s) => x >= s.x && x <= s.x + s.width && y >= s.y && y <= s.y + s.height
       );
@@ -234,38 +307,52 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
     }
 
     if (tool === "crop") {
+      if (width < 16 || height < 16) return;
       const baseX = cropRect ? cropRect.x : 0;
       const baseY = cropRect ? cropRect.y : 0;
+      cropVersionRef.current += 1;
       setCropRect({ x: baseX + x, y: baseY + y, width, height });
       setRects([]);
       setOcrSuggestions([]);
       setTool("redact");
-    } else {
+    } else if (width > 0 && height > 0) {
       setRects((prev) => [...prev, { x, y, width, height }]);
     }
+  };
+  handleMouseMoveRef.current = (e: MouseEvent) => {
+    if (!dragStart) return;
+    dragCurrentClientRef.current = { x: e.clientX, y: e.clientY };
+    setDragCurrent(toCanvasCoordsFromClient(e.clientX, e.clientY));
   };
   handleMouseUpRef.current = handleMouseUp;
 
   const isDragging = dragStart !== null;
   useEffect(() => {
     if (!isDragging) return;
+    const onWindowMouseMove = (e: MouseEvent) => handleMouseMoveRef.current(e);
     const onWindowMouseUp = () => handleMouseUpRef.current();
+    window.addEventListener("mousemove", onWindowMouseMove);
     window.addEventListener("mouseup", onWindowMouseUp);
-    return () => window.removeEventListener("mouseup", onWindowMouseUp);
+    return () => {
+      window.removeEventListener("mousemove", onWindowMouseMove);
+      window.removeEventListener("mouseup", onWindowMouseUp);
+    };
   }, [isDragging]);
 
   const handleUndo = useCallback(() => {
+    if (busy) return;
     setRects((prev) => prev.slice(0, -1));
-  }, []);
+  }, [busy]);
 
   const handleDiscard = useCallback(async () => {
+    if (busy) return;
     try {
       await invoke("discard_image_session");
       releasePreviewImage();
     } catch (e) {
       onStatusMessage(String(e), true);
     }
-  }, [onStatusMessage, releasePreviewImage]);
+  }, [busy, onStatusMessage, releasePreviewImage]);
 
   const parseHexRgba = (hex: string): [number, number, number, number] => {
     const clean = hex.replace("#", "");
@@ -287,6 +374,7 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
           mode,
           solid_rgba: parseHexRgba(solidColorHex),
           block_size: config.dummy_mosaic_block_size,
+          expected_generation: preview.generation,
         },
       });
       releasePreviewImage();
@@ -311,21 +399,35 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
 
   const handleRunOcr = async () => {
     if (!preview || busy) return;
+    const targetGen = preview.generation;
+    const targetCropVer = cropVersionRef.current;
     setBusy(true);
     try {
       const list = await invoke<OcrSuggestion[]>("run_local_ocr_suggestions", {
         cropRect,
+        expectedGeneration: targetGen,
       });
+      if (
+        !mountedRef.current ||
+        activeGenerationRef.current !== targetGen ||
+        cropVersionRef.current !== targetCropVer
+      ) {
+        return;
+      }
       setOcrSuggestions(list);
     } catch (e) {
-      onStatusMessage(String(e), true);
+      if (mountedRef.current && activeGenerationRef.current === targetGen) {
+        onStatusMessage(String(e), true);
+      }
     } finally {
-      setBusy(false);
+      if (mountedRef.current) {
+        setBusy(false);
+      }
     }
   };
 
   const handleApplyAllOcr = () => {
-    if (ocrSuggestions.length === 0) return;
+    if (busy || ocrSuggestions.length === 0) return;
     setRects((prev) => [
       ...prev,
       ...ocrSuggestions.map((s) => ({ x: s.x, y: s.y, width: s.width, height: s.height })),
@@ -335,9 +437,12 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (!preview) return;
-      const tag = (e.target as HTMLElement | null)?.tagName;
-      if (tag === "INPUT" || tag === "TEXTAREA") return;
+      if (!preview || busy) return;
+      if (document.querySelector(".modal-backdrop")) return;
+      const targetEl = e.target as HTMLElement | null;
+      if (targetEl?.closest("input, textarea, select, button, a, [contenteditable='true']")) {
+        return;
+      }
       if (e.key === "Enter") {
         e.preventDefault();
         void handleCommit();
@@ -351,7 +456,7 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [preview, handleCommit, handleDiscard, handleUndo]);
+  }, [preview, busy, handleCommit, handleDiscard, handleUndo]);
 
   return (
     <section className="panel">
@@ -373,13 +478,14 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
       ) : (
         <div className="editor-workspace">
           <div className="toolbar">
-            <select value={mode} onChange={(e) => setMode(e.target.value as ImageMaskMode)}>
+            <select disabled={busy} value={mode} onChange={(e) => setMode(e.target.value as ImageMaskMode)}>
               <option value="solid">{t.editorModeSolid}</option>
               <option value="dummy_mosaic">{t.editorModeMosaic}</option>
             </select>
             {mode === "solid" && (
               <input
                 type="color"
+                disabled={busy}
                 value={solidColorHex}
                 onChange={(e) => setSolidColorHex(e.target.value)}
                 aria-label="Fill Color"
@@ -387,12 +493,14 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
             )}
             <button
               className={`btn ${tool === "redact" ? "btn-primary" : "btn-secondary"}`}
+              disabled={busy}
               onClick={() => setTool("redact")}
             >
               {t.editorToolRedact}
             </button>
             <button
               className={`btn ${tool === "crop" ? "btn-primary" : "btn-secondary"}`}
+              disabled={busy}
               onClick={() => setTool("crop")}
             >
               {t.editorToolCrop}
@@ -400,7 +508,9 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
             {cropRect && (
               <button
                 className="btn btn-secondary"
+                disabled={busy}
                 onClick={() => {
+                  cropVersionRef.current += 1;
                   setCropRect(null);
                   setRects([]);
                   setOcrSuggestions([]);
@@ -413,11 +523,11 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
               {t.editorRunOcr}
             </button>
             {ocrSuggestions.length > 0 && (
-              <button className="btn btn-warning" onClick={handleApplyAllOcr}>
+              <button className="btn btn-warning" disabled={busy} onClick={handleApplyAllOcr}>
                 {t.editorApplyAllOcr} ({ocrSuggestions.length})
               </button>
             )}
-            <button className="btn btn-secondary" disabled={rects.length === 0} onClick={handleUndo}>
+            <button className="btn btn-secondary" disabled={busy || rects.length === 0} onClick={handleUndo}>
               {t.editorUndo}
             </button>
             <button className="btn btn-primary" disabled={busy} onClick={() => void handleCommit()}>
@@ -437,7 +547,6 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
               ref={canvasRef}
               className="redactor-canvas"
               onMouseDown={handleMouseDown}
-              onMouseMove={handleMouseMove}
             />
           </div>
         </div>
