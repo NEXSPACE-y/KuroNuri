@@ -687,7 +687,8 @@ fn extract_candidates_linear(
             continue;
         }
 
-        // URI認証情報 `scheme://user:pass@host` チェック
+        // URI認証情報 `scheme://user:pass@host` および URL クエリ/フラグメント機密パラメータチェック
+        let mut matched_uri = false;
         if let Some((cred_start, cred_end)) = find_uri_credentials(trimmed, t_offset) {
             candidates.push(CandidateSpan {
                 start: cred_start,
@@ -695,6 +696,12 @@ fn extract_candidates_linear(
                 label_proximity: 0.6,
                 structured_signal: 1.0,
             });
+            matched_uri = true;
+        }
+        if extract_url_param_assignments(trimmed, t_offset, &mut candidates) {
+            matched_uri = true;
+        }
+        if matched_uri {
             recent_label_state = None;
             continue;
         }
@@ -793,8 +800,6 @@ fn is_token_delimiter(c: char) -> bool {
                 | '。'
                 | ';'
                 | '；'
-                | '?'
-                | '&'
                 | '('
                 | ')'
                 | '（'
@@ -813,10 +818,7 @@ fn is_token_delimiter(c: char) -> bool {
 }
 
 fn is_clause_boundary(c: char) -> bool {
-    matches!(
-        c,
-        ',' | '、' | '。' | ';' | '；' | '\n' | '\r' | '?' | '&'
-    )
+    matches!(c, ',' | '、' | '。' | ';' | '；' | '\n' | '\r')
 }
 
 fn is_personal_info_label(label: &str) -> bool {
@@ -889,6 +891,40 @@ fn find_uri_credentials(token: &str, base_offset: usize) -> Option<(usize, usize
     } else {
         None
     }
+}
+
+fn extract_url_param_assignments(
+    token: &str,
+    base_offset: usize,
+    out: &mut Vec<CandidateSpan>,
+) -> bool {
+    let Some(scheme_pos) = token.find("://") else {
+        return false;
+    };
+    let after_scheme = &token[scheme_pos + 3..];
+    let Some(tail_rel) = after_scheme.find(['?', '#']) else {
+        return false;
+    };
+    let tail = &after_scheme[tail_rel + 1..];
+    let mut found = false;
+    for seg in tail.split(['&', '?', '#']) {
+        let Some((k_raw, v_raw)) = seg.split_once('=') else {
+            continue;
+        };
+        let k = trim_outer_quotes(k_raw.trim());
+        let v = trim_outer_quotes(v_raw.trim());
+        if is_sensitive_label(k) && !v.is_empty() {
+            let v_start = base_offset + (v.as_ptr() as usize - token.as_ptr() as usize);
+            out.push(CandidateSpan {
+                start: v_start,
+                end: v_start + v.len(),
+                label_proximity: 1.0,
+                structured_signal: 0.85,
+            });
+            found = true;
+        }
+    }
+    found
 }
 
 fn is_sensitive_label(s: &str) -> bool {
@@ -1191,6 +1227,44 @@ mod tests {
         assert!(
             !clause_spans.iter().any(|s| &clause_sample[s.start..s.end] == "通常単語"),
             "Label window leaked across clause boundary: {clause_spans:?}"
+        );
+    }
+
+    #[test]
+    fn r16_01_preserves_ampersand_question_passwords_and_uri_credentials_while_detecting_url_params() {
+        let detector = BuiltinAiDetector::new();
+        let cfg = DetectorConfig::default();
+
+        let amp_pw = "パスワード: Ab&zQ9!xL";
+        let amp_spans = detector.detect_spans(amp_pw, &cfg).expect("amp pw");
+        assert!(
+            amp_spans.iter().any(|s| &amp_pw[s.start..s.end] == "Ab&zQ9!xL"),
+            "Ampersand password split: {amp_spans:?}"
+        );
+
+        let q_pw = "password: a?Xy9kLm";
+        let q_spans = detector.detect_spans(q_pw, &cfg).expect("q pw");
+        assert!(
+            q_spans.iter().any(|s| &q_pw[s.start..s.end] == "a?Xy9kLm"),
+            "Question password split: {q_spans:?}"
+        );
+
+        let uri = "postgres://admin:P&ssw0rd!@db.local:5432/prod";
+        let uri_spans = detector.detect_spans(uri, &cfg).expect("uri");
+        assert!(
+            uri_spans.iter().any(|s| &uri[s.start..s.end] == "admin:P&ssw0rd!"),
+            "URI credentials with '&' missed: {uri_spans:?}"
+        );
+
+        let url = "https://example.com/cb?api_key=AbcDef123456&token=XyZ987654321";
+        let url_spans = detector.detect_spans(url, &cfg).expect("url");
+        assert!(
+            url_spans.iter().any(|s| &url[s.start..s.end] == "AbcDef123456"),
+            "URL query api_key missed: {url_spans:?}"
+        );
+        assert!(
+            url_spans.iter().any(|s| &url[s.start..s.end] == "XyZ987654321"),
+            "URL query token missed: {url_spans:?}"
         );
     }
 }
