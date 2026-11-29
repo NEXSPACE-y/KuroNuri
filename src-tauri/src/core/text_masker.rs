@@ -278,6 +278,7 @@ struct RegexBank {
     pem_key: Regex,
     jwt: Regex,
     api_secret: Regex,
+    basic_auth: Regex,
     email: Regex,
     ipv6_candidate: Regex,
     ipv4: Regex,
@@ -298,7 +299,7 @@ fn regex_bank() -> &'static RegexBank {
             .expect("jwt regex"),
         api_secret: Regex::new(
             r"(?x)
-            (?:(?i:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{16,})
+            (?:(?i:Bearer)\s+[A-Za-z0-9._~+/=-]{16,})
             | (?:sk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{16,})
             | (?:gh[pousr]_[A-Za-z0-9]{20,})
             | (?:github_pat_[A-Za-z0-9_]{20,})
@@ -311,6 +312,8 @@ fn regex_bank() -> &'static RegexBank {
             ",
         )
         .expect("api_secret regex"),
+        basic_auth: Regex::new(r"(?i:\bBasic)\s+([A-Za-z0-9+/]{8,}={0,2})")
+            .expect("basic_auth regex"),
         email: Regex::new(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
             .expect("email regex"),
         ipv6_candidate: Regex::new(
@@ -346,6 +349,57 @@ fn luhn_valid(digits: &str) -> bool {
         double = !double;
     }
     sum % 10 == 0
+}
+
+fn valid_basic_auth_b64(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    if bytes.len() < 8 || bytes.len() % 4 != 0 {
+        return false;
+    }
+    let val = |b: u8| -> Option<u32> {
+        match b {
+            b'A'..=b'Z' => Some((b - b'A') as u32),
+            b'a'..=b'z' => Some((b - b'a' + 26) as u32),
+            b'0'..=b'9' => Some((b - b'0' + 52) as u32),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let mut decoded = Zeroizing::new(Vec::with_capacity((bytes.len() / 4) * 3));
+    for (ci, chunk) in bytes.chunks_exact(4).enumerate() {
+        let is_last = ci + 1 == bytes.len() / 4;
+        let pad = if is_last && chunk[2] == b'=' && chunk[3] == b'=' {
+            2
+        } else if is_last && chunk[3] == b'=' {
+            1
+        } else {
+            0
+        };
+        if chunk.contains(&b'=') && pad == 0 {
+            return false;
+        }
+        let (Some(a), Some(b)) = (val(chunk[0]), val(chunk[1])) else {
+            return false;
+        };
+        let c = if pad == 2 { 0 } else { match val(chunk[2]) { Some(v) => v, None => return false } };
+        let d = if pad >= 1 { 0 } else { match val(chunk[3]) { Some(v) => v, None => return false } };
+        let n = (a << 18) | (b << 12) | (c << 6) | d;
+        decoded.push((n >> 16) as u8);
+        if pad < 2 {
+            decoded.push(((n >> 8) & 0xFF) as u8);
+        }
+        if pad == 0 {
+            decoded.push((n & 0xFF) as u8);
+        }
+    }
+    let Ok(text) = std::str::from_utf8(&decoded) else {
+        return false;
+    };
+    let Some((user, pass)) = text.split_once(':') else {
+        return false;
+    };
+    !user.is_empty() && !pass.is_empty()
 }
 
 fn valid_phone(candidate: &str) -> bool {
@@ -437,6 +491,19 @@ pub fn detect_regex_spans(normalized_text: &str) -> Vec<DetectedSpan> {
                 end: m.end(),
                 category: "regex_api_secret",
             });
+        }
+    }
+    for caps in bank.basic_auth.captures_iter(normalized_text) {
+        if let (Some(full), Some(b64)) = (caps.get(0), caps.get(1)) {
+            if is_ascii_alnum_boundary(normalized_text, full.start(), full.end())
+                && valid_basic_auth_b64(b64.as_str())
+            {
+                spans.push(DetectedSpan {
+                    start: full.start(),
+                    end: full.end(),
+                    category: "regex_api_secret",
+                });
+            }
         }
     }
     for m in bank.email.find_iter(normalized_text) {
@@ -876,5 +943,21 @@ mod tests {
         assert!(!res_real.masked_text.contains("+81-90-1234-5678"), "{}", res_real.masked_text);
         assert!(!res_real.masked_text.contains("1234"), "{}", res_real.masked_text);
         assert!(!res_real.masked_text.contains("5678"), "{}", res_real.masked_text);
+    }
+
+    #[test]
+    fn r16_18_catches_short_basic_auth_without_english_false_positives() {
+        let dict = EncryptedDictionary::new();
+        let mut vault = UnmaskVault::new(600);
+        let cfg = DetectorConfig::default();
+
+        let creds = "Authorization: Basic dXNlcjpwYXNz / Basic cm9vdDoxMjM0";
+        let res_creds = mask_text(creds, &dict, &cfg, &mut vault).expect("r16_18 creds");
+        assert!(!res_creds.masked_text.contains("dXNlcjpwYXNz"), "{}", res_creds.masked_text);
+        assert!(!res_creds.masked_text.contains("cm9vdDoxMjM0"), "{}", res_creds.masked_text);
+
+        let prose = "Basic authentication and Basic configuration";
+        let res_prose = mask_text(prose, &dict, &cfg, &mut vault).expect("r16_18 prose");
+        assert_eq!(res_prose.masked_count, 0, "False positive: {}", res_prose.masked_text);
     }
 }
