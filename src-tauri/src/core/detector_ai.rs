@@ -681,7 +681,7 @@ fn extract_candidates_linear(
         }
 
         // 無空白の日本語助詞連結（例: "パスワードはSecret123", "暗証番号は9876"）の抽出 (#21)
-        if let Some((rhs_start, rhs_end, personal)) =
+        if let Some((rhs_start, rhs_end, personal, had_polite_suffix)) =
             split_japanese_particle_assignment(trimmed, t_offset)
         {
             candidates.push(CandidateSpan {
@@ -691,7 +691,7 @@ fn extract_candidates_linear(
                 structured_signal: 0.75,
                 is_personal_info: personal,
             });
-            if personal {
+            if personal && !had_polite_suffix {
                 recent_label_state = Some((t_end.saturating_add(16), true, 1));
             } else {
                 recent_label_state = None;
@@ -865,7 +865,7 @@ fn is_personal_info_label(label: &str) -> bool {
 fn split_japanese_particle_assignment(
     token: &str,
     base_offset: usize,
-) -> Option<(usize, usize, bool)> {
+) -> Option<(usize, usize, bool, bool)> {
     for pat in ["は", "を"] {
         if let Some((lhs, rhs_raw)) = token.split_once(pat) {
             let clean_lhs = trim_outer_quotes(
@@ -879,6 +879,7 @@ fn split_japanese_particle_assignment(
                     .or_else(|| unquoted.strip_suffix("です"))
                     .or_else(|| unquoted.strip_suffix("ます"))
                     .unwrap_or(unquoted);
+                let had_polite_suffix = stripped.len() < unquoted.len();
                 let clean_rhs = trim_outer_quotes(stripped);
                 let allow_non_ascii = is_personal_info_label(clean_lhs);
                 let valid_rhs = if allow_non_ascii {
@@ -891,7 +892,7 @@ fn split_japanese_particle_assignment(
                 if valid_rhs {
                     let start = base_offset + (clean_rhs.as_ptr() as usize - token.as_ptr() as usize);
                     let end = start + clean_rhs.len();
-                    return Some((start, end, allow_non_ascii));
+                    return Some((start, end, allow_non_ascii, had_polite_suffix));
                 }
             }
         }
@@ -1443,5 +1444,27 @@ mod tests {
             sp_safe.is_empty(),
             "False positive on spin/Chopin: {sp_safe:?}"
         );
+    }
+
+    #[test]
+    fn r16_12_polite_suffix_closes_personal_info_followup_window() {
+        let detector = BuiltinAiDetector::new();
+        let cfg = DetectorConfig::default();
+
+        let sentence = "氏名は山田です 担当";
+        let sp = detector.detect_spans(sentence, &cfg).expect("polite suffix");
+        assert!(
+            sp.iter().any(|s| &sentence[s.start..s.end] == "山田"),
+            "Surname missed: {sp:?}"
+        );
+        assert!(
+            !sp.iter().any(|s| &sentence[s.start..s.end] == "担当"),
+            "Follow-up window stayed open after polite suffix: {sp:?}"
+        );
+
+        let full = "氏名は山田 太郎";
+        let sp2 = detector.detect_spans(full, &cfg).expect("full name");
+        assert!(sp2.iter().any(|s| &full[s.start..s.end] == "山田"));
+        assert!(sp2.iter().any(|s| &full[s.start..s.end] == "太郎"));
     }
 }
