@@ -4,36 +4,88 @@
 **KuroNuri** は、生成 AI やチャットツール・SNS へテキストやスクリーンショットを貼り付ける直前に、**完全ローカル・通信ゼロ・不可逆（復元不能）** で機密情報を破壊・無害化する Windows 常駐セキュリティユーティリティです。
 
 ### コア原則
-1. **完全オフライン・通信ゼロ**：外部ネットワーク通信・テレメトリ・自動アップデート通信を行わず、ネットワーク通信系クレートおよび外部 LLM ランタイムを一切使用しません。
-2. **不可逆な破壊的マスキング**：ぼかし（Blur）や透過オーバーレイ、元ピクセル依存モザイクを禁止し、生 RGBA ピクセルを直接破壊・上書きしたうえでメタデータおよび余剰データを剥離再エンコードします。
-3. **非言語・自己構築の判定エンジン**：LLM や外部学習済みウェイトを使用せず、バイナリ内蔵の純 Rust 決定論的エンジン（Isolation Forest ＋ 小規模 MLP ＋ 構造ヒューリスティック）により、正規表現・DPAPI 暗号化辞書と OR 統合された加点専用検知を行います。
-4. **要塞化コア＆ゼロリーク**：RAM 常時暗号化 Vault（`CryptProtectMemory` + `VirtualLock` + `zeroize`）、`WDA_EXCLUDEFROMCAPTURE`、プロセス要塞化、物理入力検証（`LLKHF_INJECTED` 拒否）を備えます。
-5. **CPU リソース上限制御**：ビルド時（`.cargo/config.toml` の `jobs = 4`）および実機稼働時ともに論理コア数の 80% 以下（6コア機で最大4コア）を上限として動作します。
+1. **完全オフライン・通信ゼロ**：外部ネットワーク通信・テレメトリ・自動アップデート通信を行わず、Windows ビルド対象にネットワーク通信クレートおよび外部 LLM ランタイムを一切含みません。
+2. **不可逆な破壊的マスキング**：ぼかし（Blur）や透過オーバーレイ、元ピクセル依存モザイクを禁止し、生 RGBA ピクセルを直接破壊・上書きしたうえでメタデータ（EXIF / `tEXt` / `zTXt` / `iTXt` / `iCCP`）および余剰末尾データを完全剥離して再エンコードします。
+3. **非言語・自己構築の判定エンジン**：LLM や外部学習済みウェイトを使用せず、バイナリ内蔵の純 Rust 決定論的エンジン（Isolation Forest ＋ 小規模 MLP ＋ 構造ヒューリスティック）により、正規表現・DPAPI 暗号化辞書と OR 統合された加点専用検知（線形時間 $O(n)$・タイムアウト時フェイルクローズ）を行います。
+4. **要塞化コア＆ゼロリーク**：RAM 常時暗号化 Vault（`CryptProtectMemory` + `VirtualLock` + `zeroize` + TTL）、`WDA_EXCLUDEFROMCAPTURE`、プロセス要塞化（`SetProcessMitigationPolicy` + DACL 強化）、物理入力検証（`LLKHF_INJECTED` / `LLMHF_INJECTED` 拒否）を備えます。
+5. **CPU リソース上限制御**：ビルド時（`.cargo/config.toml` の `jobs = 4`）および実機稼働時（`SetProcessAffinityMask`）ともに論理コア数の 80% 以下（6コア機で最大4コア = 66.7%）を上限として動作します。
 
 ---
 
-## 進捗状況（Phase 0〜Phase 5）
+## 進捗状況（Phase 0〜Phase 5 全完了）
 
-| Phase | 内容 | 状態 | 主な成果物・検証 |
+| Phase | 内容 | 状態 | 主な成果物・実測検証 |
 | :--- | :--- | :--- | :--- |
 | **Phase 0** | リポジトリ初期化・Tauri v2 基盤・CPU制限制御 | 完了 | `.cargo/config.toml`, `src-tauri/Cargo.toml`, `config.rs`, React/TS 基盤（`config` 単体テスト 2件 PASS） |
-| **Phase 1** | テキスト＆非言語判定AIコア | 完了 | `detector_ai.rs`, `text_masker.rs`, `encrypted_dict.rs`, `unmask_vault.rs`（`cargo test` 8件 PASS：T-04 / T-05 / T-06 含む） |
-| **Phase 2** | 画像破壊コア | 完了 | `image_redactor.rs`（`cargo test` 11件 PASS：T-01 / T-02 / T-03 含む） |
-| **Phase 3** | OS要塞化＆クリップボード基盤 | 完了 | `hardening.rs`, `clipboard.rs`, `hotkey.rs`, `capture.rs`, `tray.rs`（`cargo test` 15件 PASS：T-07 含む） |
-| **Phase 4** | Tauri v2 UI結合＆ローカルOCR | 完了 | `ocr_detector.rs`, `lib.rs` 統合, React UI 一式（`npm run build` 成功・`cargo test` 16件 PASS） |
-| **Phase 5** | 最終監査＆リリースビルド | 未着手 | `security_audit.rs`（T-08）, リリースバイナリ検証 |
+| **Phase 1** | テキスト＆非言語判定AIコア | 完了 | `detector_ai.rs`, `text_masker.rs`, `encrypted_dict.rs`, `unmask_vault.rs`（T-04 / T-05 / T-06 PASS） |
+| **Phase 2** | 画像破壊コア | 完了 | `image_redactor.rs`（T-01 / T-02 / T-03 PASS） |
+| **Phase 3** | OS要塞化＆クリップボード基盤 | 完了 | `hardening.rs`, `clipboard.rs`, `hotkey.rs`, `capture.rs`, `tray.rs`（T-07 PASS） |
+| **Phase 4** | Tauri v2 UI結合＆ローカルOCR | 完了 | `ocr_detector.rs`, `lib.rs` 統合, React UI 一式（`npm.cmd run build` 成功） |
+| **Phase 5** | 最終監査＆リリースビルド | 完了 | `tests/security_audit.rs`（T-08 PASS）、計17件全PASS、単一リリースバイナリ実機起動確認済み |
 
 ---
 
-## ビルド・テスト手順（CPU 80% 上限遵守）
+## 検収テスト実測結果（T-01〜T-08）
+
+`cargo test --manifest-path src-tauri\Cargo.toml -- --nocapture` 実行結果：**17 passed / 0 failed / 0 ignored**（ライブラリ単体 16件 ＋ 統合監査 1件）
+
+| テストID | 対象 | 検証内容と実測結果 |
+| :--- | :--- | :--- |
+| **T-01** | `image_redactor` | 純赤画像 `(10,10)-(50,50)` のベタ塗り→PNG再エンコード→デコード後、矩形内 `(0,0,0,255)`・矩形外 `(255,0,0,255)` 全ピクセル一致（PASS） |
+| **T-02** | `image_redactor` | 純赤・純青の2画像へ同一シードで破壊的ダミーモザイク適用後、対象領域ピクセルが 1ビット差異なく完全一致（PASS） |
+| **T-03** | `image_redactor` | `tEXt("SECRET_META")`・`eXIf`・`IEND` 後の余剰末尾データ入りPNG処理後、出力バイナリに不要チャンク・余剰データが 0バイト残存（PASS） |
+| **T-04** | `text_masker` | 全角電話番号・ゼロ幅文字混入メール・`sk-...`・DPAPI暗号化辞書語・文脈機密を処理し、元文字列残存ゼロ・`[KN:xxxxxx]` 置換・同一語同一トークン（PASS） |
+| **T-05** | `detector_ai` / `text_masker` | AI検知0件でも正規表現・辞書検知が解除されず、超長文・タイムアウト・上限超過入力で安全にフェイルクローズ（PASS） |
+| **T-06** | `unmask_vault` | `CryptProtectMemory` 暗号化格納・復元・TTL超過／手動クリア後の復元不能とゼロクリア完了を確認（PASS） |
+| **T-07** | `hardening` / `clipboard` | `LLKHF_INJECTED` / `LLMHF_INJECTED` 偽装入力拒否、および `ClipboardLoopGuard` による自アプリ書き込みループ遮断（PASS） |
+| **T-08** | `security_audit` | `Cargo.toml` および `cargo metadata --locked --filter-platform x86_64-pc-windows-msvc` による Windows 依存グラフ内の禁止クレート 0件、`TODO`/`FIXME`/`unimplemented!`/`todo!` 0件、TS側 Webストレージ参照 0件、Vault ディスク書き出し API 0件、DevTools 無効化＆CSP `connect-src 'none'` 確認（PASS） |
+
+> **注記（T-08 依存ロックについて）**: `tauri v2.13.0` 本体の `Cargo.toml` が Android/iOS 専用ターゲット条件付き依存として `reqwest` を定義しているため、`Cargo.lock` には非Windowsターゲット用の `reqwest` / `hyper` エントリが記録されますが、`cargo tree -i reqwest` および `cargo metadata --filter-platform x86_64-pc-windows-msvc` で Windows ビルド依存グラフには 1件も含まれないことを機械的に検証済みです。
+
+---
+
+## モジュール構成
+
+```text
+src-tauri/src/
+├── core/
+│   ├── detector_ai.rs      # 非言語・自己構築判定エンジン（IsolationForest + SmallMlp + O(n) 特徴抽出）
+│   ├── text_masker.rs      # NFKC正規化・正規表現・辞書・AIのOR統合＆[KN:xxxxxx]置換
+│   ├── unmask_vault.rs     # RAM常時暗号化Vault（CryptProtectMemory・VirtualLock・zeroize・TTL）
+│   ├── image_redactor.rs   # 生RGBA破壊・ダミーモザイク・メタデータ剥離クリーンPNG/DIB再エンコード
+│   └── ocr_detector.rs     # Windows.Media.Ocr ローカルOCR座標抽出（提案専用）
+├── os/
+│   ├── hardening.rs        # CPU 80%アフィニティ制御・Mitigation・DACL・WDA・LLKHF_INJECTED検証
+│   ├── clipboard.rs        # AddClipboardFormatListener・無限ループ防止・履歴/クラウド同期遮断
+│   ├── hotkey.rs           # グローバルホットキー登録・イベントディスパッチ
+│   ├── capture.rs          # 自前画面キャプチャ（DXGI Desktop Duplication優先＋GDIフォールバック）
+│   └── tray.rs             # タスクトレイ常駐・JP/EN連動メニュー制御
+├── storage/
+│   └── encrypted_dict.rs   # DPAPI（CryptProtectData）によるカスタム辞書暗号化保存
+├── config.rs               # config.toml の読み書き・バリデーション
+├── lib.rs                  # 全モジュール統合・Tauri IPCコマンド・終了時Vaultゼロクリア
+└── main.rs                 # エントリーポイント
+```
+
+---
+
+## ビルド・テスト・起動手順（CPU 80% 上限遵守）
 
 ```powershell
-# フロントエンド依存関係導入・ビルド
+# フロントエンド依存関係導入・本番ビルド
 $env:UV_THREADPOOL_SIZE = "4"
 npm.cmd install
 npm.cmd run build
 
-# Rust テスト実行（.cargo/config.toml にて jobs = 4 固定）
+# 全自動テスト実行（T-01〜T-08 / .cargo/config.toml にて jobs = 4 固定）
 $env:CARGO_BUILD_JOBS = "4"
-cargo test --manifest-path src-tauri\Cargo.toml
+cargo test --manifest-path src-tauri\Cargo.toml -- --nocapture
+
+# 単一リリースバイナリのビルド
+$env:CARGO_BUILD_JOBS = "4"
+$env:UV_THREADPOOL_SIZE = "4"
+npx.cmd tauri build --no-bundle
 ```
+
+* 生成バイナリ実測：`src-tauri\target\release\kuronuri.exe`（`6,735,360 bytes`）
+* 実機起動確認：起動後 10秒間の生存確認（`HasExited = False`）およびプロセスアフィニティ `15`（`0x0F`：6コア中4コア = 66.7%）を確認済み。
