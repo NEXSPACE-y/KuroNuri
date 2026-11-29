@@ -555,12 +555,12 @@ fn validate_clipboard_text_size(size: usize) -> Result<(), String> {
     Ok(())
 }
 
-/// クリップボードから生テキストを読み取る（オープン後にフォーマット確認して TOCTOU を排除）
+/// クリップボードから生テキストを読み取る（オープン後にフォーマット確認して TOCTOU を排除、ロック即時解放）
 pub fn read_clipboard_text() -> Result<Zeroizing<String>, String> {
     #[cfg(windows)]
     unsafe {
         open_clipboard_with_retry()?;
-        let res = (|| -> Result<Zeroizing<String>, String> {
+        let raw_copy = (|| -> Result<Zeroizing<Vec<u16>>, String> {
             if IsClipboardFormatAvailable(CF_UNICODETEXT_FMT).is_err() {
                 return Err("クリップボードにテキストデータがありません".to_string());
             }
@@ -578,10 +578,11 @@ pub fn read_clipboard_text() -> Result<Zeroizing<String>, String> {
                 std::slice::from_raw_parts(ptr as *const u16, u16_len).to_vec(),
             );
             let _ = GlobalUnlock(hmem);
-            Ok(decode_utf16_zeroizing(&utf16_copy))
+            Ok(utf16_copy)
         })();
         let _ = CloseClipboard();
-        res
+        let utf16_copy = raw_copy?;
+        Ok(decode_utf16_zeroizing(&utf16_copy))
     }
     #[cfg(not(windows))]
     {
@@ -589,12 +590,12 @@ pub fn read_clipboard_text() -> Result<Zeroizing<String>, String> {
     }
 }
 
-/// クリップボードから画像（PNG 優先、無ければ CF_DIB）を読み取る
+/// クリップボードから画像（PNG 優先、無ければ CF_DIB）を読み取る（バッファコピー直後にロック解放）
 pub fn read_clipboard_image() -> Result<RawRgbaImage, String> {
     #[cfg(windows)]
     unsafe {
         open_clipboard_with_retry()?;
-        let res = (|| -> Result<RawRgbaImage, String> {
+        let raw_copy = (|| -> Result<(Zeroizing<Vec<u8>>, bool), String> {
             let png_fmt = RegisterClipboardFormatW(w!("PNG"));
             let has_png = png_fmt != 0 && IsClipboardFormatAvailable(png_fmt).is_ok();
             let has_dib = IsClipboardFormatAvailable(CF_DIB_FMT).is_ok();
@@ -624,15 +625,15 @@ pub fn read_clipboard_image() -> Result<RawRgbaImage, String> {
             }
             let bytes = Zeroizing::new(std::slice::from_raw_parts(ptr as *const u8, size).to_vec());
             let _ = GlobalUnlock(hmem);
-
-            if is_png {
-                RawRgbaImage::decode_from_encoded(&bytes)
-            } else {
-                RawRgbaImage::decode_from_dib(&bytes)
-            }
+            Ok((bytes, is_png))
         })();
         let _ = CloseClipboard();
-        res
+        let (bytes, is_png) = raw_copy?;
+        if is_png {
+            RawRgbaImage::decode_from_encoded(&bytes)
+        } else {
+            RawRgbaImage::decode_from_dib(&bytes)
+        }
     }
     #[cfg(not(windows))]
     {
