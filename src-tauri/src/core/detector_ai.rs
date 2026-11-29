@@ -654,6 +654,7 @@ fn extract_candidates_linear(
         let token = &text[span_start..span_end];
         let trimmed = trim_outer_quotes(token);
         if trimmed.is_empty() {
+            recent_label_state = None;
             continue;
         }
         let t_offset = trimmed.as_ptr() as usize - text.as_ptr() as usize;
@@ -1402,6 +1403,19 @@ mod tests {
         assert!(
             sp2.iter().any(|s| &frag[s.start..s.end] == "AbcDef12345"),
             "URL fragment access_token missed: {sp2:?}"
+        );
+    }
+
+    #[test]
+    fn r16_19_empty_quoted_value_clears_label_window() {
+        let detector = BuiltinAiDetector::new();
+        let cfg = DetectorConfig::default();
+
+        let text = r#"password: "" normalword"#;
+        let spans = detector.detect_spans(text, &cfg).expect("empty quote case");
+        assert!(
+            !spans.iter().any(|s| &text[s.start..s.end] == "normalword"),
+            "Empty quoted value should clear label window and not flag normalword: {spans:?}"
         );
     }
 }
