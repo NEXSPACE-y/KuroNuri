@@ -35,6 +35,7 @@ export interface UiMessages {
   securePlaceholder: string;
   secureRunMask: string;
   secureRunAndCopy: string;
+  secureClearInputBtn: string;
   secureOutputLabel: string;
   secureMaskedCount: string;
   // Unmask Viewer
@@ -122,6 +123,7 @@ const JP: UiMessages = {
   securePlaceholder: "AIやチャットへ送りたい機密含むテキストを直接入力してください...",
   secureRunMask: "マスク生成のみ",
   secureRunAndCopy: "マスク生成して安全コピー",
+  secureClearInputBtn: "入力・結果を即時消去",
   secureOutputLabel: "マスキング済みテキスト（貼り付け可能）",
   secureMaskedCount: "置換件数",
   unmaskTitle: "要塞化アンマスク専用ビューア",
@@ -210,6 +212,7 @@ const EN: UiMessages = {
   securePlaceholder: "Enter raw text containing secrets directly here...",
   secureRunMask: "Mask Only",
   secureRunAndCopy: "Mask & Safe Copy",
+  secureClearInputBtn: "Clear Input Now",
   secureOutputLabel: "Masked Output ([KN:xxxxxx])",
   secureMaskedCount: "Masked Count",
   unmaskTitle: "Fortified Unmask Viewer",

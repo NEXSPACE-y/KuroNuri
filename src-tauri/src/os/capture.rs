@@ -103,16 +103,20 @@ pub fn capture_virtual_desktop() -> Result<CapturedScreen, String> {
         };
 
         // 1. DXGI Desktop Duplication（全アダプタ・全出力走査）を優先試行
-        if let Ok(image) = capture_via_dxgi(bounds) {
-            return Ok(CapturedScreen {
-                bounds,
-                image,
-                backend: CaptureBackend::DxgiDesktopDuplication,
-            });
-        }
+        let dxgi_err = match capture_via_dxgi(bounds) {
+            Ok(image) => {
+                return Ok(CapturedScreen {
+                    bounds,
+                    image,
+                    backend: CaptureBackend::DxgiDesktopDuplication,
+                });
+            }
+            Err(e) => e,
+        };
 
         // 2. フォールバック：GDI 仮想デスクトップ直接キャプチャ
-        let image = capture_via_gdi(bounds)?;
+        let image = capture_via_gdi(bounds)
+            .map_err(|gdi_err| format!("画面キャプチャ失敗 [DXGI: {dxgi_err}] [GDI: {gdi_err}]"))?;
         Ok(CapturedScreen {
             bounds,
             image,
@@ -152,14 +156,16 @@ fn capture_via_dxgi(bounds: VirtualScreenRect) -> Result<RawRgbaImage, String> {
         let mut canvas = Zeroizing::new(vec![0u8; total_bytes]);
         let mut expected_outputs = 0usize;
         let mut captured_outputs = 0usize;
+        let mut dxgi_errors: Vec<String> = Vec::new();
 
         let mut adapter_idx = 0u32;
         while let Ok(adapter) = factory.EnumAdapters1(adapter_idx) {
+            let current_adapter = adapter_idx;
             adapter_idx += 1;
 
             let mut device: Option<ID3D11Device> = None;
             let mut context: Option<ID3D11DeviceContext> = None;
-            if D3D11CreateDevice(
+            if let Err(e) = D3D11CreateDevice(
                 &adapter,
                 D3D_DRIVER_TYPE_UNKNOWN,
                 None,
@@ -169,33 +175,55 @@ fn capture_via_dxgi(bounds: VirtualScreenRect) -> Result<RawRgbaImage, String> {
                 Some(&mut device),
                 None,
                 Some(&mut context),
-            )
-            .is_err()
-            {
+            ) {
+                dxgi_errors.push(format!("adapter#{current_adapter} D3D11CreateDevice 失敗: {e}"));
                 continue;
             }
             let (Some(device), Some(context)) = (device, context) else {
+                dxgi_errors.push(format!(
+                    "adapter#{current_adapter} D3D11 デバイスまたはコンテキストが空です"
+                ));
                 continue;
             };
 
             let mut output_idx = 0u32;
             while let Ok(output) = adapter.EnumOutputs(output_idx) {
+                let current_output = output_idx;
                 output_idx += 1;
-                let Ok(desc) = output.GetDesc() else {
-                    continue;
+                let desc = match output.GetDesc() {
+                    Ok(d) => d,
+                    Err(e) => {
+                        dxgi_errors.push(format!(
+                            "adapter#{current_adapter}/output#{current_output} GetDesc 失敗: {e}"
+                        ));
+                        continue;
+                    }
                 };
                 if !desc.AttachedToDesktop.as_bool() {
                     continue;
                 }
                 expected_outputs += 1;
-                let Ok(output1) = output.cast::<IDXGIOutput1>() else {
-                    continue;
+                let output1 = match output.cast::<IDXGIOutput1>() {
+                    Ok(o) => o,
+                    Err(e) => {
+                        dxgi_errors.push(format!(
+                            "adapter#{current_adapter}/output#{current_output} IDXGIOutput1 キャスト失敗: {e}"
+                        ));
+                        continue;
+                    }
                 };
-                let Ok(dupl) = output1.DuplicateOutput(&device) else {
-                    continue;
+                let dupl = match output1.DuplicateOutput(&device) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        dxgi_errors.push(format!(
+                            "adapter#{current_adapter}/output#{current_output} DuplicateOutput 失敗: {e}"
+                        ));
+                        continue;
+                    }
                 };
 
                 let mut acquired_resource: Option<IDXGIResource> = None;
+                let mut frame_err: Option<String> = None;
                 for _ in 0..3 {
                     let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
                     let mut resource: Option<IDXGIResource> = None;
@@ -212,10 +240,20 @@ fn capture_via_dxgi(bounds: VirtualScreenRect) -> Result<RawRgbaImage, String> {
                         Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
                             continue;
                         }
-                        Err(_) => break,
+                        Err(e) => {
+                            frame_err = Some(format!(
+                                "adapter#{current_adapter}/output#{current_output} AcquireNextFrame 失敗: {e}"
+                            ));
+                            break;
+                        }
                     }
                 }
                 let Some(res) = acquired_resource else {
+                    dxgi_errors.push(frame_err.unwrap_or_else(|| {
+                        format!(
+                            "adapter#{current_adapter}/output#{current_output} フレーム未取得(タイムアウト/空フレーム)"
+                        )
+                    }));
                     continue;
                 };
 
@@ -280,15 +318,23 @@ fn capture_via_dxgi(bounds: VirtualScreenRect) -> Result<RawRgbaImage, String> {
                 })();
 
                 let _ = dupl.ReleaseFrame();
-                if copy_res.is_ok() {
-                    captured_outputs += 1;
+                match copy_res {
+                    Ok(()) => captured_outputs += 1,
+                    Err(e) => dxgi_errors.push(format!(
+                        "adapter#{current_adapter}/output#{current_output} テクスチャコピー失敗: {e}"
+                    )),
                 }
             }
         }
 
         if expected_outputs == 0 || captured_outputs < expected_outputs {
+            let detail = if dxgi_errors.is_empty() {
+                "詳細情報なし".to_string()
+            } else {
+                dxgi_errors.join("; ")
+            };
             return Err(format!(
-                "DXGI Desktop Duplication で全モニターフレームを取得できませんでした ({captured_outputs}/{expected_outputs})。GDI へフォールバックします"
+                "DXGI Desktop Duplication で全モニターフレームを取得できませんでした ({captured_outputs}/{expected_outputs}): {detail}"
             ));
         }
         RawRgbaImage::from_rgba(bounds.width, bounds.height, std::mem::take(&mut *canvas))
@@ -374,6 +420,63 @@ fn capture_via_gdi(bounds: VirtualScreenRect) -> Result<RawRgbaImage, String> {
         let _ = DeleteDC(mem_dc);
         let _ = ReleaseDC(HWND::default(), screen_dc);
         result
+    }
+}
+
+/// D3D11 デバイス作成のみを単独検証し、要塞化（署名ポリシー/ACG）下での GPU ドライバ読込可否を切り分ける
+pub fn probe_d3d11_device_creation() -> Result<usize, String> {
+    #[cfg(windows)]
+    unsafe {
+        let factory: IDXGIFactory1 = CreateDXGIFactory1()
+            .map_err(|e| format!("CreateDXGIFactory1 失敗: {e}"))?;
+
+        let mut ok_count = 0usize;
+        let mut errors: Vec<String> = Vec::new();
+        let mut adapter_idx = 0u32;
+
+        while let Ok(adapter) = factory.EnumAdapters1(adapter_idx) {
+            let current_adapter = adapter_idx;
+            adapter_idx += 1;
+
+            let mut device: Option<ID3D11Device> = None;
+            let mut context: Option<ID3D11DeviceContext> = None;
+            match D3D11CreateDevice(
+                &adapter,
+                D3D_DRIVER_TYPE_UNKNOWN,
+                None,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                Some(&[D3D_FEATURE_LEVEL_11_0]),
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            ) {
+                Ok(()) if device.is_some() && context.is_some() => {
+                    ok_count += 1;
+                }
+                Ok(()) => {
+                    errors.push(format!(
+                        "adapter#{current_adapter} D3D11CreateDevice は成功しましたが device/context が空です"
+                    ));
+                }
+                Err(e) => {
+                    errors.push(format!("adapter#{current_adapter} D3D11CreateDevice 失敗: {e}"));
+                }
+            }
+        }
+
+        if ok_count >= 1 {
+            Ok(ok_count)
+        } else if errors.is_empty() {
+            Err("DXGI アダプタが 1 件も列挙されませんでした".to_string())
+        } else {
+            Err(errors.join("; "))
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        Err("D3D11 は Windows 環境でのみ利用可能です".to_string())
     }
 }
 

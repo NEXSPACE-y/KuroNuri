@@ -36,10 +36,12 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
   const [ocrSuggestions, setOcrSuggestions] = useState<OcrSuggestion[]>([]);
   const [dragStart, setDragStart] = useState<{ x: number; y: number } | null>(null);
   const [dragCurrent, setDragCurrent] = useState<{ x: number; y: number } | null>(null);
+  const [imgLoadedTick, setImgLoadedTick] = useState(0);
   const [busy, setBusy] = useState(false);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const loadedImgRef = useRef<HTMLImageElement | null>(null);
+  const handleMouseUpRef = useRef<() => void>(() => {});
 
   const loadActivePreview = useCallback(async () => {
     try {
@@ -165,7 +167,7 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
         return;
       }
       loadedImgRef.current = img;
-      drawCanvas();
+      setImgLoadedTick((n) => n + 1);
     };
     img.src = preview.png_data_url;
     return () => {
@@ -176,11 +178,11 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
         loadedImgRef.current = null;
       }
     };
-  }, [preview, drawCanvas]);
+  }, [preview]);
 
   useEffect(() => {
     drawCanvas();
-  }, [drawCanvas]);
+  }, [drawCanvas, imgLoadedTick]);
 
   const toCanvasCoords = (e: React.MouseEvent<HTMLCanvasElement>) => {
     const canvas = canvasRef.current;
@@ -242,6 +244,15 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
       setRects((prev) => [...prev, { x, y, width, height }]);
     }
   };
+  handleMouseUpRef.current = handleMouseUp;
+
+  const isDragging = dragStart !== null;
+  useEffect(() => {
+    if (!isDragging) return;
+    const onWindowMouseUp = () => handleMouseUpRef.current();
+    window.addEventListener("mouseup", onWindowMouseUp);
+    return () => window.removeEventListener("mouseup", onWindowMouseUp);
+  }, [isDragging]);
 
   const handleUndo = useCallback(() => {
     setRects((prev) => prev.slice(0, -1));
@@ -427,7 +438,6 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
               className="redactor-canvas"
               onMouseDown={handleMouseDown}
               onMouseMove={handleMouseMove}
-              onMouseUp={handleMouseUp}
             />
           </div>
         </div>
