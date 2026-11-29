@@ -618,10 +618,15 @@ fn extract_candidates_linear(
             continue;
         }
 
-        // 非区切り連続スパンを最後まで進める
+        // 非区切り連続スパンを最後まで進める（内側ループもタイムアウト監視）
         let span_start = i;
         let mut span_end = i + ch.len_utf8();
+        let mut inner_steps = 0usize;
         while span_end < len {
+            inner_steps += 1;
+            if inner_steps & 1023 == 0 {
+                check_timeout(start_time, timeout)?;
+            }
             let next_ch = text[span_end..].chars().next().unwrap();
             if is_token_delimiter(next_ch) {
                 break;
@@ -671,6 +676,14 @@ fn extract_candidates_linear(
             continue;
         }
 
+        // ラベル直後の単独区切り記号トークン (`:`, `：`, `=`) は近接窓を維持・延長する
+        if recent_label_until.is_some_and(|until| span_start <= until)
+            && trimmed.chars().all(|c| matches!(c, ':' | '：' | '='))
+        {
+            recent_label_until = Some(t_end + 8);
+            continue;
+        }
+
         let in_label_window = recent_label_until.is_some_and(|until| span_start <= until);
         recent_label_until = None;
         if in_label_window && trimmed.chars().count() >= 3 {
@@ -687,14 +700,40 @@ fn extract_candidates_linear(
             continue;
         }
 
-        // ラベル近傍でない通常トークンも、十分長いかランダム性候補なら数値判定へ渡す
-        if trimmed.len() >= 12 {
-            candidates.push(CandidateSpan {
-                start: t_offset,
-                end: t_end,
-                label_proximity: 0.0,
-                structured_signal: if trimmed.contains("://") { 0.4 } else { 0.0 },
-            });
+        // ラベル近傍でない通常トークンは、文中の日本語助詞等に引っ張られないよう
+        // 連続する ASCII 非空白セグメント（長さ >= 12 bytes）を抽出して数値判定へ渡す
+        let mut ascii_start: Option<usize> = None;
+        for (rel_idx, c) in token.char_indices() {
+            let is_ascii_tok_char = c.is_ascii_graphic() && !is_token_delimiter(c);
+            if is_ascii_tok_char {
+                if ascii_start.is_none() {
+                    ascii_start = Some(span_start + rel_idx);
+                }
+            } else if let Some(a_start) = ascii_start.take() {
+                let a_end = span_start + rel_idx;
+                let sub = trim_outer_quotes(&text[a_start..a_end]);
+                if sub.len() >= 12 {
+                    let s_off = sub.as_ptr() as usize - text.as_ptr() as usize;
+                    candidates.push(CandidateSpan {
+                        start: s_off,
+                        end: s_off + sub.len(),
+                        label_proximity: 0.0,
+                        structured_signal: if sub.contains("://") { 0.4 } else { 0.0 },
+                    });
+                }
+            }
+        }
+        if let Some(a_start) = ascii_start {
+            let sub = trim_outer_quotes(&text[a_start..span_end]);
+            if sub.len() >= 12 {
+                let s_off = sub.as_ptr() as usize - text.as_ptr() as usize;
+                candidates.push(CandidateSpan {
+                    start: s_off,
+                    end: s_off + sub.len(),
+                    label_proximity: 0.0,
+                    structured_signal: if sub.contains("://") { 0.4 } else { 0.0 },
+                });
+            }
         }
     }
 
@@ -754,19 +793,16 @@ fn compute_numeric_features(slice: &str, label_proximity: f64, structured_signal
     let char_count = slice.chars().count().max(1);
     let len_norm = (char_count as f64 / 40.0).clamp(0.0, 1.0);
 
-    // シャノンエントロピー計算（O(span_len)）
-    let mut freq = [0u32; 256];
-    let bytes = slice.as_bytes();
-    for &b in bytes {
-        freq[b as usize] += 1;
+    // 文字単位のシャノンエントロピー計算（O(span_len)・UTF-8多バイト文字による不当高スコアを防止）
+    let mut char_counts: std::collections::HashMap<char, u32> = std::collections::HashMap::new();
+    for ch in slice.chars() {
+        *char_counts.entry(ch).or_insert(0) += 1;
     }
-    let total = bytes.len().max(1) as f64;
+    let total = char_count as f64;
     let mut entropy = 0.0;
-    for &count in &freq {
-        if count > 0 {
-            let p = count as f64 / total;
-            entropy -= p * p.log2();
-        }
+    for count in char_counts.values() {
+        let p = (*count as f64) / total;
+        entropy -= p * p.log2();
     }
     let entropy_norm = (entropy / 6.0).clamp(0.0, 1.0);
 
@@ -837,7 +873,7 @@ mod tests {
     #[test]
     fn detector_ai_flags_labeled_and_high_entropy_secrets() {
         let detector = BuiltinAiDetector::new();
-        let text = "通常の会話文です。パスワード: Xy9#mK2pLq8!vR そして接続先は postgres://admin:Sup3rSecr3t!@db.local:5432/prod です。";
+        let text = "通常の会話文です。パスワード: Xy9#mK2pLq8!vR そして パスワード ： Ab3$zQ9!xL かつ接続先は postgres://admin:Sup3rSecr3t!@db.local:5432/prod です。";
         let spans = detector
             .detect_spans(text, &DetectorConfig::default())
             .expect("ai detect");
@@ -846,15 +882,51 @@ mod tests {
             "パスワード直後の値スパンが検知されていません: {spans:?}"
         );
         assert!(
+            spans.iter().any(|s| &text[s.start..s.end] == "Ab3$zQ9!xL"),
+            "単独コロン挟みラベル直後の値スパンが検知されていません: {spans:?}"
+        );
+        assert!(
             spans.iter().any(|s| &text[s.start..s.end] == "admin:Sup3rSecr3t!"),
             "URI認証情報が検知されていません: {spans:?}"
         );
     }
 
     #[test]
+    fn detector_ai_mlp_judge_accuracy_without_heuristic_shortcut() {
+        let engine = get_engine().expect("builtin engine");
+        let eval_samples: [([f64; 8], usize); 10] = [
+            ([0.12, 0.30, 0.25, 0.0, 0.0, 0.0, 0.0, 0.05], 0),
+            ([0.22, 0.40, 0.25, 0.05, 0.05, 0.0, 0.0, 0.12], 0),
+            ([0.30, 0.45, 0.50, 0.0, 0.10, 0.0, 0.0, 0.18], 0),
+            ([0.45, 0.70, 0.75, 0.20, 0.12, 0.35, 0.10, 0.48], 1),
+            ([0.52, 0.71, 0.75, 0.20, 0.12, 0.25, 0.25, 0.52], 1),
+            ([0.65, 0.86, 1.00, 0.25, 0.18, 0.90, 0.40, 0.65], 2),
+            ([0.78, 0.92, 0.75, 0.30, 0.12, 0.00, 0.50, 0.72], 2),
+            ([0.44, 0.75, 0.75, 0.20, 0.20, 1.00, 0.80, 0.55], 2),
+            ([0.32, 0.56, 0.50, 0.60, 0.10, 1.00, 0.60, 0.30], 2),
+            ([0.68, 0.85, 1.00, 0.20, 0.25, 0.50, 1.00, 0.60], 2),
+        ];
+        let mut correct = 0usize;
+        for (feat, expected) in eval_samples {
+            let (anom, norm_path) = engine.forest.score(&feat).expect("iforest");
+            let mut row10 = [0.0; MLP_IN];
+            row10[..8].copy_from_slice(&feat);
+            row10[8] = anom;
+            row10[9] = norm_path;
+            let (pred, _) = engine.mlp.predict(&row10).expect("mlp");
+            if pred == expected {
+                correct += 1;
+            }
+        }
+        assert!(
+            correct >= 9,
+            "内蔵 IsolationForest+MLP 単体分類精度が不足しています: {correct}/10"
+        );
+    }
+
+    #[test]
     fn detector_ai_fails_closed_on_huge_input_or_timeout() {
         let detector = BuiltinAiDetector::new();
-        // 入力上限超過 -> FailClosed
         let huge = "a".repeat(3000);
         let cfg = DetectorConfig {
             timeout_ms: 500,
@@ -866,15 +938,15 @@ mod tests {
             Err(DetectorError::InputTooLarge { .. })
         ));
 
-        // 0msタイムアウトによる超長文ReDoS模擬入力のフェイルクローズ
-        let redos_like = "password=".to_string() + &"A9z!".repeat(250_000);
+        // 区切り文字無しの 2MB 単一トークン＋0msタイムアウトでも内側ループで安全にフェイルクローズ
+        let single_giant_token = "A9z!".repeat(500_000);
         let fast_timeout_cfg = DetectorConfig {
             timeout_ms: 0,
             caution_threshold: 0.65,
             max_input_bytes: 5_000_000,
         };
         let started = Instant::now();
-        let res = detector.detect_spans(&redos_like, &fast_timeout_cfg);
+        let res = detector.detect_spans(&single_giant_token, &fast_timeout_cfg);
         assert!(started.elapsed() < Duration::from_secs(2));
         assert!(matches!(res, Err(DetectorError::TimeoutFailClosed { .. })));
     }

@@ -19,10 +19,11 @@ use windows::Win32::{
         SetProcessAffinityMask, SetProcessMitigationPolicy,
     },
     UI::WindowsAndMessaging::{
-        CallNextHookEx, DispatchMessageW, GetMessageW, HHOOK, KBDLLHOOKSTRUCT,
-        LLKHF_INJECTED, LLKHF_LOWER_IL_INJECTED, LLMHF_INJECTED, LLMHF_LOWER_IL_INJECTED, MSG,
-        MSLLHOOKSTRUCT, SetWindowDisplayAffinity, SetWindowsHookExW, TranslateMessage,
-        UnhookWindowsHookEx, WDA_EXCLUDEFROMCAPTURE, WH_KEYBOARD_LL, WH_MOUSE_LL,
+        CallNextHookEx, DispatchMessageW, GetForegroundWindow, GetMessageW, HHOOK,
+        KBDLLHOOKSTRUCT, LLKHF_INJECTED, LLKHF_LOWER_IL_INJECTED, LLMHF_INJECTED,
+        LLMHF_LOWER_IL_INJECTED, MSG, MSLLHOOKSTRUCT, SetWindowDisplayAffinity,
+        SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WDA_EXCLUDEFROMCAPTURE,
+        WH_KEYBOARD_LL, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
     },
 };
 
@@ -51,6 +52,19 @@ const LLMHF_INJECTED_FLAG: u32 = LLMHF_INJECTED;
 #[cfg(windows)]
 const LLMHF_LOWER_IL_INJECTED_FLAG: u32 = LLMHF_LOWER_IL_INJECTED;
 
+#[cfg(not(windows))]
+pub const MOUSE_MSG_MOUSEMOVE: u32 = 0x0200;
+#[cfg(not(windows))]
+pub const MOUSE_MSG_LBUTTONDOWN: u32 = 0x0201;
+#[cfg(not(windows))]
+pub const MOUSE_MSG_LBUTTONUP: u32 = 0x0202;
+#[cfg(windows)]
+pub const MOUSE_MSG_MOUSEMOVE: u32 = WM_MOUSEMOVE;
+#[cfg(windows)]
+pub const MOUSE_MSG_LBUTTONDOWN: u32 = WM_LBUTTONDOWN;
+#[cfg(windows)]
+pub const MOUSE_MSG_LBUTTONUP: u32 = WM_LBUTTONUP;
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct HardeningReport {
     pub cpu_affinity_applied: bool,
@@ -67,6 +81,7 @@ pub struct HardeningReport {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InputValidation {
     PhysicalAllowed,
+    IgnoredNonClickMove,
     RejectedInjected,
 }
 
@@ -133,37 +148,50 @@ impl PhysicalInputGuard {
                 self.rejected_injected_count.fetch_add(1, Ordering::SeqCst);
                 InputValidation::RejectedInjected
             }
+            InputValidation::IgnoredNonClickMove => InputValidation::IgnoredNonClickMove,
         }
     }
 
     /// テスト・フック双方から呼び出されるマウスイベント処理
-    pub fn record_mouse_event(&self, flags: u32) -> InputValidation {
-        match validate_mouse_input_flags(flags) {
-            InputValidation::PhysicalAllowed => {
-                self.last_physical_ms.store(now_millis(), Ordering::SeqCst);
-                self.physical_seq.fetch_add(1, Ordering::SeqCst);
-                InputValidation::PhysicalAllowed
-            }
-            InputValidation::RejectedInjected => {
-                self.last_physical_ms.store(0, Ordering::SeqCst);
-                self.rejected_injected_count.fetch_add(1, Ordering::SeqCst);
-                InputValidation::RejectedInjected
-            }
+    /// WM_MOUSEMOVE 等では許可を与えず、物理左クリック(WM_LBUTTONDOWN/WM_LBUTTONUP)のみ許可する
+    pub fn record_mouse_event(&self, msg: u32, flags: u32) -> InputValidation {
+        if validate_mouse_input_flags(flags) == InputValidation::RejectedInjected {
+            self.last_physical_ms.store(0, Ordering::SeqCst);
+            self.rejected_injected_count.fetch_add(1, Ordering::SeqCst);
+            return InputValidation::RejectedInjected;
+        }
+        if msg == MOUSE_MSG_LBUTTONDOWN || msg == MOUSE_MSG_LBUTTONUP {
+            self.last_physical_ms.store(now_millis(), Ordering::SeqCst);
+            self.physical_seq.fetch_add(1, Ordering::SeqCst);
+            InputValidation::PhysicalAllowed
+        } else {
+            InputValidation::IgnoredNonClickMove
         }
     }
 
-    /// 直近 max_age_ms 以内に物理入力が確認されている場合のみワンタイム許可し、消費する
-    pub fn consume_physical_confirmation(&self, max_age_ms: u64) -> Result<(), String> {
+    /// 直近 max_age_ms 以内に物理クリック／物理キー確認がある場合のみワンタイム許可し、消費する
+    pub fn consume_physical_confirmation(
+        &self,
+        max_age_ms: u64,
+        require_hooks_active: bool,
+    ) -> Result<(), String> {
+        if require_hooks_active && !self.hooks_active.load(Ordering::SeqCst) {
+            self.last_physical_ms.store(0, Ordering::SeqCst);
+            return Err(
+                "物理入力監視フックが非アクティブなため、安全側(フェイルクローズ)としてアンマスクを拒否しました"
+                    .to_string(),
+            );
+        }
         let recorded = self.last_physical_ms.swap(0, Ordering::SeqCst);
         if recorded == 0 {
             return Err(
-                "物理キーボードまたは物理マウスの直接操作が確認できないため拒否しました（偽装入力ブロック）"
+                "物理マウスクリックの直接操作が確認できないため拒否しました（移動・偽装入力ブロック）"
                     .to_string(),
             );
         }
         let elapsed = now_millis().saturating_sub(recorded);
         if elapsed > max_age_ms {
-            return Err("物理操作の確認有効期限が切れました。再度クリックしてください".to_string());
+            return Err("物理クリックの確認有効期限が切れました。再度クリックしてください".to_string());
         }
         Ok(())
     }
@@ -202,9 +230,26 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
 unsafe extern "system" fn ll_mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 && lparam.0 != 0 {
         let info = &*(lparam.0 as *const MSLLHOOKSTRUCT);
-        let _ = global_physical_guard().record_mouse_event(info.flags);
+        let msg = wparam.0 as u32;
+        let _ = global_physical_guard().record_mouse_event(msg, info.flags);
     }
     CallNextHookEx(HHOOK::default(), code, wparam, lparam)
+}
+
+/// 対象ウィンドウが現在フォアグラウンド（ユーザー操作対象）であるか検証する
+pub fn is_window_foreground(hwnd_raw: isize) -> bool {
+    #[cfg(windows)]
+    unsafe {
+        if hwnd_raw == 0 {
+            return false;
+        }
+        GetForegroundWindow() == HWND(hwnd_raw as *mut core::ffi::c_void)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = hwnd_raw;
+        true
+    }
 }
 
 /// 低レベル物理入力監視フックを起動（常駐バックグラウンドスレッド）
@@ -457,8 +502,24 @@ mod tests {
     fn t07_part1_rejects_injected_input_and_allows_only_physical_input() {
         let guard = PhysicalInputGuard::new();
 
-        // 物理入力前は確認拒否
-        assert!(guard.consume_physical_confirmation(5_000).is_err());
+        // フック未アクティブ時に require_hooks_active=true ならフェイルクローズすること
+        assert_eq!(
+            guard.record_mouse_event(MOUSE_MSG_LBUTTONUP, 0),
+            InputValidation::PhysicalAllowed
+        );
+        assert!(guard.consume_physical_confirmation(2_000, true).is_err());
+
+        guard.set_hooks_active(true);
+
+        // 物理クリック前は確認拒否
+        assert!(guard.consume_physical_confirmation(2_000, true).is_err());
+
+        // 単なるマウス移動 (WM_MOUSEMOVE) では物理クリック確認が通らないこと (C-01是正確認)
+        assert_eq!(
+            guard.record_mouse_event(MOUSE_MSG_MOUSEMOVE, 0),
+            InputValidation::IgnoredNonClickMove
+        );
+        assert!(guard.consume_physical_confirmation(2_000, true).is_err());
 
         // 偽装入力 (LLKHF_INJECTED / LLMHF_INJECTED) は拒否されること
         assert_eq!(
@@ -470,28 +531,34 @@ mod tests {
             InputValidation::RejectedInjected
         );
         assert_eq!(
-            guard.record_mouse_event(LLMHF_INJECTED_FLAG),
+            guard.record_mouse_event(MOUSE_MSG_LBUTTONUP, LLMHF_INJECTED_FLAG),
             InputValidation::RejectedInjected
         );
         assert_eq!(
-            guard.record_mouse_event(LLMHF_LOWER_IL_INJECTED_FLAG),
+            guard.record_mouse_event(MOUSE_MSG_LBUTTONDOWN, LLMHF_LOWER_IL_INJECTED_FLAG),
             InputValidation::RejectedInjected
         );
         assert_eq!(guard.rejected_count(), 4);
-        assert!(guard.consume_physical_confirmation(5_000).is_err());
+        assert!(guard.consume_physical_confirmation(2_000, true).is_err());
 
         // 物理クリック後に偽装入力が割り込んだ場合も即時失効すること
-        assert_eq!(guard.record_mouse_event(0), InputValidation::PhysicalAllowed);
+        assert_eq!(
+            guard.record_mouse_event(MOUSE_MSG_LBUTTONUP, 0),
+            InputValidation::PhysicalAllowed
+        );
         assert_eq!(
             guard.record_keyboard_event(LLKHF_INJECTED_FLAG),
             InputValidation::RejectedInjected
         );
-        assert!(guard.consume_physical_confirmation(5_000).is_err());
+        assert!(guard.consume_physical_confirmation(2_000, true).is_err());
 
-        // 純粋な物理入力後はワンタイム許可され、2回目は消費済みで拒否されること
-        assert_eq!(guard.record_mouse_event(0), InputValidation::PhysicalAllowed);
-        assert!(guard.consume_physical_confirmation(5_000).is_ok());
-        assert!(guard.consume_physical_confirmation(5_000).is_err());
+        // 純粋な物理クリック後はワンタイム許可され、2回目は消費済みで拒否されること
+        assert_eq!(
+            guard.record_mouse_event(MOUSE_MSG_LBUTTONUP, 0),
+            InputValidation::PhysicalAllowed
+        );
+        assert!(guard.consume_physical_confirmation(2_000, true).is_ok());
+        assert!(guard.consume_physical_confirmation(2_000, true).is_err());
     }
 
     #[test]

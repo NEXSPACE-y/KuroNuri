@@ -7,15 +7,18 @@ use std::time::{Duration, Instant};
 use zeroize::{Zeroize, Zeroizing};
 
 #[cfg(windows)]
-use windows::Win32::System::Memory::{
-    MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualLock,
-    VirtualUnlock,
-};
-#[cfg(windows)]
 use windows::Win32::Security::Cryptography::{
     CRYPTPROTECTMEMORY_BLOCK_SIZE, CRYPTPROTECTMEMORY_SAME_PROCESS, CryptProtectMemory,
     CryptUnprotectMemory,
 };
+#[cfg(windows)]
+use windows::Win32::System::Memory::{
+    GetProcessWorkingSetSizeEx, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE,
+    SETPROCESSWORKINGSETSIZEEX_FLAGS, SetProcessWorkingSetSizeEx, VirtualAlloc, VirtualFree,
+    VirtualLock, VirtualUnlock,
+};
+#[cfg(windows)]
+use windows::Win32::System::Threading::GetCurrentProcess;
 
 #[cfg(not(windows))]
 const CRYPTPROTECTMEMORY_BLOCK_SIZE: u32 = 16;
@@ -30,6 +33,36 @@ struct ProtectedMemorySlot {
 
 unsafe impl Send for ProtectedMemorySlot {}
 unsafe impl Sync for ProtectedMemorySlot {}
+
+#[cfg(windows)]
+unsafe fn try_virtual_lock_with_working_set_expand(
+    ptr: *const core::ffi::c_void,
+    alloc_len: usize,
+) -> bool {
+    if VirtualLock(ptr, alloc_len).is_ok() {
+        return true;
+    }
+    let proc = GetCurrentProcess();
+    let mut min_ws = 0usize;
+    let mut max_ws = 0usize;
+    let mut flags = 0u32;
+    if GetProcessWorkingSetSizeEx(proc, &mut min_ws, &mut max_ws, &mut flags).as_bool() {
+        let bump = alloc_len.max(1024 * 1024);
+        let new_min = min_ws.saturating_add(bump);
+        let new_max = max_ws.max(new_min.saturating_add(bump));
+        if SetProcessWorkingSetSizeEx(
+            proc,
+            new_min,
+            new_max,
+            SETPROCESSWORKINGSETSIZEEX_FLAGS(flags),
+        )
+        .is_ok()
+        {
+            return VirtualLock(ptr, alloc_len).is_ok();
+        }
+    }
+    false
+}
 
 impl ProtectedMemorySlot {
     fn seal(plain: &[u8]) -> Result<Self, String> {
@@ -56,9 +89,25 @@ impl ProtectedMemorySlot {
         };
 
         #[cfg(windows)]
-        let virtual_locked = unsafe { VirtualLock(ptr as *const core::ffi::c_void, alloc_len).is_ok() };
+        let virtual_locked =
+            unsafe { try_virtual_lock_with_working_set_expand(ptr as *const core::ffi::c_void, alloc_len) };
         #[cfg(not(windows))]
-        let virtual_locked = false;
+        let virtual_locked = true;
+
+        // C-02是正: スワップ禁止(VirtualLock)に失敗した場合はフェイルクローズしてページファイル露出を遮断
+        if !virtual_locked {
+            unsafe {
+                secure_zero_raw(ptr, alloc_len);
+                #[cfg(windows)]
+                let _ = VirtualFree(ptr as *mut core::ffi::c_void, 0, MEM_RELEASE);
+                #[cfg(not(windows))]
+                {
+                    let slice = std::slice::from_raw_parts_mut(ptr, alloc_len);
+                    let _ = Box::from_raw(slice as *mut [u8]);
+                }
+            }
+            return Err("Vault 用メモリのスワップ禁止(VirtualLock)に失敗したため格納を拒否しました".to_string());
+        }
 
         unsafe {
             let buf = std::slice::from_raw_parts_mut(ptr, alloc_len);
@@ -77,9 +126,7 @@ impl ProtectedMemorySlot {
                     CRYPTPROTECTMEMORY_SAME_PROCESS,
                 ) {
                     secure_zero_raw(ptr, alloc_len);
-                    if virtual_locked {
-                        let _ = VirtualUnlock(ptr as *const core::ffi::c_void, alloc_len);
-                    }
+                    let _ = VirtualUnlock(ptr as *const core::ffi::c_void, alloc_len);
                     let _ = VirtualFree(ptr as *mut core::ffi::c_void, 0, MEM_RELEASE);
                     return Err(format!("CryptProtectMemory に失敗しました: {e}"));
                 }
@@ -252,12 +299,16 @@ impl UnmaskVault {
     }
 
     /// トークンを含むテキストを復元する（置換の一瞬だけ復号し、直後に一時領域を zeroize する）
-    pub fn unmask_text(&mut self, masked_text: &str) -> Result<String, String> {
+    pub fn unmask_text(&mut self, masked_text: &str) -> Result<Zeroizing<String>, String> {
         self.unmask_text_at(masked_text, Instant::now())
     }
 
     /// 検証用・時刻注入対応のアンマスク処理
-    pub fn unmask_text_at(&mut self, masked_text: &str, now: Instant) -> Result<String, String> {
+    pub fn unmask_text_at(
+        &mut self,
+        masked_text: &str,
+        now: Instant,
+    ) -> Result<Zeroizing<String>, String> {
         if self.purge_if_expired_at(now) {
             return Err("Vault の有効期限(TTL)が切れたため、メモリを消去しました".to_string());
         }
@@ -265,7 +316,7 @@ impl UnmaskVault {
             return Err("Vault が空のため復元できるトークンがありません".to_string());
         }
 
-        let mut out = String::with_capacity(masked_text.len());
+        let mut out = Zeroizing::new(String::with_capacity(masked_text.len()));
         let mut cursor = 0usize;
         let mut restored_count = 0usize;
 
@@ -307,13 +358,14 @@ impl UnmaskVault {
     }
 
     pub fn clear(&mut self) {
-        for (_, mut slot) in self.token_to_slot.drain() {
+        for (mut tok_key, mut slot) in self.token_to_slot.drain() {
+            tok_key.zeroize();
             slot.secure_wipe_and_free();
         }
-        for mut k in self.digest_to_token.keys().copied().collect::<Vec<_>>() {
-            k.zeroize();
+        for (mut digest_key, mut tok_val) in self.digest_to_token.drain() {
+            digest_key.zeroize();
+            tok_val.zeroize();
         }
-        self.digest_to_token.clear();
         // セッション鍵も更新して過去のダイジェストを無効化
         self.session_hmac_key.zeroize();
         OsRng.fill_bytes(&mut *self.session_hmac_key);
@@ -350,6 +402,7 @@ mod tests {
         let tok2 = vault.store_or_get_token(secret).expect("same secret same token");
         assert_eq!(tok1, tok2);
         assert!(tok1.starts_with("[KN:") && tok1.ends_with(']'));
+        assert_eq!(vault.stats().virtual_locked_count, 1);
 
         // スロットの保護メモリが平文生文字列のまま置かれていないことを検証
         let slot = vault.token_to_slot.get(&tok1).expect("slot exists");
@@ -361,15 +414,23 @@ mod tests {
             );
         }
 
+        // secure_zero_raw が実バイトを物理ゼロクリアすることを直接検証
+        let mut raw_probe = vec![0xAAu8; 64];
+        unsafe {
+            secure_zero_raw(raw_probe.as_mut_ptr(), raw_probe.len());
+        }
+        assert!(raw_probe.iter().all(|&b| b == 0), "物理ゼロクリアが不完全です");
+
         // 正常アンマスク復元
         let masked = format!("キーは {tok1} です");
         let restored = vault.unmask_text(&masked).expect("unmask");
-        assert_eq!(restored, format!("キーは {secret} です"));
+        assert_eq!(restored.as_str(), format!("キーは {secret} です"));
 
         // TTL超過による自動消去＆復元不能確認
         let expired_time = Instant::now() + Duration::from_secs(601);
         assert!(vault.unmask_text_at(&masked, expired_time).is_err());
         assert_eq!(vault.stats().entry_count, 0);
+        assert_eq!(vault.stats().virtual_locked_count, 0);
         assert!(vault.stats().wiped_generation >= 1);
 
         // 再格納 → 手動クリア後の復元不能とゼロクリア確認
