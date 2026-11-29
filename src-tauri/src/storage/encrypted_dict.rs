@@ -359,9 +359,22 @@ impl EncryptedDictionary {
                         end,
                         category: "encrypted_dict",
                     });
-                    term_ranges.push((start, end));
+                    if let Some(last) = term_ranges.last_mut() {
+                        if start <= last.1 {
+                            last.1 = last.1.max(end);
+                        } else {
+                            term_ranges.push((start, end));
+                        }
+                    } else {
+                        term_ranges.push((start, end));
+                    }
                     if spans.len() >= MAX_DICT_MATCH_SPANS {
                         compact_dict_spans(&mut spans);
+                        if spans.len() >= MAX_DICT_MATCH_SPANS {
+                            return Err(DetectorError::NumericalFailClosed(
+                                "暗号化辞書の一致スパン数が上限を超過したためフェイルクローズしました",
+                            ));
+                        }
                     }
                 }
                 let step = lower_text[start..]
@@ -877,5 +890,25 @@ mod tests {
         let mut st = SecretTerm("TopSecretDictTerm".to_string());
         st.zeroize_inner();
         assert!(st.0.is_empty());
+    }
+
+    #[test]
+    fn r16_08_non_overlapping_and_adjacent_dict_matches_fail_closed_fast() {
+        let mut dict = EncryptedDictionary::new();
+        dict.try_add_term("a").expect("add single char");
+
+        for input in ["a ".repeat(120_000), "a".repeat(120_000)] {
+            let started = std::time::Instant::now();
+            let res = dict.find_matches_checked(&input, Duration::from_secs(2));
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed < Duration::from_secs(2),
+                "re-sort blowup elapsed={elapsed:?}"
+            );
+            assert!(
+                matches!(res, Err(DetectorError::NumericalFailClosed(_))),
+                "expected fail-closed span limit error, got {res:?}"
+            );
+        }
     }
 }
