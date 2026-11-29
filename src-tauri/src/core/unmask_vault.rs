@@ -382,19 +382,14 @@ impl UnmaskVault {
             if let Some(rel_start) = masked_text[scan_cursor..].find("[KN:") {
                 let tok_start = scan_cursor + rel_start;
                 add_checked_len(&mut exact_len, tok_start - scan_cursor)?;
-                if let Some(rel_end) = masked_text[tok_start..].find(']') {
-                    let tok_end = tok_start + rel_end + 1;
-                    let candidate = &masked_text[tok_start..tok_end];
-                    if let Some(slot) = self.token_to_slot.get(candidate) {
-                        add_checked_len(&mut exact_len, slot.plain_len)?;
-                        scan_cursor = tok_end;
-                    } else {
-                        add_checked_len(&mut exact_len, 4)?;
-                        scan_cursor = tok_start + 4;
-                    }
+                if let Some(slot) =
+                    fixed_token_slice(masked_text, tok_start).and_then(|c| self.token_to_slot.get(c))
+                {
+                    add_checked_len(&mut exact_len, slot.plain_len)?;
+                    scan_cursor = tok_start + 11;
                 } else {
-                    add_checked_len(&mut exact_len, masked_text.len() - tok_start)?;
-                    break;
+                    add_checked_len(&mut exact_len, 4)?;
+                    scan_cursor = tok_start + 4;
                 }
             } else {
                 add_checked_len(&mut exact_len, masked_text.len() - scan_cursor)?;
@@ -410,28 +405,23 @@ impl UnmaskVault {
             if let Some(rel_start) = masked_text[cursor..].find("[KN:") {
                 let tok_start = cursor + rel_start;
                 out.push_str(&masked_text[cursor..tok_start]);
-                if let Some(rel_end) = masked_text[tok_start..].find(']') {
-                    let tok_end = tok_start + rel_end + 1;
-                    let candidate = &masked_text[tok_start..tok_end];
-                    if let Some(slot) = self.token_to_slot.get(candidate) {
-                        let mut plain_bytes = slot.unseal_temporarily()?;
-                        let raw_vec = std::mem::take(&mut *plain_bytes);
-                        let plain_str = Zeroizing::new(String::from_utf8(raw_vec).map_err(|e| {
-                            let mut bad = e.into_bytes();
-                            bad.zeroize();
-                            "復号された Vault エントリが UTF-8 ではありません".to_string()
-                        })?);
-                        out.push_str(&plain_str);
-                        restored_count += 1;
-                        cursor = tok_end;
-                    } else {
-                        // 不一致の擬似トークン("[KN:メモ [KN:xxxxxx]" 等)で後続の正規トークンを跨がないよう4バイトのみ進める
-                        out.push_str("[KN:");
-                        cursor = tok_start + 4;
-                    }
+                if let Some(slot) =
+                    fixed_token_slice(masked_text, tok_start).and_then(|c| self.token_to_slot.get(c))
+                {
+                    let mut plain_bytes = slot.unseal_temporarily()?;
+                    let raw_vec = std::mem::take(&mut *plain_bytes);
+                    let plain_str = Zeroizing::new(String::from_utf8(raw_vec).map_err(|e| {
+                        let mut bad = e.into_bytes();
+                        bad.zeroize();
+                        "復号された Vault エントリが UTF-8 ではありません".to_string()
+                    })?);
+                    out.push_str(&plain_str);
+                    restored_count += 1;
+                    cursor = tok_start + 11;
                 } else {
-                    out.push_str(&masked_text[tok_start..]);
-                    break;
+                    // 不一致の擬似トークン("[KN:メモ [KN:xxxxxx]" 等)で後続の正規トークンを跨がないよう4バイトのみ進める
+                    out.push_str("[KN:");
+                    cursor = tok_start + 4;
                 }
             } else {
                 out.push_str(&masked_text[cursor..]);
@@ -478,6 +468,23 @@ impl UnmaskVault {
             remaining_ttl_secs: if self.token_to_slot.is_empty() { 0 } else { remaining },
             wiped_generation: self.wiped_generation,
         }
+    }
+}
+
+fn fixed_token_slice(text: &str, tok_start: usize) -> Option<&str> {
+    let end = tok_start.checked_add(11)?;
+    let bytes = text.as_bytes();
+    if end > bytes.len() || &bytes[tok_start..tok_start + 4] != b"[KN:" || bytes[tok_start + 10] != b']'
+    {
+        return None;
+    }
+    if bytes[tok_start + 4..tok_start + 10]
+        .iter()
+        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
+    {
+        Some(&text[tok_start..end])
+    } else {
+        None
     }
 }
 
@@ -587,5 +594,21 @@ mod tests {
             vault.store_or_get_token(&s).expect("within entry limit");
         }
         assert!(vault.store_or_get_token("sec-overflow").is_err());
+    }
+
+    #[test]
+    fn r16_03_unmask_handles_pathological_kn_prefix_in_linear_time() {
+        let mut vault = UnmaskVault::new(600);
+        let tok = vault.store_or_get_token("secret-value").expect("store");
+        let prefix = "[KN:".repeat(250_000);
+        let input = format!("{prefix}{tok}");
+        let started = Instant::now();
+        let restored = vault.unmask_text(&input).expect("linear unmask");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "O(N^2) regression: elapsed={elapsed:?}"
+        );
+        assert_eq!(restored.as_str(), format!("{prefix}secret-value"));
     }
 }
