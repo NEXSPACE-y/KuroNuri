@@ -1019,6 +1019,12 @@ impl SingleInstanceGuard {
                         .to_string(),
                 ));
             }
+            Ok(meta) if !meta.is_file() => {
+                return Err(SingleInstanceError::OsError(
+                    "instance.lock パスが通常ファイルではないため起動排他を拒否しました"
+                        .to_string(),
+                ));
+            }
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => {
@@ -1031,18 +1037,30 @@ impl SingleInstanceGuard {
         #[cfg(windows)]
         let lock_file = {
             use std::os::windows::fs::OpenOptionsExt;
+            const FILE_FLAG_OPEN_REPARSE_POINT_FLAG: u32 = 0x0020_0000;
             match std::fs::OpenOptions::new()
                 .create(true)
                 .read(true)
                 .write(true)
                 .share_mode(0)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT_FLAG)
                 .open(&lock_path)
             {
-                Ok(f) => f,
-                Err(e)
-                    if e.kind() == std::io::ErrorKind::PermissionDenied
-                        || matches!(e.raw_os_error(), Some(32) | Some(33)) =>
-                {
+                Ok(f) => match f.metadata() {
+                    Ok(m) if m.is_file() => f,
+                    Ok(_) => {
+                        return Err(SingleInstanceError::OsError(
+                            "instance.lock が通常ファイルではないため起動排他を拒否しました"
+                                .to_string(),
+                        ));
+                    }
+                    Err(e) => {
+                        return Err(SingleInstanceError::OsError(format!(
+                            "instance.lock のメタデータ確認に失敗しました: {e}"
+                        )));
+                    }
+                },
+                Err(e) if matches!(e.raw_os_error(), Some(32) | Some(33)) => {
                     unsafe {
                         let class_pcwstr = PCWSTR(activation_window_class_wide().as_ptr());
                         if let Ok(existing_host) = FindWindowExW(
@@ -1266,5 +1284,55 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r17_25_single_instance_returns_os_error_for_directory_and_readonly_lock() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+
+        // 1. instance.lock がディレクトリの場合は AlreadyRunning ではなく OsError を返すこと
+        let dir1 = std::env::temp_dir().join(format!(
+            "kuronuri_si_r17_25_dir_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let _ = std::fs::create_dir_all(dir1.join("instance.lock"));
+        assert!(
+            matches!(
+                SingleInstanceGuard::acquire_in_dir(&dir1),
+                Err(SingleInstanceError::OsError(_))
+            ),
+            "directory instance.lock must return OsError"
+        );
+        let _ = std::fs::remove_dir_all(&dir1);
+
+        // 2. instance.lock が読み取り専用ファイルの場合は PermissionDenied で OsError を返すこと
+        let dir2 = std::env::temp_dir().join(format!(
+            "kuronuri_si_r17_25_ro_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let _ = std::fs::create_dir_all(&dir2);
+        let lock_file = dir2.join("instance.lock");
+        std::fs::write(&lock_file, b"lock").expect("write ro lock");
+        let mut perms = std::fs::metadata(&lock_file).expect("meta").permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&lock_file, perms).expect("set readonly");
+
+        let res_ro = SingleInstanceGuard::acquire_in_dir(&dir2);
+
+        let mut reset_perms = std::fs::metadata(&lock_file).expect("meta").permissions();
+        reset_perms.set_readonly(false);
+        let _ = std::fs::set_permissions(&lock_file, reset_perms);
+        let _ = std::fs::remove_dir_all(&dir2);
+
+        assert!(
+            matches!(res_ro, Err(SingleInstanceError::OsError(_))),
+            "readonly instance.lock must return OsError, got {:?}",
+            res_ro.err()
+        );
     }
 }
