@@ -211,35 +211,87 @@ pub fn is_invisible_or_zero_width(ch: char) -> bool {
             | '\u{200B}'..='\u{200F}'
             | '\u{202A}'..='\u{202E}'
             | '\u{2060}'..='\u{206F}'
+            | '\u{FE00}'..='\u{FE0F}'
             | '\u{FEFF}'
-    )
+            | '\u{E0000}'..='\u{E007F}'
+            | '\u{E0100}'..='\u{E01EF}'
+            | '\u{007F}'
+    ) || (ch <= '\u{001F}' && !matches!(ch, '\t' | '\n' | '\r'))
+}
+
+fn has_prev_ascii_alnum(text: &str, start: usize) -> bool {
+    start > 0
+        && text[..start]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
+}
+
+fn has_next_ascii_alnum(text: &str, end: usize) -> bool {
+    end < text.len()
+        && text[end..]
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
 }
 
 /// 日本語文字と密着した場合でも検出できるよう、ASCII 英数字のみを単語境界とみなす
 fn is_ascii_alnum_boundary(text: &str, start: usize, end: usize) -> bool {
-    let prev_ascii_alnum = if start > 0 {
-        text[..start]
-            .chars()
-            .next_back()
-            .is_some_and(|c| c.is_ascii_alphanumeric())
-    } else {
-        false
-    };
-    let next_ascii_alnum = if end < text.len() {
-        text[end..]
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_alphanumeric())
-    } else {
-        false
-    };
-    !prev_ascii_alnum && !next_ascii_alnum
+    !has_prev_ascii_alnum(text, start) && !has_next_ascii_alnum(text, end)
+}
+
+fn collect_find_at_matches<F>(
+    text: &str,
+    regex: &Regex,
+    category: &'static str,
+    allow_symbol_prev: bool,
+    max_valid_match_bytes: Option<usize>,
+    predicate: F,
+    spans: &mut Vec<DetectedSpan>,
+) where
+    F: Fn(&str) -> bool,
+{
+    let mut pos = 0usize;
+    while pos < text.len() {
+        let Some(m) = regex.find_at(text, pos) else {
+            break;
+        };
+        let boundary_ok = if allow_symbol_prev && m.as_str().starts_with(['(', '+']) {
+            !has_next_ascii_alnum(text, m.end())
+        } else {
+            is_ascii_alnum_boundary(text, m.start(), m.end())
+        };
+        if boundary_ok && predicate(m.as_str()) {
+            spans.push(DetectedSpan {
+                start: m.start(),
+                end: m.end(),
+                category,
+            });
+            pos = m.end();
+        } else {
+            let step = text[m.start()..].chars().next().map_or(1, char::len_utf8);
+            let mut next_pos = m.start() + step;
+            if let Some(max_len) = max_valid_match_bytes {
+                if m.len() > max_len {
+                    let mut jump = m.end().saturating_sub(max_len);
+                    while jump < text.len() && !text.is_char_boundary(jump) {
+                        jump += 1;
+                    }
+                    if jump > next_pos {
+                        next_pos = jump;
+                    }
+                }
+            }
+            pos = next_pos;
+        }
+    }
 }
 
 struct RegexBank {
     pem_key: Regex,
     jwt: Regex,
     api_secret: Regex,
+    basic_auth: Regex,
     email: Regex,
     ipv6_candidate: Regex,
     ipv4: Regex,
@@ -260,7 +312,7 @@ fn regex_bank() -> &'static RegexBank {
             .expect("jwt regex"),
         api_secret: Regex::new(
             r"(?x)
-            (?:(?i:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{16,})
+            (?:(?i:Bearer)\s+[A-Za-z0-9._~+/=-]{16,})
             | (?:sk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{16,})
             | (?:gh[pousr]_[A-Za-z0-9]{20,})
             | (?:github_pat_[A-Za-z0-9_]{20,})
@@ -273,6 +325,8 @@ fn regex_bank() -> &'static RegexBank {
             ",
         )
         .expect("api_secret regex"),
+        basic_auth: Regex::new(r"(?i:\bBasic)\s+([A-Za-z0-9+/_-]{6,}={0,2})")
+            .expect("basic_auth regex"),
         email: Regex::new(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
             .expect("email regex"),
         ipv6_candidate: Regex::new(
@@ -308,6 +362,97 @@ fn luhn_valid(digits: &str) -> bool {
         double = !double;
     }
     sum % 10 == 0
+}
+
+fn valid_basic_auth_b64(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    if bytes.len() < 8 {
+        return false;
+    }
+    let data_bytes = if bytes.contains(&b'=') {
+        if bytes.len() % 4 != 0 {
+            return false;
+        }
+        let eq_count = if bytes.ends_with(b"==") {
+            2usize
+        } else if bytes.ends_with(b"=") {
+            1usize
+        } else {
+            return false;
+        };
+        let body = &bytes[..bytes.len() - eq_count];
+        if body.contains(&b'=') {
+            return false;
+        }
+        body
+    } else {
+        if bytes.len() % 4 == 1 {
+            return false;
+        }
+        bytes
+    };
+    let val = |b: u8| -> Option<u32> {
+        match b {
+            b'A'..=b'Z' => Some((b - b'A') as u32),
+            b'a'..=b'z' => Some((b - b'a' + 26) as u32),
+            b'0'..=b'9' => Some((b - b'0' + 52) as u32),
+            b'+' | b'-' => Some(62),
+            b'/' | b'_' => Some(63),
+            _ => None,
+        }
+    };
+    let mut decoded = Zeroizing::new(Vec::with_capacity(data_bytes.len().div_ceil(4) * 3));
+    let full_chunks = data_bytes.len() / 4;
+    for chunk in data_bytes[..full_chunks * 4].chunks_exact(4) {
+        let (Some(a), Some(b), Some(c), Some(d)) =
+            (val(chunk[0]), val(chunk[1]), val(chunk[2]), val(chunk[3]))
+        else {
+            return false;
+        };
+        let n = (a << 18) | (b << 12) | (c << 6) | d;
+        decoded.push((n >> 16) as u8);
+        decoded.push(((n >> 8) & 0xFF) as u8);
+        decoded.push((n & 0xFF) as u8);
+    }
+    let rem = &data_bytes[full_chunks * 4..];
+    match rem.len() {
+        0 => {}
+        2 => {
+            let (Some(a), Some(b)) = (val(rem[0]), val(rem[1])) else {
+                return false;
+            };
+            let n = (a << 18) | (b << 12);
+            decoded.push((n >> 16) as u8);
+        }
+        3 => {
+            let (Some(a), Some(b), Some(c)) = (val(rem[0]), val(rem[1]), val(rem[2])) else {
+                return false;
+            };
+            let n = (a << 18) | (b << 12) | (c << 6);
+            decoded.push((n >> 16) as u8);
+            decoded.push(((n >> 8) & 0xFF) as u8);
+        }
+        _ => return false,
+    }
+    let Ok(text) = std::str::from_utf8(&decoded) else {
+        return false;
+    };
+    if text.chars().any(|c| c.is_control()) {
+        return false;
+    }
+    let Some((user, pass)) = text.split_once(':') else {
+        return false;
+    };
+    !user.is_empty() || !pass.is_empty()
+}
+
+fn valid_phone(candidate: &str) -> bool {
+    let digits = candidate.bytes().filter(|b| b.is_ascii_digit()).count();
+    if candidate.starts_with('+') {
+        (10..=15).contains(&digits)
+    } else {
+        digits == 10 || digits == 11
+    }
 }
 
 fn valid_ipv4(candidate: &str) -> bool {
@@ -350,6 +495,12 @@ fn valid_ipv6(candidate: &str) -> bool {
     if left_groups.len() + right_groups.len() > 7 {
         return false;
     }
+    if left_groups.is_empty()
+        && right_groups.len() == 1
+        && !right_groups[0].chars().any(|c| c.is_ascii_digit())
+    {
+        return false;
+    }
     left_groups
         .iter()
         .chain(right_groups.iter())
@@ -386,6 +537,19 @@ pub fn detect_regex_spans(normalized_text: &str) -> Vec<DetectedSpan> {
             });
         }
     }
+    for caps in bank.basic_auth.captures_iter(normalized_text) {
+        if let (Some(full), Some(b64)) = (caps.get(0), caps.get(1)) {
+            if is_ascii_alnum_boundary(normalized_text, full.start(), full.end())
+                && valid_basic_auth_b64(b64.as_str())
+            {
+                spans.push(DetectedSpan {
+                    start: full.start(),
+                    end: full.end(),
+                    category: "regex_api_secret",
+                });
+            }
+        }
+    }
     for m in bank.email.find_iter(normalized_text) {
         spans.push(DetectedSpan {
             start: m.start(),
@@ -393,33 +557,33 @@ pub fn detect_regex_spans(normalized_text: &str) -> Vec<DetectedSpan> {
             category: "regex_email",
         });
     }
-    for m in bank.ipv6_candidate.find_iter(normalized_text) {
-        if is_ascii_alnum_boundary(normalized_text, m.start(), m.end()) && valid_ipv6(m.as_str()) {
-            spans.push(DetectedSpan {
-                start: m.start(),
-                end: m.end(),
-                category: "regex_ipv6",
-            });
-        }
-    }
-    for m in bank.ipv4.find_iter(normalized_text) {
-        if is_ascii_alnum_boundary(normalized_text, m.start(), m.end()) && valid_ipv4(m.as_str()) {
-            spans.push(DetectedSpan {
-                start: m.start(),
-                end: m.end(),
-                category: "regex_ipv4",
-            });
-        }
-    }
-    for m in bank.phone.find_iter(normalized_text) {
-        if is_ascii_alnum_boundary(normalized_text, m.start(), m.end()) {
-            spans.push(DetectedSpan {
-                start: m.start(),
-                end: m.end(),
-                category: "regex_phone",
-            });
-        }
-    }
+    collect_find_at_matches(
+        normalized_text,
+        &bank.ipv6_candidate,
+        "regex_ipv6",
+        false,
+        Some(45),
+        valid_ipv6,
+        &mut spans,
+    );
+    collect_find_at_matches(
+        normalized_text,
+        &bank.ipv4,
+        "regex_ipv4",
+        false,
+        None,
+        valid_ipv4,
+        &mut spans,
+    );
+    collect_find_at_matches(
+        normalized_text,
+        &bank.phone,
+        "regex_phone",
+        true,
+        None,
+        valid_phone,
+        &mut spans,
+    );
     let mut card_pos = 0usize;
     while card_pos < normalized_text.len() {
         let Some(m) = bank.card_candidate.find_at(normalized_text, card_pos) else {
@@ -442,7 +606,12 @@ pub fn detect_regex_spans(normalized_text: &str) -> Vec<DetectedSpan> {
             // 貪欲一致の直後に有効期限数字（"08/29" 等）が続く場合でも13〜19桁プレフィックスを順に検証
             for &cand_end in digit_ends[12..].iter().rev() {
                 let candidate = &normalized_text[m.start()..cand_end];
-                if is_ascii_alnum_boundary(normalized_text, m.start(), cand_end)
+                let followed_by_hyphen_digits = normalized_text[cand_end..]
+                    .strip_prefix('-')
+                    .and_then(|r| r.as_bytes().first())
+                    .is_some_and(|b| b.is_ascii_digit());
+                if !followed_by_hyphen_digits
+                    && is_ascii_alnum_boundary(normalized_text, m.start(), cand_end)
                     && luhn_valid(candidate)
                 {
                     spans.push(DetectedSpan {
@@ -508,7 +677,9 @@ pub fn mask_text_with_detector<D: AdditiveSpanDetector>(
 
     // 3層を独立実行し、和集合（OR）で統合する（AIに解除権限は存在しない）
     let regex_spans = detect_regex_spans(norm);
-    let dict_spans = dict.find_matches(norm);
+    let dict_spans = dict
+        .find_matches_checked(norm, std::time::Duration::from_millis(detector_cfg.timeout_ms))
+        .map_err(MaskError::AiFailClosed)?;
     let ai_spans = detector
         .detect_spans(norm, detector_cfg)
         .map_err(MaskError::AiFailClosed)?;
@@ -745,5 +916,153 @@ mod tests {
         assert!(!res.masked_text.contains("031234-5678"), "{}", res.masked_text);
         assert!(!res.masked_text.contains("dXNlcjpzZWNyZXRwYXNz"), "{}", res.masked_text);
         assert!(!res.masked_text.contains("PGP PRIVATE KEY BLOCK"), "{}", res.masked_text);
+    }
+
+    #[test]
+    fn r16_02_catches_prefixed_ipv6_ipv4_and_symbol_prefixed_phones() {
+        let dict = EncryptedDictionary::new();
+        let mut vault = UnmaskVault::new(600);
+        let cfg = DetectorConfig::default();
+
+        let input = "id:fe80::1 / ipv6:2001:db8::1 / v4.192.168.10.25 / 999.192.168.10.25 / TEL(03)1234-5678 / TEL+81-90-1234-5678";
+        let regex_spans = detect_regex_spans(input);
+        for target in ["fe80::1", "2001:db8::1", "192.168.10.25", "(03)1234-5678", "+81-90-1234-5678"] {
+            assert!(
+                regex_spans.iter().any(|s| &input[s.start..s.end] == target),
+                "Regex missed {target}: {regex_spans:?}"
+            );
+        }
+        let res = mask_text(input, &dict, &cfg, &mut vault).expect("r16_02");
+        assert!(!res.masked_text.contains("fe80::1"), "{}", res.masked_text);
+        assert!(!res.masked_text.contains("2001:db8::1"), "{}", res.masked_text);
+        assert!(!res.masked_text.contains("192.168.10.25"), "{}", res.masked_text);
+        assert!(!res.masked_text.contains("1234-5678"), "{}", res.masked_text);
+        assert!(!res.masked_text.contains("+81-90-1234-5678"), "{}", res.masked_text);
+    }
+
+    #[test]
+    fn r16_10_credit_card_does_not_leak_trailing_group_on_prefix_luhn_collision() {
+        let dict = EncryptedDictionary::new();
+        let mut vault = UnmaskVault::new(600);
+        let cfg = DetectorConfig::default();
+
+        let input = "No.97 4111-1111-1111-1111";
+        let res = mask_text(input, &dict, &cfg, &mut vault).expect("r16_10");
+        assert!(
+            !res.masked_text.contains("1111"),
+            "Trailing card group leaked: {}",
+            res.masked_text
+        );
+    }
+
+    #[test]
+    fn r16_11_strips_variation_selectors_tag_chars_and_c0_controls() {
+        let mut dict = EncryptedDictionary::new();
+        dict.try_add_term("極秘\u{FE0F}案件ゼウス").expect("add dict with VS");
+        dict.try_add_term("プロジェクトX").expect("add clean dict");
+        let mut vault = UnmaskVault::new(600);
+        let cfg = DetectorConfig::default();
+
+        let input = "極秘\u{FE0F}案件ゼウス / プロジェクト\u{FE0F}X / 090\u{FE0F}-1234-5678 / taro\u{FE0F}@example.co.jp / sk-proj-\u{0000}abcDEF1234567890xyz / mail2\u{E0020}@example.net";
+        let res = mask_text(input, &dict, &cfg, &mut vault).expect("r16_11");
+        assert!(!res.masked_text.contains("案件ゼウス"), "{}", res.masked_text);
+        assert!(!res.masked_text.contains("プロジェクト"), "{}", res.masked_text);
+        assert!(!res.masked_text.contains("1234-5678"), "{}", res.masked_text);
+        assert!(!res.masked_text.contains("taro"), "{}", res.masked_text);
+        assert!(!res.masked_text.contains("abcDEF1234567890xyz"), "{}", res.masked_text);
+        assert!(!res.masked_text.contains("mail2"), "{}", res.masked_text);
+    }
+
+    #[test]
+    fn r16_14_prevents_false_positives_on_dates_signed_numbers_cpp_scope_and_spin() {
+        let dict = EncryptedDictionary::new();
+        let mut vault = UnmaskVault::new(600);
+        let cfg = DetectorConfig::default();
+
+        let safe_input = "01-01-2026 と 05-12-2025 / +100000円 / return ::add(x, y); ::cafe / spin: 3600 Chopin: Nocturne";
+        let res_safe = mask_text(safe_input, &dict, &cfg, &mut vault).expect("r16_14 safe");
+        assert_eq!(res_safe.masked_count, 0, "False positive: {}", res_safe.masked_text);
+
+        let real_input = "::1 / 090-1234-5678 / +81-90-1234-5678 / pin: 1234 / db_pin: 5678";
+        let res_real = mask_text(real_input, &dict, &cfg, &mut vault).expect("r16_14 real");
+        assert!(!res_real.masked_text.contains("::1"), "{}", res_real.masked_text);
+        assert!(!res_real.masked_text.contains("090-1234-5678"), "{}", res_real.masked_text);
+        assert!(!res_real.masked_text.contains("+81-90-1234-5678"), "{}", res_real.masked_text);
+        assert!(!res_real.masked_text.contains("1234"), "{}", res_real.masked_text);
+        assert!(!res_real.masked_text.contains("5678"), "{}", res_real.masked_text);
+    }
+
+    #[test]
+    fn r16_18_catches_short_basic_auth_without_english_false_positives() {
+        let dict = EncryptedDictionary::new();
+        let mut vault = UnmaskVault::new(600);
+        let cfg = DetectorConfig::default();
+
+        let creds = "Authorization: Basic dXNlcjpwYXNz / Basic cm9vdDoxMjM0";
+        let res_creds = mask_text(creds, &dict, &cfg, &mut vault).expect("r16_18 creds");
+        assert!(!res_creds.masked_text.contains("dXNlcjpwYXNz"), "{}", res_creds.masked_text);
+        assert!(!res_creds.masked_text.contains("cm9vdDoxMjM0"), "{}", res_creds.masked_text);
+
+        let prose = "Basic authentication and Basic configuration";
+        let res_prose = mask_text(prose, &dict, &cfg, &mut vault).expect("r16_18 prose");
+        assert_eq!(res_prose.masked_count, 0, "False positive: {}", res_prose.masked_text);
+    }
+
+    #[test]
+    fn r16_18_handles_8char_padded_single_sided_and_unpadded_basic_auth() {
+        let cases = [
+            ("Authorization: Basic dTpwdw==", "dTpwdw=="),
+            ("Authorization: Basic YTpiY2Q=", "YTpiY2Q="),
+            (
+                "Authorization: Basic c2tfbGl2ZV8xMjM0NTY3ODkwOg==",
+                "c2tfbGl2ZV8xMjM0NTY3ODkwOg==",
+            ),
+            (
+                "Authorization: Basic OnBlcnNvbmFsX2FjY2Vzc190b2tlbg==",
+                "OnBlcnNvbmFsX2FjY2Vzc190b2tlbg==",
+            ),
+            (
+                "Authorization: Basic c2tfbGl2ZV8xMjM0NTY3ODkwOg",
+                "c2tfbGl2ZV8xMjM0NTY3ODkwOg",
+            ),
+            (
+                "Authorization: Basic YWJjPj8_Ol9f",
+                "YWJjPj8_Ol9f",
+            ),
+        ];
+        for (input, token) in cases {
+            let spans = detect_regex_spans(input);
+            assert!(
+                spans
+                    .iter()
+                    .any(|s| s.category == "regex_api_secret" && input[s.start..s.end].contains(token)),
+                "Basic auth missed for {input}: {spans:?}"
+            );
+        }
+
+        let safe_words = "Basic authentication Basic configuration Basic authorization Basic credentials Basic information";
+        let safe_spans = detect_regex_spans(safe_words);
+        assert!(
+            safe_spans.is_empty(),
+            "Basic English phrase false positive: {safe_spans:?}"
+        );
+    }
+
+    #[test]
+    fn r16_02_ipv6_pathological_colons_complete_in_linear_time() {
+        let input = format!("{}::1 / 2001:db8::1", "a:".repeat(30_000));
+        let started = std::time::Instant::now();
+        let spans = detect_regex_spans(&input);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "ipv6_candidate O(N^2) regression: elapsed={elapsed:?}"
+        );
+        assert!(
+            spans
+                .iter()
+                .any(|s| s.category == "regex_ipv6" && &input[s.start..s.end] == "2001:db8::1"),
+            "Valid IPv6 tail missed: {spans:?}"
+        );
     }
 }

@@ -38,6 +38,7 @@ impl Drop for RawRgbaImage {
 
 pub const MAX_IMAGE_DIM: u32 = 16_384;
 pub const MAX_IMAGE_PIXELS: usize = (MAX_IMAGE_DIM as usize) * (MAX_IMAGE_DIM as usize);
+pub const MAX_DECODE_PIXELS: usize = 67_108_864;
 
 impl RawRgbaImage {
     pub fn from_rgba(width: u32, height: u32, pixels: Vec<u8>) -> Result<Self, String> {
@@ -235,13 +236,34 @@ impl RawRgbaImage {
 
     /// 任意のエンコード済み画像バイト列から生 RGBA8 のみを抽出（メタデータ・余剰データ破棄）
     pub fn decode_from_encoded(bytes: &[u8]) -> Result<Self, String> {
-        let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
-            .with_guessed_format()
-            .map_err(|e| format!("画像フォーマット判定に失敗しました: {e}"))?;
         let mut limits = image::Limits::default();
         limits.max_image_width = Some(MAX_IMAGE_DIM);
         limits.max_image_height = Some(MAX_IMAGE_DIM);
-        limits.max_alloc = Some((MAX_IMAGE_PIXELS as u64).saturating_mul(4).saturating_add(16 * 1024 * 1024));
+        limits.max_alloc = Some(
+            (MAX_DECODE_PIXELS as u64)
+                .saturating_mul(4)
+                .saturating_add(16 * 1024 * 1024),
+        );
+
+        let mut probe = image::ImageReader::new(std::io::Cursor::new(bytes))
+            .with_guessed_format()
+            .map_err(|e| format!("画像フォーマット判定に失敗しました: {e}"))?;
+        probe.limits(limits.clone());
+        let (probe_w, probe_h) = probe
+            .into_dimensions()
+            .map_err(|e| format!("画像デコード寸法の解析に失敗しました: {e}"))?;
+        let probe_pixels = (probe_w as usize)
+            .checked_mul(probe_h as usize)
+            .ok_or_else(|| "画像総画素数の計算がオーバーフローしました".to_string())?;
+        if probe_w == 0 || probe_h == 0 || probe_pixels > MAX_DECODE_PIXELS {
+            return Err(format!(
+                "画像総画素数がデコード上限 ({MAX_DECODE_PIXELS} pixels) を超えています: {probe_w}x{probe_h}"
+            ));
+        }
+
+        let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+            .with_guessed_format()
+            .map_err(|e| format!("画像フォーマット判定に失敗しました: {e}"))?;
         reader.limits(limits);
 
         let mut dyn_img = reader
@@ -297,8 +319,12 @@ impl RawRgbaImage {
         } else {
             0
         };
-        let mask_bytes = if compression == 3 && header_size == 40 {
-            12usize
+        let mask_bytes = if header_size == 40 {
+            match compression {
+                3 => 12usize,
+                6 => 16usize,
+                _ => 0usize,
+            }
         } else {
             0usize
         };
@@ -323,7 +349,7 @@ impl RawRgbaImage {
             .ok_or_else(|| "CF_DIB RGBA サイズがオーバーフローしました".to_string())?;
 
         match bpp {
-            32 if compression == 0 || compression == 3 => {
+            32 if compression == 0 || compression == 3 || compression == 6 => {
                 let stride = (width as usize)
                     .checked_mul(4)
                     .ok_or_else(|| "CF_DIB stride オーバーフロー".to_string())?;
@@ -333,7 +359,7 @@ impl RawRgbaImage {
                 if pixel_data.len() < required {
                     return Err("32bit CF_DIB データ長が不足しています".to_string());
                 }
-                let bitfields = if compression == 3 && dib.len() >= 52 {
+                let bitfields = if (compression == 3 || compression == 6) && dib.len() >= 52 {
                     let r_mask = u32::from_le_bytes([dib[40], dib[41], dib[42], dib[43]]);
                     let g_mask = u32::from_le_bytes([dib[44], dib[45], dib[46], dib[47]]);
                     let b_mask = u32::from_le_bytes([dib[48], dib[49], dib[50], dib[51]]);
@@ -720,5 +746,70 @@ mod tests {
             .err()
             .expect("oversized PNG header dimensions must be rejected");
         assert!(err.contains("デコード") || err.contains("判定"), "err={err}");
+    }
+
+    #[test]
+    fn r16_09_decode_from_encoded_rejects_16384x16384_rgb8_png_before_alloc() {
+        fn crc32_ieee(data: &[u8]) -> u32 {
+            let mut crc = 0xFFFF_FFFFu32;
+            for &b in data {
+                crc ^= b as u32;
+                for _ in 0..8 {
+                    let mask = (crc & 1).wrapping_neg();
+                    crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+                }
+            }
+            !crc
+        }
+
+        let mut png = Vec::new();
+        png.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+        let mut ihdr = Vec::with_capacity(17);
+        ihdr.extend_from_slice(b"IHDR");
+        ihdr.extend_from_slice(&16_384u32.to_be_bytes());
+        ihdr.extend_from_slice(&16_384u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 2, 0, 0, 0]); // 8bit RGB8
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(&ihdr);
+        png.extend_from_slice(&crc32_ieee(&ihdr).to_be_bytes());
+        let idat_payload = [0x78u8, 0x9C, 0x03, 0x00];
+        let mut idat = Vec::with_capacity(4 + idat_payload.len());
+        idat.extend_from_slice(b"IDAT");
+        idat.extend_from_slice(&idat_payload);
+        png.extend_from_slice(&(idat_payload.len() as u32).to_be_bytes());
+        png.extend_from_slice(&idat);
+        png.extend_from_slice(&crc32_ieee(&idat).to_be_bytes());
+        let iend = b"IEND";
+        png.extend_from_slice(&0u32.to_be_bytes());
+        png.extend_from_slice(iend);
+        png.extend_from_slice(&crc32_ieee(iend).to_be_bytes());
+
+        let err = RawRgbaImage::decode_from_encoded(&png)
+            .err()
+            .expect("16384x16384 RGB8 PNG must be rejected before decode");
+        assert!(err.contains("デコード上限"), "err={err}");
+    }
+
+    #[test]
+    fn r16_21_decode_from_dib_handles_bi_alphabitfields() {
+        // 32bit BI_ALPHABITFIELDS (compression=6, header_size=40): 16バイトのRGBAカラーマスク後がピクセル開始位置
+        let mut dib = vec![0u8; 40 + 16 + 4];
+        dib[0..4].copy_from_slice(&40u32.to_le_bytes());
+        dib[4..8].copy_from_slice(&1i32.to_le_bytes());
+        dib[8..12].copy_from_slice(&(-1i32).to_le_bytes()); // top-down 1x1
+        dib[12..14].copy_from_slice(&1u16.to_le_bytes());
+        dib[14..16].copy_from_slice(&32u16.to_le_bytes());
+        dib[16..20].copy_from_slice(&6u32.to_le_bytes()); // BI_ALPHABITFIELDS
+        // R=0x000000FF, G=0x0000FF00, B=0x00FF0000, A=0xFF000000
+        dib[40..44].copy_from_slice(&0x0000_00FFu32.to_le_bytes());
+        dib[44..48].copy_from_slice(&0x0000_FF00u32.to_le_bytes());
+        dib[48..52].copy_from_slice(&0x00FF_0000u32.to_le_bytes());
+        dib[52..56].copy_from_slice(&0xFF00_0000u32.to_le_bytes());
+        // 期待ピクセル値: R=210, G=40, B=15, A=255
+        dib[56..60].copy_from_slice(&[210, 40, 15, 255]);
+
+        let decoded =
+            RawRgbaImage::decode_from_dib(&dib).expect("decode 32bit BI_ALPHABITFIELDS");
+        assert_eq!(&*decoded.pixels, &[210, 40, 15, 255]);
     }
 }

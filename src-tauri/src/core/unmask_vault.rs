@@ -292,13 +292,21 @@ impl UnmaskVault {
 
     /// 生文字列を暗号化格納し、予測不能トークン `[KN:xxxxxx]` を返す（同一セッション内同一文字列は同一トークン）
     pub fn store_or_get_token(&mut self, secret_plain: &str) -> Result<String, String> {
-        let now = Instant::now();
+        self.store_or_get_token_at(secret_plain, Instant::now())
+    }
+
+    /// 検証用・時刻注入対応の格納処理
+    pub fn store_or_get_token_at(
+        &mut self,
+        secret_plain: &str,
+        now: Instant,
+    ) -> Result<String, String> {
         self.purge_if_expired_at(now);
-        self.last_activity = now;
 
         let digest = self.keyed_digest(secret_plain.as_bytes());
-        if let Some(existing_token) = self.digest_to_token.get(&digest) {
-            return Ok(existing_token.clone());
+        if let Some(existing_token) = self.digest_to_token.get(&digest).cloned() {
+            self.last_activity = now;
+            return Ok(existing_token);
         }
 
         if self.token_to_slot.len() >= MAX_VAULT_ENTRIES {
@@ -332,6 +340,7 @@ impl UnmaskVault {
         })?;
 
         let slot = ProtectedMemorySlot::seal(secret_plain.as_bytes())?;
+        self.last_activity = now;
         self.total_plain_bytes = next_total;
         self.digest_to_token.insert(digest, token.clone());
         self.token_to_slot.insert(token.clone(), slot);
@@ -382,19 +391,14 @@ impl UnmaskVault {
             if let Some(rel_start) = masked_text[scan_cursor..].find("[KN:") {
                 let tok_start = scan_cursor + rel_start;
                 add_checked_len(&mut exact_len, tok_start - scan_cursor)?;
-                if let Some(rel_end) = masked_text[tok_start..].find(']') {
-                    let tok_end = tok_start + rel_end + 1;
-                    let candidate = &masked_text[tok_start..tok_end];
-                    if let Some(slot) = self.token_to_slot.get(candidate) {
-                        add_checked_len(&mut exact_len, slot.plain_len)?;
-                        scan_cursor = tok_end;
-                    } else {
-                        add_checked_len(&mut exact_len, 4)?;
-                        scan_cursor = tok_start + 4;
-                    }
+                if let Some(slot) =
+                    fixed_token_slice(masked_text, tok_start).and_then(|c| self.token_to_slot.get(c))
+                {
+                    add_checked_len(&mut exact_len, slot.plain_len)?;
+                    scan_cursor = tok_start + 11;
                 } else {
-                    add_checked_len(&mut exact_len, masked_text.len() - tok_start)?;
-                    break;
+                    add_checked_len(&mut exact_len, 4)?;
+                    scan_cursor = tok_start + 4;
                 }
             } else {
                 add_checked_len(&mut exact_len, masked_text.len() - scan_cursor)?;
@@ -410,28 +414,23 @@ impl UnmaskVault {
             if let Some(rel_start) = masked_text[cursor..].find("[KN:") {
                 let tok_start = cursor + rel_start;
                 out.push_str(&masked_text[cursor..tok_start]);
-                if let Some(rel_end) = masked_text[tok_start..].find(']') {
-                    let tok_end = tok_start + rel_end + 1;
-                    let candidate = &masked_text[tok_start..tok_end];
-                    if let Some(slot) = self.token_to_slot.get(candidate) {
-                        let mut plain_bytes = slot.unseal_temporarily()?;
-                        let raw_vec = std::mem::take(&mut *plain_bytes);
-                        let plain_str = Zeroizing::new(String::from_utf8(raw_vec).map_err(|e| {
-                            let mut bad = e.into_bytes();
-                            bad.zeroize();
-                            "復号された Vault エントリが UTF-8 ではありません".to_string()
-                        })?);
-                        out.push_str(&plain_str);
-                        restored_count += 1;
-                        cursor = tok_end;
-                    } else {
-                        // 不一致の擬似トークン("[KN:メモ [KN:xxxxxx]" 等)で後続の正規トークンを跨がないよう4バイトのみ進める
-                        out.push_str("[KN:");
-                        cursor = tok_start + 4;
-                    }
+                if let Some(slot) =
+                    fixed_token_slice(masked_text, tok_start).and_then(|c| self.token_to_slot.get(c))
+                {
+                    let mut plain_bytes = slot.unseal_temporarily()?;
+                    let raw_vec = std::mem::take(&mut *plain_bytes);
+                    let plain_str = Zeroizing::new(String::from_utf8(raw_vec).map_err(|e| {
+                        let mut bad = e.into_bytes();
+                        bad.zeroize();
+                        "復号された Vault エントリが UTF-8 ではありません".to_string()
+                    })?);
+                    out.push_str(&plain_str);
+                    restored_count += 1;
+                    cursor = tok_start + 11;
                 } else {
-                    out.push_str(&masked_text[tok_start..]);
-                    break;
+                    // 不一致の擬似トークン("[KN:メモ [KN:xxxxxx]" 等)で後続の正規トークンを跨がないよう4バイトのみ進める
+                    out.push_str("[KN:");
+                    cursor = tok_start + 4;
                 }
             } else {
                 out.push_str(&masked_text[cursor..]);
@@ -478,6 +477,23 @@ impl UnmaskVault {
             remaining_ttl_secs: if self.token_to_slot.is_empty() { 0 } else { remaining },
             wiped_generation: self.wiped_generation,
         }
+    }
+}
+
+fn fixed_token_slice(text: &str, tok_start: usize) -> Option<&str> {
+    let end = tok_start.checked_add(11)?;
+    let bytes = text.as_bytes();
+    if end > bytes.len() || &bytes[tok_start..tok_start + 4] != b"[KN:" || bytes[tok_start + 10] != b']'
+    {
+        return None;
+    }
+    if bytes[tok_start + 4..tok_start + 10]
+        .iter()
+        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
+    {
+        Some(&text[tok_start..end])
+    } else {
+        None
     }
 }
 
@@ -587,5 +603,45 @@ mod tests {
             vault.store_or_get_token(&s).expect("within entry limit");
         }
         assert!(vault.store_or_get_token("sec-overflow").is_err());
+    }
+
+    #[test]
+    fn r16_03_unmask_handles_pathological_kn_prefix_in_linear_time() {
+        let mut vault = UnmaskVault::new(600);
+        let tok = vault.store_or_get_token("secret-value").expect("store");
+        let prefix = "[KN:".repeat(250_000);
+        let input = format!("{prefix}{tok}");
+        let started = Instant::now();
+        let restored = vault.unmask_text(&input).expect("linear unmask");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "O(N^2) regression: elapsed={elapsed:?}"
+        );
+        assert_eq!(restored.as_str(), format!("{prefix}secret-value"));
+    }
+
+    #[test]
+    fn r16_20_failed_store_does_not_extend_vault_ttl() {
+        let mut vault = UnmaskVault::new(10);
+        let t0 = Instant::now();
+        let tok = vault
+            .store_or_get_token_at("secret-initial", t0)
+            .expect("initial store succeeds");
+
+        // 期限切れ1秒前に上限超過の保存を失敗させる
+        let t1 = t0 + Duration::from_secs(9);
+        let oversized = "X".repeat(MAX_VAULT_TOTAL_BYTES + 1);
+        assert!(
+            vault.store_or_get_token_at(&oversized, t1).is_err(),
+            "oversized store must fail"
+        );
+
+        // 失敗操作で TTL が延長されていなければ、t0 + 11s で期限切れになるはず
+        let t2 = t0 + Duration::from_secs(11);
+        let err = vault
+            .unmask_text_at(&tok, t2)
+            .expect_err("failed store must not extend Vault TTL");
+        assert!(err.contains("TTL"), "err={err}");
     }
 }

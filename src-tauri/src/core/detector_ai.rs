@@ -527,6 +527,7 @@ impl AdditiveSpanDetector for BuiltinAiDetector {
             let char_len = slice.chars().count();
             let labeled_value = cand.label_proximity >= 0.90
                 && (char_len >= 4
+                    || (cand.is_personal_info && char_len >= 1)
                     || (char_len >= 2 && slice.chars().all(|c| !c.is_ascii())));
 
             if is_secret || is_caution_above || high_entropy_secret || labeled_value {
@@ -564,6 +565,7 @@ struct CandidateSpan {
     end: usize,
     label_proximity: f64,
     structured_signal: f64,
+    is_personal_info: bool,
 }
 
 const SENSITIVE_LABELS: &[&str] = &[
@@ -652,6 +654,7 @@ fn extract_candidates_linear(
         let token = &text[span_start..span_end];
         let trimmed = trim_outer_quotes(token);
         if trimmed.is_empty() {
+            recent_label_state = None;
             continue;
         }
         let t_offset = trimmed.as_ptr() as usize - text.as_ptr() as usize;
@@ -660,13 +663,15 @@ fn extract_candidates_linear(
         // `key=value` / `key:value` 形式の内部区切りチェック
         if let Some((lhs, rhs, rhs_start)) = split_inline_assignment(trimmed, t_offset) {
             if is_sensitive_label(lhs) && !rhs.is_empty() {
+                let personal = is_personal_info_label(lhs);
                 candidates.push(CandidateSpan {
                     start: rhs_start,
                     end: t_end,
                     label_proximity: 1.0,
                     structured_signal: 0.85,
+                    is_personal_info: personal,
                 });
-                if is_personal_info_label(lhs) && !matches!(rhs, "です" | "ます") {
+                if personal && !matches!(rhs, "です" | "ます") {
                     recent_label_state = Some((t_end.saturating_add(16), true, 1));
                 } else {
                     recent_label_state = None;
@@ -676,25 +681,40 @@ fn extract_candidates_linear(
         }
 
         // 無空白の日本語助詞連結（例: "パスワードはSecret123", "暗証番号は9876"）の抽出 (#21)
-        if let Some((rhs_start, rhs_end)) = split_japanese_particle_assignment(trimmed, t_offset) {
+        if let Some((rhs_start, rhs_end, personal, had_polite_suffix)) =
+            split_japanese_particle_assignment(trimmed, t_offset)
+        {
             candidates.push(CandidateSpan {
                 start: rhs_start,
                 end: rhs_end,
                 label_proximity: 0.95,
                 structured_signal: 0.75,
+                is_personal_info: personal,
             });
-            recent_label_state = None;
+            if personal && !had_polite_suffix {
+                recent_label_state = Some((t_end.saturating_add(16), true, 1));
+            } else {
+                recent_label_state = None;
+            }
             continue;
         }
 
-        // URI認証情報 `scheme://user:pass@host` チェック
+        // URI認証情報 `scheme://user:pass@host` および URL クエリ/フラグメント機密パラメータチェック
+        let mut matched_uri = false;
         if let Some((cred_start, cred_end)) = find_uri_credentials(trimmed, t_offset) {
             candidates.push(CandidateSpan {
                 start: cred_start,
                 end: cred_end,
                 label_proximity: 0.6,
                 structured_signal: 1.0,
+                is_personal_info: false,
             });
+            matched_uri = true;
+        }
+        if extract_url_param_assignments(trimmed, t_offset, &mut candidates) {
+            matched_uri = true;
+        }
+        if matched_uri {
             recent_label_state = None;
             continue;
         }
@@ -721,12 +741,31 @@ fn extract_candidates_linear(
         }
 
         if let Some((until, personal, rem)) = recent_label_state.take() {
-            let min_chars = if personal { 2 } else { 3 };
+            let min_chars = if personal { 1 } else { 3 };
+            let excluded_personal_word = personal
+                && (trimmed.chars().all(|c| c.is_ascii_punctuation())
+                    || matches!(
+                        trimmed,
+                        "です"
+                            | "ます"
+                            | "でした"
+                            | "である"
+                            | "さん"
+                            | "様"
+                            | "殿"
+                            | "は"
+                            | "が"
+                            | "を"
+                            | "に"
+                            | "で"
+                            | "と"
+                            | "の"
+                            | "も"
+                    ));
             if span_start <= until
                 && rem > 0
                 && trimmed.chars().count() >= min_chars
-                && !(personal
-                    && matches!(trimmed, "です" | "ます" | "でした" | "である" | "さん" | "様" | "殿"))
+                && !excluded_personal_word
             {
                 candidates.push(CandidateSpan {
                     start: t_offset,
@@ -737,6 +776,7 @@ fn extract_candidates_linear(
                     } else {
                         0.65
                     },
+                    is_personal_info: personal,
                 });
                 if personal && rem > 1 {
                     recent_label_state = Some((t_end.saturating_add(16), true, rem - 1));
@@ -764,6 +804,7 @@ fn extract_candidates_linear(
                         end: s_off + sub.len(),
                         label_proximity: 0.0,
                         structured_signal: if sub.contains("://") { 0.4 } else { 0.0 },
+                        is_personal_info: false,
                     });
                 }
             }
@@ -777,6 +818,7 @@ fn extract_candidates_linear(
                     end: s_off + sub.len(),
                     label_proximity: 0.0,
                     structured_signal: if sub.contains("://") { 0.4 } else { 0.0 },
+                    is_personal_info: false,
                 });
             }
         }
@@ -793,8 +835,6 @@ fn is_token_delimiter(c: char) -> bool {
                 | '。'
                 | ';'
                 | '；'
-                | '?'
-                | '&'
                 | '('
                 | ')'
                 | '（'
@@ -813,10 +853,7 @@ fn is_token_delimiter(c: char) -> bool {
 }
 
 fn is_clause_boundary(c: char) -> bool {
-    matches!(
-        c,
-        ',' | '、' | '。' | ';' | '；' | '\n' | '\r' | '?' | '&'
-    )
+    matches!(c, ',' | '、' | '。' | ';' | '；' | '\n' | '\r')
 }
 
 fn is_personal_info_label(label: &str) -> bool {
@@ -825,7 +862,10 @@ fn is_personal_info_label(label: &str) -> bool {
         .any(|lbl| label.ends_with(lbl))
 }
 
-fn split_japanese_particle_assignment(token: &str, base_offset: usize) -> Option<(usize, usize)> {
+fn split_japanese_particle_assignment(
+    token: &str,
+    base_offset: usize,
+) -> Option<(usize, usize, bool, bool)> {
     for pat in ["は", "を"] {
         if let Some((lhs, rhs_raw)) = token.split_once(pat) {
             let clean_lhs = trim_outer_quotes(
@@ -833,11 +873,18 @@ fn split_japanese_particle_assignment(token: &str, base_offset: usize) -> Option
                     .trim(),
             );
             if is_sensitive_label(clean_lhs) {
-                let clean_rhs = trim_outer_quotes(rhs_raw)
-                    .trim_end_matches(|c| matches!(c, 'で' | 'す'));
+                let unquoted = trim_outer_quotes(rhs_raw);
+                let stripped = unquoted
+                    .strip_suffix("でした")
+                    .or_else(|| unquoted.strip_suffix("です"))
+                    .or_else(|| unquoted.strip_suffix("ます"))
+                    .unwrap_or(unquoted);
+                let had_polite_suffix = stripped.len() < unquoted.len();
+                let clean_rhs = trim_outer_quotes(stripped);
                 let allow_non_ascii = is_personal_info_label(clean_lhs);
                 let valid_rhs = if allow_non_ascii {
-                    clean_rhs.chars().count() >= 2
+                    clean_rhs.chars().count() >= 1
+                        && !clean_rhs.chars().all(|c| c.is_ascii_punctuation())
                 } else {
                     clean_rhs.chars().count() >= 3
                         && clean_rhs.chars().any(|c| c.is_ascii_alphanumeric())
@@ -845,7 +892,7 @@ fn split_japanese_particle_assignment(token: &str, base_offset: usize) -> Option
                 if valid_rhs {
                     let start = base_offset + (clean_rhs.as_ptr() as usize - token.as_ptr() as usize);
                     let end = start + clean_rhs.len();
-                    return Some((start, end));
+                    return Some((start, end, allow_non_ascii, had_polite_suffix));
                 }
             }
         }
@@ -858,17 +905,30 @@ fn trim_outer_quotes(s: &str) -> &str {
 }
 
 fn split_inline_assignment(token: &str, base_offset: usize) -> Option<(&str, &str, usize)> {
+    let mut prev_sep_end = 0usize;
     for (idx, c) in token.char_indices() {
         if matches!(c, '=' | ':' | '：') {
-            let lhs = trim_outer_quotes(token[..idx].trim());
+            // URL (`scheme://...`) 本体の `:` 以降に差し掛かったら URI/クエリ専用抽出へ委譲する
+            if token[..idx].contains("://") {
+                break;
+            }
             let rhs_raw = token[idx + c.len_utf8()..].trim();
+            if rhs_raw.starts_with("//") {
+                break;
+            }
+            let full_lhs = trim_outer_quotes(token[..idx].trim());
+            let seg_lhs = trim_outer_quotes(token[prev_sep_end..idx].trim());
             let rhs = trim_outer_quotes(rhs_raw);
             let rhs_offset = base_offset + (rhs.as_ptr() as usize - token.as_ptr() as usize);
-            // `https://` 等を誤認しないよう `//` 始まりの右辺は除外
-            if rhs.starts_with("//") {
-                return None;
+            if !rhs.is_empty() {
+                if is_sensitive_label(seg_lhs) {
+                    return Some((seg_lhs, rhs, rhs_offset));
+                }
+                if is_sensitive_label(full_lhs) {
+                    return Some((full_lhs, rhs, rhs_offset));
+                }
             }
-            return Some((lhs, rhs, rhs_offset));
+            prev_sep_end = idx + c.len_utf8();
         }
     }
     None
@@ -891,6 +951,41 @@ fn find_uri_credentials(token: &str, base_offset: usize) -> Option<(usize, usize
     }
 }
 
+fn extract_url_param_assignments(
+    token: &str,
+    base_offset: usize,
+    out: &mut Vec<CandidateSpan>,
+) -> bool {
+    let Some(scheme_pos) = token.find("://") else {
+        return false;
+    };
+    let after_scheme = &token[scheme_pos + 3..];
+    let Some(tail_rel) = after_scheme.find(['?', '#']) else {
+        return false;
+    };
+    let tail = &after_scheme[tail_rel + 1..];
+    let mut found = false;
+    for seg in tail.split(['&', '?', '#']) {
+        let Some((k_raw, v_raw)) = seg.split_once('=') else {
+            continue;
+        };
+        let k = trim_outer_quotes(k_raw.trim());
+        let v = trim_outer_quotes(v_raw.trim());
+        if is_sensitive_label(k) && !v.is_empty() {
+            let v_start = base_offset + (v.as_ptr() as usize - token.as_ptr() as usize);
+            out.push(CandidateSpan {
+                start: v_start,
+                end: v_start + v.len(),
+                label_proximity: 1.0,
+                structured_signal: 0.85,
+                is_personal_info: is_personal_info_label(k),
+            });
+            found = true;
+        }
+    }
+    found
+}
+
 fn is_sensitive_label(s: &str) -> bool {
     let trimmed = trim_outer_quotes(s.trim());
     let b = trimmed.as_bytes();
@@ -900,7 +995,17 @@ fn is_sensitive_label(s: &str) -> bool {
             return false;
         }
         let split_at = b.len() - lb.len();
-        trimmed.is_char_boundary(split_at) && b[split_at..].eq_ignore_ascii_case(lb)
+        if !trimmed.is_char_boundary(split_at) || !b[split_at..].eq_ignore_ascii_case(lb) {
+            return false;
+        }
+        if lbl.is_ascii()
+            && split_at > 0
+            && b[split_at - 1].is_ascii_alphabetic()
+            && !(b[split_at - 1].is_ascii_lowercase() && b[split_at].is_ascii_uppercase())
+        {
+            return false;
+        }
+        true
     })
 }
 
@@ -1191,6 +1296,217 @@ mod tests {
         assert!(
             !clause_spans.iter().any(|s| &clause_sample[s.start..s.end] == "通常単語"),
             "Label window leaked across clause boundary: {clause_spans:?}"
+        );
+    }
+
+    #[test]
+    fn r16_01_preserves_ampersand_question_passwords_and_uri_credentials_while_detecting_url_params() {
+        let detector = BuiltinAiDetector::new();
+        let cfg = DetectorConfig::default();
+
+        let amp_pw = "パスワード: Ab&zQ9!xL";
+        let amp_spans = detector.detect_spans(amp_pw, &cfg).expect("amp pw");
+        assert!(
+            amp_spans.iter().any(|s| &amp_pw[s.start..s.end] == "Ab&zQ9!xL"),
+            "Ampersand password split: {amp_spans:?}"
+        );
+
+        let q_pw = "password: a?Xy9kLm";
+        let q_spans = detector.detect_spans(q_pw, &cfg).expect("q pw");
+        assert!(
+            q_spans.iter().any(|s| &q_pw[s.start..s.end] == "a?Xy9kLm"),
+            "Question password split: {q_spans:?}"
+        );
+
+        let uri = "postgres://admin:P&ssw0rd!@db.local:5432/prod";
+        let uri_spans = detector.detect_spans(uri, &cfg).expect("uri");
+        assert!(
+            uri_spans.iter().any(|s| &uri[s.start..s.end] == "admin:P&ssw0rd!"),
+            "URI credentials with '&' missed: {uri_spans:?}"
+        );
+
+        let url = "https://example.com/cb?api_key=AbcDef123456&token=XyZ987654321";
+        let url_spans = detector.detect_spans(url, &cfg).expect("url");
+        assert!(
+            url_spans.iter().any(|s| &url[s.start..s.end] == "AbcDef123456"),
+            "URL query api_key missed: {url_spans:?}"
+        );
+        assert!(
+            url_spans.iter().any(|s| &url[s.start..s.end] == "XyZ987654321"),
+            "URL query token missed: {url_spans:?}"
+        );
+    }
+
+    #[test]
+    fn r16_07_detects_single_char_japanese_names_and_mixed_script_names() {
+        let detector = BuiltinAiDetector::new();
+        let cfg = DetectorConfig::default();
+
+        let s1 = "氏名: 林 太郎 / 氏名: 山田 誠 / 氏名: A子";
+        let spans1 = detector.detect_spans(s1, &cfg).expect("r16_07");
+        for target in ["林", "太郎", "山田", "誠", "A子"] {
+            assert!(
+                spans1.iter().any(|s| &s1[s.start..s.end] == target),
+                "Personal info missed '{target}': {spans1:?}"
+            );
+        }
+
+        let s2 = "氏名: 山田 太郎 が担当";
+        let spans2 = detector.detect_spans(s2, &cfg).expect("s2");
+        assert!(
+            !spans2.iter().any(|s| &s2[s.start..s.end] == "が担当"),
+            "Trailing predicate leaked: {spans2:?}"
+        );
+    }
+
+    #[test]
+    fn r16_12_particle_assignment_preserves_su_de_names_and_spaced_given_name() {
+        let detector = BuiltinAiDetector::new();
+        let cfg = DetectorConfig::default();
+
+        let n1 = "氏名はやす";
+        let sp1 = detector.detect_spans(n1, &cfg).expect("n1");
+        assert!(
+            sp1.iter().any(|s| &n1[s.start..s.end] == "やす"),
+            "Name ending in 'す' truncated/missed: {sp1:?}"
+        );
+
+        let n2 = "氏名はかえで";
+        let sp2 = detector.detect_spans(n2, &cfg).expect("n2");
+        assert!(
+            sp2.iter().any(|s| &n2[s.start..s.end] == "かえで"),
+            "Name ending in 'で' truncated: {sp2:?}"
+        );
+
+        let n3 = "氏名は山田 太郎";
+        let sp3 = detector.detect_spans(n3, &cfg).expect("n3");
+        assert!(
+            sp3.iter().any(|s| &n3[s.start..s.end] == "山田"),
+            "Surname missed: {sp3:?}"
+        );
+        assert!(
+            sp3.iter().any(|s| &n3[s.start..s.end] == "太郎"),
+            "Spaced given name after particle missed: {sp3:?}"
+        );
+    }
+
+    #[test]
+    fn r16_13_detects_prefixed_keys_and_url_fragment_tokens() {
+        let detector = BuiltinAiDetector::new();
+        let cfg = DetectorConfig::default();
+
+        let p1 = "db:pin=1234 / app:password=abc12345";
+        let sp1 = detector.detect_spans(p1, &cfg).expect("prefixed keys");
+        assert!(
+            sp1.iter().any(|s| &p1[s.start..s.end] == "1234"),
+            "Prefixed pin missed: {sp1:?}"
+        );
+        assert!(
+            sp1.iter().any(|s| &p1[s.start..s.end] == "abc12345"),
+            "Prefixed password missed: {sp1:?}"
+        );
+
+        let frag = "https://example.com/app#access_token=AbcDef12345";
+        let sp2 = detector.detect_spans(frag, &cfg).expect("fragment token");
+        assert!(
+            sp2.iter().any(|s| &frag[s.start..s.end] == "AbcDef12345"),
+            "URL fragment access_token missed: {sp2:?}"
+        );
+    }
+
+    #[test]
+    fn r16_19_empty_quoted_value_clears_label_window() {
+        let detector = BuiltinAiDetector::new();
+        let cfg = DetectorConfig::default();
+
+        let text = r#"password: "" normalword"#;
+        let spans = detector.detect_spans(text, &cfg).expect("empty quote case");
+        assert!(
+            !spans.iter().any(|s| &text[s.start..s.end] == "normalword"),
+            "Empty quoted value should clear label window and not flag normalword: {spans:?}"
+        );
+    }
+
+    #[test]
+    fn r16_14_preserves_camelcase_sensitive_keys_while_blocking_spin() {
+        let detector = BuiltinAiDetector::new();
+        let cfg = DetectorConfig::default();
+
+        let camel = "userPassword=Secret12345 accessToken=Tok987654 clientSecret=ClSec999 userPin=9876";
+        let sp = detector.detect_spans(camel, &cfg).expect("camelCase keys");
+        for expected in ["Secret12345", "Tok987654", "ClSec999", "9876"] {
+            assert!(
+                sp.iter().any(|s| &camel[s.start..s.end] == expected),
+                "camelCase key value missed ({expected}): {sp:?}"
+            );
+        }
+
+        let safe = "spin: 12345 Chopin: Nocturne";
+        let sp_safe = detector.detect_spans(safe, &cfg).expect("safe words");
+        assert!(
+            sp_safe.is_empty(),
+            "False positive on spin/Chopin: {sp_safe:?}"
+        );
+    }
+
+    #[test]
+    fn r16_12_polite_suffix_closes_personal_info_followup_window() {
+        let detector = BuiltinAiDetector::new();
+        let cfg = DetectorConfig::default();
+
+        let sentence = "氏名は山田です 担当";
+        let sp = detector.detect_spans(sentence, &cfg).expect("polite suffix");
+        assert!(
+            sp.iter().any(|s| &sentence[s.start..s.end] == "山田"),
+            "Surname missed: {sp:?}"
+        );
+        assert!(
+            !sp.iter().any(|s| &sentence[s.start..s.end] == "担当"),
+            "Follow-up window stayed open after polite suffix: {sp:?}"
+        );
+
+        let full = "氏名は山田 太郎";
+        let sp2 = detector.detect_spans(full, &cfg).expect("full name");
+        assert!(sp2.iter().any(|s| &full[s.start..s.end] == "山田"));
+        assert!(sp2.iter().any(|s| &full[s.start..s.end] == "太郎"));
+    }
+
+    #[test]
+    fn r16_13_preserves_secret_url_inline_assignment() {
+        let detector = BuiltinAiDetector::new();
+        let cfg = DetectorConfig::default();
+
+        let hook = "webhook_secret=https://internal.corp/hook";
+        let sp_hook = detector.detect_spans(hook, &cfg).expect("webhook_secret");
+        assert!(
+            sp_hook
+                .iter()
+                .any(|s| &hook[s.start..s.end] == "https://internal.corp/hook"),
+            "Secret URL inline assignment missed: {sp_hook:?}"
+        );
+
+        let redir = "redirect_url=https://example.com?token=Secret12345";
+        let sp_redir = detector.detect_spans(redir, &cfg).expect("redirect_url");
+        assert!(
+            sp_redir
+                .iter()
+                .any(|s| &redir[s.start..s.end] == "Secret12345"),
+            "Query token in redirect URL missed: {sp_redir:?}"
+        );
+        assert!(
+            !sp_redir
+                .iter()
+                .any(|s| &redir[s.start..s.end] == "https://example.com?token=Secret12345"),
+            "Non-secret redirect URL itself should not be matched wholesale: {sp_redir:?}"
+        );
+
+        let frag = "https://example.com/app#access_token=AbcDef12345";
+        let sp_frag = detector.detect_spans(frag, &cfg).expect("fragment");
+        assert!(
+            sp_frag
+                .iter()
+                .any(|s| &frag[s.start..s.end] == "AbcDef12345"),
+            "Fragment access_token missed: {sp_frag:?}"
         );
     }
 }
