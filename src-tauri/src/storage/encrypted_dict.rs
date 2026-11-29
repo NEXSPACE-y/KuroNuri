@@ -136,6 +136,8 @@ pub fn normalize_dict_term(term: &str) -> Zeroizing<String> {
 
 pub const MAX_DICT_ENTRIES: usize = 2_000;
 pub const MAX_DICT_TERM_BYTES: usize = 256;
+const MAX_RAW_DICT_TERM_BYTES: usize = 4 * 1024;
+const MAX_DICT_FILE_BYTES: u64 = 4 * 1024 * 1024;
 
 /// DPAPI で暗号化保存されるカスタム辞書（平文でのディスク保存は行わない）
 #[derive(Default)]
@@ -168,7 +170,12 @@ impl EncryptedDictionary {
         }
     }
 
-    pub fn try_add_term(&mut self, term: &str) -> Result<bool, String> {
+    fn try_insert_unsorted(&mut self, term: &str) -> Result<bool, String> {
+        if term.len() > MAX_RAW_DICT_TERM_BYTES {
+            return Err(format!(
+                "辞書単語の入力サイズが上限 ({MAX_RAW_DICT_TERM_BYTES} バイト) を超えています"
+            ));
+        }
         let trimmed = normalize_dict_term(term);
         if trimmed.is_empty() {
             return Ok(false);
@@ -191,10 +198,21 @@ impl EncryptedDictionary {
             ));
         }
         self.terms.push(trimmed);
+        Ok(true)
+    }
+
+    fn sort_terms(&mut self) {
         // 最長一致優先（バイト長降順）
         self.terms
             .sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
-        Ok(true)
+    }
+
+    pub fn try_add_term(&mut self, term: &str) -> Result<bool, String> {
+        let added = self.try_insert_unsorted(term)?;
+        if added {
+            self.sort_terms();
+        }
+        Ok(added)
     }
 
     pub fn add_term(&mut self, term: &str) -> bool {
@@ -413,6 +431,12 @@ impl EncryptedDictionary {
                     "暗号化辞書パスが通常ファイルではありません（フェイルクローズ）".to_string(),
                 );
             }
+            Ok(meta) if meta.len() > MAX_DICT_FILE_BYTES => {
+                return Err(format!(
+                    "暗号化辞書ファイルがサイズ上限 ({} MB) を超えています（フェイルクローズ）",
+                    MAX_DICT_FILE_BYTES / (1024 * 1024)
+                ));
+            }
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::new()),
             Err(e) => {
@@ -444,7 +468,7 @@ impl EncryptedDictionary {
             let mut load_err: Option<String> = None;
             for mut term in payload.terms.drain(..) {
                 if load_err.is_none() {
-                    if let Err(err) = dict.try_add_term(&term) {
+                    if let Err(err) = dict.try_insert_unsorted(&term) {
                         load_err = Some(err);
                     }
                 }
@@ -456,9 +480,10 @@ impl EncryptedDictionary {
         } else {
             // 旧改行フォーマットへの後方互換フォールバック
             for line in text.lines() {
-                dict.try_add_term(line)?;
+                dict.try_insert_unsorted(line)?;
             }
         }
+        dict.sort_terms();
         Ok(dict)
     }
 }
@@ -786,5 +811,35 @@ mod tests {
             timeout_res,
             Err(DetectorError::TimeoutFailClosed { .. })
         ));
+    }
+
+    #[test]
+    fn r16_16_rejects_oversized_raw_term_and_oversized_dict_file() {
+        let mut dict = EncryptedDictionary::new();
+        // 不可視文字だらけで NFKC/除去後に 3B へ縮むが、生入力が 15KB (>4096B) の語は事前拒否
+        let raw_bomb = format!("{}abc", "\u{200B}".repeat(5_000));
+        assert!(
+            dict.try_add_term(&raw_bomb).is_err(),
+            "Oversized raw term before normalization must be rejected"
+        );
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "kuronuri_dict_r16_16_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("dictionary.enc");
+        fs::write(&path, vec![0xAAu8; 4 * 1024 * 1024 + 1]).expect("write large file");
+        let err = EncryptedDictionary::load_encrypted(&path)
+            .err()
+            .expect("oversized dict file must fail closed before fs::read");
+        assert!(err.contains("上限"), "err={err}");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
