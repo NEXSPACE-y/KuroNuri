@@ -326,22 +326,27 @@ fn detect_ocr_suggestions_winrt(
                 )
             })?;
 
-        let writer = DataWriter::new().map_err(|e| format!("DataWriter 作成失敗: {e}"))?;
-        writer
-            .WriteBytes(ocr_pixels)
-            .map_err(|e| format!("OCR バッファ書き込み失敗: {e}"))?;
-        let ibuffer = writer
-            .DetachBuffer()
-            .map_err(|e| format!("OCR IBuffer 生成失敗: {e}"))?;
-
-        let bitmap = SoftwareBitmap::CreateCopyWithAlphaFromBuffer(
-            &ibuffer,
-            BitmapPixelFormat::Rgba8,
-            ocr_w as i32,
-            ocr_h as i32,
-            BitmapAlphaMode::Ignore,
-        )
-        .map_err(|e| format!("SoftwareBitmap 生成に失敗しました: {e}"))?;
+        let bitmap = {
+            let writer = DataWriter::new().map_err(|e| format!("DataWriter 作成失敗: {e}"))?;
+            writer
+                .WriteBytes(ocr_pixels)
+                .map_err(|e| format!("OCR バッファ書き込み失敗: {e}"))?;
+            drop(scaled_storage);
+            let ibuffer = writer
+                .DetachBuffer()
+                .map_err(|e| format!("OCR IBuffer 生成失敗: {e}"))?;
+            drop(writer);
+            let bmp = SoftwareBitmap::CreateCopyWithAlphaFromBuffer(
+                &ibuffer,
+                BitmapPixelFormat::Rgba8,
+                ocr_w as i32,
+                ocr_h as i32,
+                BitmapAlphaMode::Ignore,
+            )
+            .map_err(|e| format!("SoftwareBitmap 生成に失敗しました: {e}"))?;
+            drop(ibuffer);
+            bmp
+        };
 
         let ocr_res = (|| {
             let async_op = engine
@@ -423,20 +428,22 @@ pub fn detect_ocr_suggestions(
         }
         let width = image.width;
         let height = image.height;
-        let pixels = Zeroizing::new(image.pixels.as_slice().to_vec());
-        let dict_snapshot = dict.clone_protected();
-        let cfg_clone = detector_cfg.clone();
+        let pixels = image.pixels.as_slice();
 
-        let join_res = std::thread::Builder::new()
-            .name("kuronuri-ocr-mta".to_string())
-            .spawn(move || detect_ocr_suggestions_winrt(width, height, &pixels, &dict_snapshot, &cfg_clone))
-            .map_err(|e| format!("OCR ワーカースレッド起動に失敗しました: {e}"))?
-            .join();
+        std::thread::scope(|s| {
+            let join_res = std::thread::Builder::new()
+                .name("kuronuri-ocr-mta".to_string())
+                .spawn_scoped(s, move || {
+                    detect_ocr_suggestions_winrt(width, height, pixels, dict, detector_cfg)
+                })
+                .map_err(|e| format!("OCR ワーカースレッド起動に失敗しました: {e}"))?
+                .join();
 
-        match join_res {
-            Ok(inner) => inner,
-            Err(_) => Err("OCR ワーカースレッドが異常終了しました".to_string()),
-        }
+            match join_res {
+                Ok(inner) => inner,
+                Err(_) => Err("OCR ワーカースレッドが異常終了しました".to_string()),
+            }
+        })
     }
 
     #[cfg(not(windows))]
