@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 const MAX_CONFIG_FILE_BYTES: u64 = 1024 * 1024;
@@ -210,10 +210,16 @@ fn write_new_file_atomically(path: &Path, bytes: &[u8], label: &str) -> Result<(
 
 /// 破損した `config.toml` を上書き前に一意な退避ファイルへ原子的 (`create_new`) に書き出して保全する
 pub fn backup_corrupted_config(path: &Path) -> Result<Option<PathBuf>, String> {
-    if check_regular_file_or_missing(path, "config.toml")?.is_none() {
+    let Some(meta) = check_regular_file_or_missing(path, "config.toml")? else {
         return Ok(None);
+    };
+    if meta.len() > MAX_CONFIG_FILE_BYTES {
+        return Err(format!(
+            "破損した config.toml のファイルサイズが上限 ({MAX_CONFIG_FILE_BYTES} バイト) を超えているためバックアップを拒否しました: {} バイト",
+            meta.len()
+        ));
     }
-    let bytes = fs::read(path)
+    let src = fs::File::open(path)
         .map_err(|e| format!("破損した config.toml の読み込みに失敗しました: {e}"))?;
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -227,7 +233,31 @@ pub fn backup_corrupted_config(path: &Path) -> Result<Option<PathBuf>, String> {
         seq
     );
     let backup_path = path.with_file_name(backup_name);
-    write_new_file_atomically(&backup_path, &bytes, "破損 config.toml バックアップ")?;
+    let mut dst = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&backup_path)
+        .map_err(|e| format!("破損 config.toml バックアップファイル作成に失敗しました: {e}"))?;
+    let copied = match std::io::copy(&mut src.take(MAX_CONFIG_FILE_BYTES + 1), &mut dst) {
+        Ok(n) => n,
+        Err(e) => {
+            drop(dst);
+            let _ = fs::remove_file(&backup_path);
+            return Err(format!("破損 config.toml バックアップ書き込みに失敗しました: {e}"));
+        }
+    };
+    if copied > MAX_CONFIG_FILE_BYTES {
+        drop(dst);
+        let _ = fs::remove_file(&backup_path);
+        return Err(format!(
+            "破損した config.toml のコピーサイズが上限 ({MAX_CONFIG_FILE_BYTES} バイト) を超えました"
+        ));
+    }
+    if let Err(e) = dst.sync_all() {
+        drop(dst);
+        let _ = fs::remove_file(&backup_path);
+        return Err(format!("破損 config.toml バックアップの sync_all に失敗しました: {e}"));
+    }
     Ok(Some(backup_path))
 }
 
@@ -408,6 +438,31 @@ mod tests {
             .err()
             .expect("oversized config.toml must be rejected");
         assert!(err.contains("上限"), "err={err}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r16_17_backup_corrupted_config_rejects_oversized_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "kuronuri_cfg_r16_17_oversized_{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("config.toml");
+        let oversized = vec![b'#'; 1024 * 1024 + 1];
+        fs::write(&path, &oversized).expect("write oversized config");
+
+        let err = backup_corrupted_config(&path)
+            .err()
+            .expect("oversized config.toml backup must be rejected");
+        assert!(err.contains("上限"), "err={err}");
+
+        let has_bak = fs::read_dir(&dir)
+            .expect("read dir")
+            .filter_map(|e| e.ok())
+            .any(|e| e.file_name().to_string_lossy().ends_with(".bak"));
+        assert!(!has_bak, "No .bak file should remain after rejection");
 
         let _ = fs::remove_dir_all(&dir);
     }
