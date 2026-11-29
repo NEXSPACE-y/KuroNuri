@@ -235,7 +235,17 @@ impl RawRgbaImage {
 
     /// 任意のエンコード済み画像バイト列から生 RGBA8 のみを抽出（メタデータ・余剰データ破棄）
     pub fn decode_from_encoded(bytes: &[u8]) -> Result<Self, String> {
-        let mut dyn_img = image::load_from_memory(bytes)
+        let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+            .with_guessed_format()
+            .map_err(|e| format!("画像フォーマット判定に失敗しました: {e}"))?;
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(MAX_IMAGE_DIM);
+        limits.max_image_height = Some(MAX_IMAGE_DIM);
+        limits.max_alloc = Some((MAX_IMAGE_PIXELS as u64).saturating_mul(4).saturating_add(16 * 1024 * 1024));
+        reader.limits(limits);
+
+        let mut dyn_img = reader
+            .decode()
             .map_err(|e| format!("画像デコードに失敗しました: {e}"))?;
         let rgba = match dyn_img {
             image::DynamicImage::ImageRgba8(img) => img,
@@ -674,5 +684,41 @@ mod tests {
         // 内部領域ピクセルが元赤から変化していること
         let center_idx = (15 * 40 + 15) * 4;
         assert_ne!(&img.pixels[center_idx..center_idx + 4], &[255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn r14_decode_from_encoded_rejects_oversized_png_dimensions_before_alloc() {
+        fn crc32_ieee(data: &[u8]) -> u32 {
+            let mut crc = 0xFFFF_FFFFu32;
+            for &b in data {
+                crc ^= b as u32;
+                for _ in 0..8 {
+                    let mask = (crc & 1).wrapping_neg();
+                    crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+                }
+            }
+            !crc
+        }
+
+        // ヘッダ上で 20000x20000 (MAX_IMAGE_DIM 超過) を宣言する最小 PNG バイト列
+        let mut png = Vec::new();
+        png.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+        let mut ihdr = Vec::with_capacity(17);
+        ihdr.extend_from_slice(b"IHDR");
+        ihdr.extend_from_slice(&20_000u32.to_be_bytes());
+        ihdr.extend_from_slice(&20_000u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]); // 8bit RGBA
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(&ihdr);
+        png.extend_from_slice(&crc32_ieee(&ihdr).to_be_bytes());
+        let iend = b"IEND";
+        png.extend_from_slice(&0u32.to_be_bytes());
+        png.extend_from_slice(iend);
+        png.extend_from_slice(&crc32_ieee(iend).to_be_bytes());
+
+        let err = RawRgbaImage::decode_from_encoded(&png)
+            .err()
+            .expect("oversized PNG header dimensions must be rejected");
+        assert!(err.contains("デコード") || err.contains("判定"), "err={err}");
     }
 }

@@ -82,6 +82,11 @@ impl AppConfig {
         if self.max_ai_input_bytes < 1024 || self.max_ai_input_bytes > 20_000_000 {
             return Err("max_ai_input_bytes は 1024〜20000000 の範囲で指定してください".into());
         }
+        if self.solid_fill_rgba[3] != 255 {
+            return Err(
+                "solid_fill_rgba のアルファ値は 255（完全不透明）である必要があります".into(),
+            );
+        }
         let cap_hk = crate::os::hotkey::parse_hotkey_spec(&self.capture_hotkey)?;
         let txt_hk = crate::os::hotkey::parse_hotkey_spec(&self.text_mask_hotkey)?;
         let unm_hk = crate::os::hotkey::parse_hotkey_spec(&self.unmask_hotkey)?;
@@ -230,6 +235,11 @@ mod tests {
         // 重複ホットキーの拒否（正規化後に同一となる指定）
         cfg = AppConfig::default();
         cfg.text_mask_hotkey = "shift+ctrl+s".to_string();
+        assert!(cfg.validate().is_err());
+
+        // 半透明塗りつぶし色の拒否（R14 #11）
+        cfg = AppConfig::default();
+        cfg.solid_fill_rgba = [0, 0, 0, 128];
         assert!(cfg.validate().is_err());
     }
 

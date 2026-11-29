@@ -253,14 +253,14 @@ static REGEX_BANK: OnceLock<RegexBank> = OnceLock::new();
 fn regex_bank() -> &'static RegexBank {
     REGEX_BANK.get_or_init(|| RegexBank {
         pem_key: Regex::new(
-            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----",
         )
         .expect("pem regex"),
         jwt: Regex::new(r"eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}")
             .expect("jwt regex"),
         api_secret: Regex::new(
             r"(?x)
-            (?:(?i:Bearer)\s+[A-Za-z0-9._~+/=-]{16,})
+            (?:(?i:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{16,})
             | (?:sk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{16,})
             | (?:gh[pousr]_[A-Za-z0-9]{20,})
             | (?:github_pat_[A-Za-z0-9_]{20,})
@@ -275,11 +275,13 @@ fn regex_bank() -> &'static RegexBank {
         .expect("api_secret regex"),
         email: Regex::new(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
             .expect("email regex"),
-        ipv6_candidate: Regex::new(r"(?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4}")
-            .expect("ipv6 regex"),
+        ipv6_candidate: Regex::new(
+            r"::(?:[0-9A-Fa-f]{1,4}(?::[0-9A-Fa-f]{1,4})*)?|(?:[0-9A-Fa-f]{1,4}:)+:(?:[0-9A-Fa-f]{1,4}(?::[0-9A-Fa-f]{1,4})*)?|[0-9A-Fa-f]{1,4}(?::[0-9A-Fa-f]{1,4}){7}",
+        )
+        .expect("ipv6 regex"),
         ipv4: Regex::new(r"(?:\d{1,3}\.){3}\d{1,3}").expect("ipv4 regex"),
         phone: Regex::new(
-            r"(?:\+\d{1,3}[-\s]?\d{1,4}[-\s]?\d{1,4}[-\s]?\d{3,4})|(?:0\d{1,4}[-\s]\d{1,4}[-\s]\d{3,4})|(?:0[5789]0\d{8})|(?:0\d{9})",
+            r"(?:\+\d{1,3}[-\s]?\d{1,4}[-\s]?\d{1,4}[-\s]?\d{3,4})|(?:0\d{1,4}[-\s]\d{1,4}[-\s]\d{3,4})|(?:\(0\d{1,4}\)[-\s]?\d{1,4}[-\s]?\d{3,4})|(?:0\d{1,4}\(\d{1,4}\)[-\s]?\d{3,4})|(?:0[5789]0[-\s]?\d{4}[-\s]?\d{4})|(?:0\d{1,3}-\d{6,8})|(?:0\d{5,6}-\d{4})|(?:0[5789]0\d{8})|(?:0\d{9})",
         )
         .expect("phone regex"),
         card_candidate: Regex::new(r"(?:\d[ -]?){13,19}").expect("card regex"),
@@ -725,5 +727,23 @@ mod tests {
             mask_text(&amp, &dict, &small_cfg, &mut vault),
             Err(MaskError::AiFailClosed(DetectorError::InputTooLarge { .. }))
         ));
+    }
+
+    #[test]
+    fn r14_catches_colon_adjacent_ipv6_bracket_and_single_hyphen_phones_basic_auth_and_pgp_key() {
+        let dict = EncryptedDictionary::new();
+        let mut vault = UnmaskVault::new(600);
+        let cfg = DetectorConfig::default();
+
+        let input = "接続先:2001:db8::1 時刻は12:34:56 / 電話03(1234)5678 / (03) 1234-5678 / 090-12345678 / 031234-5678 / Authorization: Basic dXNlcjpzZWNyZXRwYXNz / -----BEGIN PGP PRIVATE KEY BLOCK-----\nabcdef123456\n-----END PGP PRIVATE KEY BLOCK-----";
+        let res = mask_text(input, &dict, &cfg, &mut vault).expect("r14 regex");
+        assert!(!res.masked_text.contains("2001:db8::1"), "{}", res.masked_text);
+        assert!(res.masked_text.contains("12:34:56"), "{}", res.masked_text);
+        assert!(!res.masked_text.contains("03(1234)5678"), "{}", res.masked_text);
+        assert!(!res.masked_text.contains("(03) 1234-5678"), "{}", res.masked_text);
+        assert!(!res.masked_text.contains("090-12345678"), "{}", res.masked_text);
+        assert!(!res.masked_text.contains("031234-5678"), "{}", res.masked_text);
+        assert!(!res.masked_text.contains("dXNlcjpzZWNyZXRwYXNz"), "{}", res.masked_text);
+        assert!(!res.masked_text.contains("PGP PRIVATE KEY BLOCK"), "{}", res.masked_text);
     }
 }

@@ -221,11 +221,18 @@ pub struct VaultStats {
     pub wiped_generation: u64,
 }
 
+const MAX_VAULT_ENTRIES: usize = 8_192;
+const MAX_VAULT_TOTAL_BYTES: usize = 32 * 1024 * 1024;
+const MAX_UNMASK_INPUT_BYTES: usize = 20 * 1024 * 1024;
+const MAX_UNMASK_OUTPUT_BYTES: usize = 20 * 1024 * 1024;
+const MAX_TOKEN_RETRIES: usize = 128;
+
 /// RAM 常時暗号化・VirtualLock・TTL・zeroize を備えた要塞化 Vault（ディスク書き出し一切禁止）
 pub struct UnmaskVault {
     session_hmac_key: Zeroizing<[u8; 32]>,
     digest_to_token: HashMap<[u8; 32], String>,
     token_to_slot: HashMap<String, ProtectedMemorySlot>,
+    total_plain_bytes: usize,
     ttl: Duration,
     last_activity: Instant,
     wiped_generation: u64,
@@ -246,6 +253,7 @@ impl UnmaskVault {
             session_hmac_key: key,
             digest_to_token: HashMap::new(),
             token_to_slot: HashMap::new(),
+            total_plain_bytes: 0,
             ttl: Duration::from_secs(ttl_secs.max(1)),
             last_activity: Instant::now(),
             wiped_generation: 0,
@@ -293,16 +301,38 @@ impl UnmaskVault {
             return Ok(existing_token.clone());
         }
 
-        let token = loop {
+        if self.token_to_slot.len() >= MAX_VAULT_ENTRIES {
+            return Err(format!(
+                "Vault の保持エントリ数が上限 ({MAX_VAULT_ENTRIES} 件) に達しました。クリアしてから再実行してください"
+            ));
+        }
+        let next_total = self
+            .total_plain_bytes
+            .checked_add(secret_plain.len())
+            .filter(|&n| n <= MAX_VAULT_TOTAL_BYTES)
+            .ok_or_else(|| {
+                format!(
+                    "Vault の総保持容量が上限 ({} MB) を超えます。クリアしてから再実行してください",
+                    MAX_VAULT_TOTAL_BYTES / (1024 * 1024)
+                )
+            })?;
+
+        let mut token = None;
+        for _ in 0..MAX_TOKEN_RETRIES {
             let mut rnd = [0u8; 4];
             OsRng.fill_bytes(&mut rnd);
             let candidate = format!("[KN:{:02x}{:02x}{:02x}]", rnd[0], rnd[1], rnd[2]);
             if !self.token_to_slot.contains_key(&candidate) {
-                break candidate;
+                token = Some(candidate);
+                break;
             }
-        };
+        }
+        let token = token.ok_or_else(|| {
+            "トークン生成の衝突が上限に達しました。Vault をクリアしてください".to_string()
+        })?;
 
         let slot = ProtectedMemorySlot::seal(secret_plain.as_bytes())?;
+        self.total_plain_bytes = next_total;
         self.digest_to_token.insert(digest, token.clone());
         self.token_to_slot.insert(token.clone(), slot);
         Ok(token)
@@ -326,29 +356,48 @@ impl UnmaskVault {
             return Err("Vault が空のため復元できるトークンがありません".to_string());
         }
 
-        // 1パス目で復元後総バイト長を厳密算出し、String再確保による旧ヒープバッファへの平文残留を防止
+        if masked_text.len() > MAX_UNMASK_INPUT_BYTES {
+            return Err(format!(
+                "アンマスク入力テキストが上限 ({} MB) を超えています",
+                MAX_UNMASK_INPUT_BYTES / (1024 * 1024)
+            ));
+        }
+
+        // 1パス目で復元後総バイト長を厳密算出し、String再確保による旧ヒープバッファへの平文残留と展開増幅 OOM を防止
+        let add_checked_len = |acc: &mut usize, inc: usize| -> Result<(), String> {
+            *acc = acc
+                .checked_add(inc)
+                .filter(|&n| n <= MAX_UNMASK_OUTPUT_BYTES)
+                .ok_or_else(|| {
+                    format!(
+                        "アンマスク後のテキストサイズが上限 ({} MB) を超えています",
+                        MAX_UNMASK_OUTPUT_BYTES / (1024 * 1024)
+                    )
+                })?;
+            Ok(())
+        };
         let mut exact_len = 0usize;
         let mut scan_cursor = 0usize;
         while scan_cursor < masked_text.len() {
             if let Some(rel_start) = masked_text[scan_cursor..].find("[KN:") {
                 let tok_start = scan_cursor + rel_start;
-                exact_len = exact_len.saturating_add(tok_start - scan_cursor);
+                add_checked_len(&mut exact_len, tok_start - scan_cursor)?;
                 if let Some(rel_end) = masked_text[tok_start..].find(']') {
                     let tok_end = tok_start + rel_end + 1;
                     let candidate = &masked_text[tok_start..tok_end];
                     if let Some(slot) = self.token_to_slot.get(candidate) {
-                        exact_len = exact_len.saturating_add(slot.plain_len);
+                        add_checked_len(&mut exact_len, slot.plain_len)?;
                         scan_cursor = tok_end;
                     } else {
-                        exact_len = exact_len.saturating_add(4);
+                        add_checked_len(&mut exact_len, 4)?;
                         scan_cursor = tok_start + 4;
                     }
                 } else {
-                    exact_len = exact_len.saturating_add(masked_text.len() - tok_start);
+                    add_checked_len(&mut exact_len, masked_text.len() - tok_start)?;
                     break;
                 }
             } else {
-                exact_len = exact_len.saturating_add(masked_text.len() - scan_cursor);
+                add_checked_len(&mut exact_len, masked_text.len() - scan_cursor)?;
                 break;
             }
         }
@@ -407,6 +456,7 @@ impl UnmaskVault {
             digest_key.zeroize();
             tok_val.zeroize();
         }
+        self.total_plain_bytes = 0;
         // セッション鍵も更新して過去のダイジェストを無効化
         self.session_hmac_key.zeroize();
         OsRng.fill_bytes(&mut *self.session_hmac_key);
@@ -503,5 +553,39 @@ mod tests {
             restored.as_str(),
             format!("first=[KN:fake {s1} second={s2} tail=[KN:")
         );
+    }
+
+    #[test]
+    fn r14_vault_blocks_unmask_amplification_and_enforces_limits() {
+        let mut vault = UnmaskVault::new(600);
+        let chunk = "A".repeat(100_000);
+        let tok = vault.store_or_get_token(&chunk).expect("store 100KB");
+
+        // 210回繰り返し (21MB > 20MB上限) の展開増幅を拒否できること
+        let bomb = tok.repeat(210);
+        assert!(bomb.len() < 3_000);
+        let err = vault
+            .unmask_text(&bomb)
+            .expect_err("amplification bomb must be rejected");
+        assert!(err.contains("上限"));
+
+        // 入力自体が 20MB を超える場合も拒否
+        let huge_input = "x".repeat(MAX_UNMASK_INPUT_BYTES + 1);
+        assert!(vault.unmask_text(&huge_input).is_err());
+
+        // Vault 総容量上限 (32MB) の検証
+        vault.clear();
+        let half_plus = "B".repeat(17 * 1024 * 1024);
+        assert!(vault.store_or_get_token(&half_plus).is_ok());
+        let second = "C".repeat(17 * 1024 * 1024);
+        assert!(vault.store_or_get_token(&second).is_err());
+
+        // エントリ数上限 (8192件) の検証
+        vault.clear();
+        for i in 0..MAX_VAULT_ENTRIES {
+            let s = format!("sec-{i}");
+            vault.store_or_get_token(&s).expect("within entry limit");
+        }
+        assert!(vault.store_or_get_token("sec-overflow").is_err());
     }
 }
