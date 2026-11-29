@@ -95,6 +95,9 @@ export default function App() {
         void refreshVaultStats();
       }
     );
+    const u5 = listen<AppConfig>("kuronuri://config-updated", (e) => {
+      setConfig(e.payload);
+    });
 
     const interval = window.setInterval(() => {
       void refreshVaultStats();
@@ -105,12 +108,14 @@ export default function App() {
       void u2.then((f) => f());
       void u3.then((f) => f());
       void u4.then((f) => f());
+      void u5.then((f) => f());
       window.clearInterval(interval);
     };
   }, [refreshVaultStats, refreshStartupWarnings, showStatus]);
 
   useEffect(() => {
     if (activeTab === "settings") {
+      void invoke<AppConfig>("get_config").then(setConfig).catch(() => {});
       void invoke<HardeningReport>("get_hardening_report").then(setHardening).catch(() => {});
       void refreshStartupWarnings();
     }
@@ -152,8 +157,9 @@ export default function App() {
     try {
       await invoke("acknowledge_snipping_warning");
       setConfig((prev) => ({ ...prev, snipping_autosave_warned: true }));
-    } finally {
       setShowSnippingModal(false);
+    } catch (e) {
+      showStatus(String(e), true);
     }
   };
 
@@ -258,7 +264,6 @@ export default function App() {
             t={t}
             config={config}
             hardening={hardening}
-            startupWarnings={startupWarnings}
             onConfigUpdated={setConfig}
             onStatusMessage={showStatus}
             onShowSnippingWarning={() => setShowSnippingModal(true)}

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { UiMessages } from "../i18n/messages";
@@ -14,8 +14,10 @@ export default function SecureInput({ t, onStatusMessage, onVaultUpdated }: Prop
   const [rawInput, setRawInput] = useState("");
   const [result, setResult] = useState<TextMaskResponse | null>(null);
   const [busy, setBusy] = useState(false);
+  const clearEpochRef = useRef(0);
 
   const clearInputs = useCallback(() => {
+    clearEpochRef.current += 1;
     setRawInput("");
     setResult(null);
   }, []);
@@ -31,6 +33,7 @@ export default function SecureInput({ t, onStatusMessage, onVaultUpdated }: Prop
       clearInputs();
     });
     return () => {
+      clearEpochRef.current += 1;
       document.removeEventListener("visibilitychange", onVisibilityChange);
       void unlistenHidden.then((fn) => fn());
       setRawInput("");
@@ -40,19 +43,25 @@ export default function SecureInput({ t, onStatusMessage, onVaultUpdated }: Prop
 
   const runMask = async (copyToClipboard: boolean) => {
     if (!rawInput.trim() || busy) return;
+    const epoch = clearEpochRef.current;
     setBusy(true);
     try {
       const res = await invoke<TextMaskResponse>("mask_text_direct", {
         rawText: rawInput,
         copyToClipboard,
       });
+      if (clearEpochRef.current !== epoch || document.visibilityState === "hidden") {
+        return;
+      }
       setResult(res);
       onVaultUpdated();
       if (copyToClipboard) {
         onStatusMessage(`${t.secureMaskedCount}: ${res.masked_count}`);
       }
     } catch (e) {
-      onStatusMessage(String(e), true);
+      if (clearEpochRef.current === epoch) {
+        onStatusMessage(String(e), true);
+      }
     } finally {
       setBusy(false);
     }
@@ -71,6 +80,10 @@ export default function SecureInput({ t, onStatusMessage, onVaultUpdated }: Prop
         value={rawInput}
         onChange={(e) => setRawInput(e.target.value)}
         placeholder={t.securePlaceholder}
+        spellCheck={false}
+        autoComplete="off"
+        autoCorrect="off"
+        autoCapitalize="off"
       />
 
       <div className="action-row">
@@ -97,7 +110,14 @@ export default function SecureInput({ t, onStatusMessage, onVaultUpdated }: Prop
               {t.secureMaskedCount}: {result.masked_count} ({result.categories.join(", ") || "-"})
             </span>
           </div>
-          <textarea className="text-box readonly" rows={7} readOnly value={result.masked_text} />
+          <textarea
+            className="text-box readonly"
+            rows={7}
+            readOnly
+            value={result.masked_text}
+            spellCheck={false}
+            autoComplete="off"
+          />
         </div>
       )}
     </section>

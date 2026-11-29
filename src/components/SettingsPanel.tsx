@@ -1,5 +1,6 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { UiMessages } from "../i18n/messages";
 import { AppConfig, DictStatusInfo, HardeningReport, ImageMaskMode, Language } from "../types";
 
@@ -7,7 +8,6 @@ interface Props {
   t: UiMessages;
   config: AppConfig;
   hardening: HardeningReport | null;
-  startupWarnings: string[];
   onConfigUpdated: (cfg: AppConfig) => void;
   onStatusMessage: (msg: string, isError?: boolean) => void;
   onShowSnippingWarning: () => void;
@@ -18,7 +18,6 @@ export default function SettingsPanel({
   t,
   config,
   hardening,
-  startupWarnings,
   onConfigUpdated,
   onStatusMessage,
   onShowSnippingWarning,
@@ -28,34 +27,138 @@ export default function SettingsPanel({
   const [dictTerms, setDictTerms] = useState<string[]>([]);
   const [dictStatus, setDictStatus] = useState<DictStatusInfo | null>(null);
   const [newTerm, setNewTerm] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  const mountedRef = useRef(true);
+  const dictEpochRef = useRef(0);
 
   useEffect(() => {
     setDraft(config);
   }, [config]);
 
-  useEffect(() => {
-    void invoke<DictStatusInfo>("get_dict_status")
-      .then(setDictStatus)
-      .catch((e) => onStatusMessage(String(e), true));
-    void invoke<string[]>("list_dict_entries")
-      .then(setDictTerms)
-      .catch((e) => onStatusMessage(String(e), true));
+  const refreshDict = useCallback(async () => {
+    const epoch = ++dictEpochRef.current;
+    try {
+      const [status, list] = await Promise.all([
+        invoke<DictStatusInfo>("get_dict_status"),
+        invoke<string[]>("list_dict_entries"),
+      ]);
+      if (
+        !mountedRef.current ||
+        dictEpochRef.current !== epoch ||
+        document.visibilityState === "hidden"
+      ) {
+        return;
+      }
+      setDictStatus(status);
+      setDictTerms(list);
+    } catch (e) {
+      if (mountedRef.current && dictEpochRef.current === epoch) {
+        onStatusMessage(String(e), true);
+      }
+    }
   }, [onStatusMessage]);
 
+  useEffect(() => {
+    mountedRef.current = true;
+    void refreshDict();
+
+    const clearDictView = () => {
+      dictEpochRef.current += 1;
+      setDictTerms([]);
+      setNewTerm("");
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "hidden") {
+        clearDictView();
+      } else if (document.visibilityState === "visible") {
+        void refreshDict();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    const unlistenHidden = listen<boolean>("kuronuri://window-hidden", () => {
+      clearDictView();
+    });
+    return () => {
+      mountedRef.current = false;
+      dictEpochRef.current += 1;
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      void unlistenHidden.then((fn) => fn());
+      setDictTerms([]);
+      setNewTerm("");
+    };
+  }, [refreshDict]);
+
+  const validateDraft = (d: AppConfig): string | null => {
+    const isEn = d.language === "en";
+    if (!Number.isInteger(d.vault_ttl_secs) || d.vault_ttl_secs < 1 || d.vault_ttl_secs > 86400) {
+      return isEn
+        ? "RAM Vault TTL must be an integer between 1 and 86400."
+        : "RAM Vault 有効期限は 1〜86400 の整数で指定してください。";
+    }
+    if (
+      !Number.isInteger(d.clipboard_auto_clear_secs) ||
+      d.clipboard_auto_clear_secs < 1 ||
+      d.clipboard_auto_clear_secs > 3600
+    ) {
+      return isEn
+        ? "Clipboard Auto-Clear must be an integer between 1 and 3600."
+        : "明示コピー自動消去は 1〜3600 の整数で指定してください。";
+    }
+    if (!Number.isInteger(d.ai_timeout_ms) || d.ai_timeout_ms < 10 || d.ai_timeout_ms > 10000) {
+      return isEn
+        ? "Detector AI Timeout must be an integer between 10 and 10000 ms."
+        : "判定AI タイムアウトは 10〜10000 ms の整数で指定してください。";
+    }
+    if (
+      !Number.isFinite(d.ai_caution_threshold) ||
+      d.ai_caution_threshold <= 0.0 ||
+      d.ai_caution_threshold > 1.0
+    ) {
+      return isEn
+        ? "Detector AI Caution Threshold must be within (0.01 - 1.0]."
+        : "判定AI Caution 閾値は 0.01〜1.0 の有限値で指定してください。";
+    }
+    if (
+      !Number.isInteger(d.dummy_mosaic_block_size) ||
+      d.dummy_mosaic_block_size < 4 ||
+      d.dummy_mosaic_block_size > 128
+    ) {
+      return isEn
+        ? "Dummy Mosaic Block Size must be an integer between 4 and 128."
+        : "ダミーモザイク ブロックサイズは 4〜128 の整数で指定してください。";
+    }
+    return null;
+  };
+
   const handleResetCorruptedDict = async () => {
+    if (busy) return;
+    const epoch = ++dictEpochRef.current;
+    setBusy(true);
     try {
       const list = await invoke<string[]>("reset_corrupted_dict");
-      setDictTerms(list);
       const status = await invoke<DictStatusInfo>("get_dict_status");
-      setDictStatus(status);
+      if (mountedRef.current && dictEpochRef.current === epoch) {
+        setDictTerms(list);
+        setDictStatus(status);
+      }
       onWarningsUpdated();
       onStatusMessage(t.dictResetDoneMsg);
     } catch (e) {
       onStatusMessage(String(e), true);
+    } finally {
+      if (mountedRef.current) setBusy(false);
     }
   };
 
   const handleSaveConfig = async () => {
+    if (busy) return;
+    const errMsg = validateDraft(draft);
+    if (errMsg) {
+      onStatusMessage(errMsg, true);
+      return;
+    }
+    setBusy(true);
     try {
       const saved = await invoke<AppConfig>("update_config", { newConfig: draft });
       onConfigUpdated(saved);
@@ -66,26 +169,49 @@ export default function SettingsPanel({
       onStatusMessage(t.settingsSavedMsg);
     } catch (e) {
       onStatusMessage(String(e), true);
+    } finally {
+      if (mountedRef.current) setBusy(false);
     }
   };
 
   const handleAddTerm = async () => {
-    if (!newTerm.trim()) return;
+    if (busy || !newTerm.trim()) return;
+    const epoch = ++dictEpochRef.current;
+    setBusy(true);
     try {
       const list = await invoke<string[]>("add_dict_entry", { term: newTerm });
-      setDictTerms(list);
+      if (
+        mountedRef.current &&
+        dictEpochRef.current === epoch &&
+        document.visibilityState !== "hidden"
+      ) {
+        setDictTerms(list);
+      }
       setNewTerm("");
     } catch (e) {
       onStatusMessage(String(e), true);
+    } finally {
+      if (mountedRef.current) setBusy(false);
     }
   };
 
   const handleRemoveTerm = async (term: string) => {
+    if (busy || dictStatus?.corrupted) return;
+    const epoch = ++dictEpochRef.current;
+    setBusy(true);
     try {
       const list = await invoke<string[]>("remove_dict_entry", { term });
-      setDictTerms(list);
+      if (
+        mountedRef.current &&
+        dictEpochRef.current === epoch &&
+        document.visibilityState !== "hidden"
+      ) {
+        setDictTerms(list);
+      }
     } catch (e) {
       onStatusMessage(String(e), true);
+    } finally {
+      if (mountedRef.current) setBusy(false);
     }
   };
 
@@ -93,24 +219,13 @@ export default function SettingsPanel({
 
   return (
     <section className="panel settings-grid">
-      {startupWarnings.length > 0 && (
-        <div className="panel-card full-span">
-          <div className="warning-banner">
-            <strong>{t.startupWarningsTitle}</strong>
-            <ul className="notes-list">
-              {startupWarnings.map((w, idx) => (
-                <li key={idx}>{w}</li>
-              ))}
-            </ul>
-          </div>
-        </div>
-      )}
       <div className="panel-card">
         <h3>{t.settingsGeneral}</h3>
         <div className="form-grid">
           <label>
             <span>{t.settingsLanguage}</span>
             <select
+              disabled={busy}
               value={draft.language}
               onChange={(e) => setDraft({ ...draft, language: e.target.value as Language })}
             >
@@ -123,8 +238,13 @@ export default function SettingsPanel({
             <input
               type="text"
               className="hotkey-input"
+              disabled={busy}
               value={draft.capture_hotkey}
               onChange={(e) => setDraft({ ...draft, capture_hotkey: e.target.value })}
+              spellCheck={false}
+              autoComplete="off"
+              autoCorrect="off"
+              autoCapitalize="off"
             />
           </label>
           <label>
@@ -132,8 +252,13 @@ export default function SettingsPanel({
             <input
               type="text"
               className="hotkey-input"
+              disabled={busy}
               value={draft.text_mask_hotkey}
               onChange={(e) => setDraft({ ...draft, text_mask_hotkey: e.target.value })}
+              spellCheck={false}
+              autoComplete="off"
+              autoCorrect="off"
+              autoCapitalize="off"
             />
           </label>
           <label>
@@ -141,30 +266,48 @@ export default function SettingsPanel({
             <input
               type="text"
               className="hotkey-input"
+              disabled={busy}
               value={draft.unmask_hotkey}
               onChange={(e) => setDraft({ ...draft, unmask_hotkey: e.target.value })}
+              spellCheck={false}
+              autoComplete="off"
+              autoCorrect="off"
+              autoCapitalize="off"
             />
           </label>
           <label>
             <span>{t.settingsVaultTtl}</span>
             <input
               type="number"
-              min={10}
+              min={1}
               max={86400}
-              value={draft.vault_ttl_secs}
-              onChange={(e) => setDraft({ ...draft, vault_ttl_secs: Number(e.target.value) })}
+              disabled={busy}
+              value={Number.isFinite(draft.vault_ttl_secs) ? draft.vault_ttl_secs : ""}
+              onChange={(e) => {
+                const raw = e.target.value;
+                setDraft({ ...draft, vault_ttl_secs: raw === "" ? Number.NaN : Number(raw) });
+              }}
             />
           </label>
           <label>
             <span>{t.settingsClipAutoClear}</span>
             <input
               type="number"
-              min={5}
+              min={1}
               max={3600}
-              value={draft.clipboard_auto_clear_secs}
-              onChange={(e) =>
-                setDraft({ ...draft, clipboard_auto_clear_secs: Number(e.target.value) })
+              disabled={busy}
+              value={
+                Number.isFinite(draft.clipboard_auto_clear_secs)
+                  ? draft.clipboard_auto_clear_secs
+                  : ""
               }
+              onChange={(e) => {
+                const raw = e.target.value;
+                setDraft({
+                  ...draft,
+                  clipboard_auto_clear_secs: raw === "" ? Number.NaN : Number(raw),
+                });
+              }}
             />
           </label>
           <label>
@@ -173,26 +316,36 @@ export default function SettingsPanel({
               type="number"
               min={10}
               max={10000}
-              value={draft.ai_timeout_ms}
-              onChange={(e) => setDraft({ ...draft, ai_timeout_ms: Number(e.target.value) })}
+              disabled={busy}
+              value={Number.isFinite(draft.ai_timeout_ms) ? draft.ai_timeout_ms : ""}
+              onChange={(e) => {
+                const raw = e.target.value;
+                setDraft({ ...draft, ai_timeout_ms: raw === "" ? Number.NaN : Number(raw) });
+              }}
             />
           </label>
           <label>
             <span>{t.settingsAiCautionThreshold}</span>
             <input
               type="number"
-              min={0.05}
+              min={0.01}
               max={1.0}
-              step={0.05}
-              value={draft.ai_caution_threshold}
-              onChange={(e) =>
-                setDraft({ ...draft, ai_caution_threshold: Number(e.target.value) })
-              }
+              step={0.01}
+              disabled={busy}
+              value={Number.isFinite(draft.ai_caution_threshold) ? draft.ai_caution_threshold : ""}
+              onChange={(e) => {
+                const raw = e.target.value;
+                setDraft({
+                  ...draft,
+                  ai_caution_threshold: raw === "" ? Number.NaN : Number(raw),
+                });
+              }}
             />
           </label>
           <label>
             <span>{t.settingsDefaultMaskMode}</span>
             <select
+              disabled={busy}
               value={draft.default_image_mask_mode}
               onChange={(e) =>
                 setDraft({ ...draft, default_image_mask_mode: e.target.value as ImageMaskMode })
@@ -208,15 +361,23 @@ export default function SettingsPanel({
               type="number"
               min={4}
               max={128}
-              value={draft.dummy_mosaic_block_size}
-              onChange={(e) =>
-                setDraft({ ...draft, dummy_mosaic_block_size: Number(e.target.value) })
+              disabled={busy}
+              value={
+                Number.isFinite(draft.dummy_mosaic_block_size) ? draft.dummy_mosaic_block_size : ""
               }
+              onChange={(e) => {
+                const raw = e.target.value;
+                setDraft({
+                  ...draft,
+                  dummy_mosaic_block_size: raw === "" ? Number.NaN : Number(raw),
+                });
+              }}
             />
           </label>
           <label className="checkbox-row">
             <input
               type="checkbox"
+              disabled={busy}
               checked={draft.snipping_watch_enabled}
               onChange={(e) => setDraft({ ...draft, snipping_watch_enabled: e.target.checked })}
             />
@@ -224,7 +385,7 @@ export default function SettingsPanel({
           </label>
         </div>
         <div className="action-row">
-          <button className="btn btn-primary" onClick={() => void handleSaveConfig()}>
+          <button className="btn btn-primary" disabled={busy} onClick={() => void handleSaveConfig()}>
             {t.settingsSaveBtn}
           </button>
         </div>
@@ -239,6 +400,7 @@ export default function SettingsPanel({
             {dictStatus.error && <p className="muted">{dictStatus.error}</p>}
             <button
               className="btn btn-danger btn-sm"
+              disabled={busy}
               onClick={() => void handleResetCorruptedDict()}
             >
               {t.dictResetCorruptBtn}
@@ -252,11 +414,15 @@ export default function SettingsPanel({
             value={newTerm}
             onChange={(e) => setNewTerm(e.target.value)}
             placeholder={t.dictPlaceholder}
-            disabled={Boolean(dictStatus?.corrupted)}
+            disabled={busy || Boolean(dictStatus?.corrupted)}
+            spellCheck={false}
+            autoComplete="off"
+            autoCorrect="off"
+            autoCapitalize="off"
           />
           <button
             className="btn btn-primary"
-            disabled={Boolean(dictStatus?.corrupted)}
+            disabled={busy || Boolean(dictStatus?.corrupted)}
             onClick={() => void handleAddTerm()}
           >
             {t.dictAddBtn}
@@ -266,7 +432,11 @@ export default function SettingsPanel({
           {dictTerms.map((term) => (
             <li key={term}>
               <span>{term}</span>
-              <button className="btn btn-danger btn-sm" onClick={() => void handleRemoveTerm(term)}>
+              <button
+                className="btn btn-danger btn-sm"
+                disabled={busy || Boolean(dictStatus?.corrupted)}
+                onClick={() => void handleRemoveTerm(term)}
+              >
                 {t.dictDeleteBtn}
               </button>
             </li>

@@ -31,12 +31,17 @@ export default function UnmaskViewer({
   const lastWipedGenRef = useRef<number | null>(null);
   const prevClearSeqRef = useRef<number>(vaultClearSeq);
   const hasUnmaskedRef = useRef<boolean>(false);
+  const clearEpochRef = useRef<number>(0);
   hasUnmaskedRef.current = Boolean(unmaskedText);
 
-  const clearViewer = useCallback(() => {
+  const clearViewer = useCallback((alsoClearInput = false) => {
+    clearEpochRef.current += 1;
     setUnmaskedText("");
     setViewerCountdown(0);
     setOneTimeConfirmed(false);
+    if (alsoClearInput) {
+      setMaskedInput("");
+    }
   }, []);
 
   const hasClipCountdown = countdown > 0;
@@ -63,11 +68,11 @@ export default function UnmaskViewer({
     }
   }, [viewerCountdown, clearViewer]);
 
-  // Vault 即時消去ボタン・バックエンドクリア通知・TTL 満了時に表示平文を連動消去 (C-02 UI)
+  // Vault 即時消去ボタン・バックエンドクリア通知・TTL 満了時に表示平文・入力欄を連動消去 (C-02 UI / R12)
   useEffect(() => {
     if (vaultClearSeq !== prevClearSeqRef.current) {
       prevClearSeqRef.current = vaultClearSeq;
-      clearViewer();
+      clearViewer(true);
     }
   }, [vaultClearSeq, clearViewer]);
 
@@ -83,30 +88,32 @@ export default function UnmaskViewer({
       (hasUnmaskedRef.current &&
         (vaultStats.entry_count === 0 || vaultStats.remaining_ttl_secs === 0))
     ) {
-      clearViewer();
+      clearViewer(wipedIncreased);
     }
   }, [vaultStats, clearViewer]);
 
   useEffect(() => {
-    const onBlur = () => clearViewer();
+    const onBlur = () => clearViewer(false);
     const onVisibilityChange = () => {
       if (document.visibilityState === "hidden") {
-        clearViewer();
+        clearViewer(true);
       }
     };
     window.addEventListener("blur", onBlur);
     document.addEventListener("visibilitychange", onVisibilityChange);
     const unlistenHidden = listen<boolean>("kuronuri://window-hidden", () => {
-      clearViewer();
+      clearViewer(true);
     });
     const unlistenVaultCleared = listen<boolean>("kuronuri://vault-cleared", () => {
-      clearViewer();
+      clearViewer(true);
     });
     return () => {
+      clearEpochRef.current += 1;
       window.removeEventListener("blur", onBlur);
       document.removeEventListener("visibilitychange", onVisibilityChange);
       void unlistenHidden.then((fn) => fn());
       void unlistenVaultCleared.then((fn) => fn());
+      setMaskedInput("");
       setUnmaskedText("");
       setViewerCountdown(0);
       setOneTimeConfirmed(false);
@@ -115,18 +122,26 @@ export default function UnmaskViewer({
 
   const handleReveal = async () => {
     if (!maskedInput.trim() || !oneTimeConfirmed || busy) return;
+    const epoch = clearEpochRef.current;
     setBusy(true);
     try {
       const restored = await invoke<string>("unmask_text_in_viewer", {
         maskedText: maskedInput,
         oneTimeConfirmed,
       });
+      if (
+        clearEpochRef.current !== epoch ||
+        document.visibilityState === "hidden" ||
+        !document.hasFocus()
+      ) {
+        return;
+      }
       setUnmaskedText(restored);
       setViewerCountdown(VIEWER_AUTO_CLEAR_SECS);
       setOneTimeConfirmed(false);
       onVaultUpdated();
     } catch (e) {
-      clearViewer();
+      clearViewer(false);
       onStatusMessage(String(e), true);
     } finally {
       setBusy(false);
@@ -166,6 +181,10 @@ export default function UnmaskViewer({
         value={maskedInput}
         onChange={(e) => setMaskedInput(e.target.value)}
         placeholder={t.unmaskPlaceholder}
+        spellCheck={false}
+        autoComplete="off"
+        autoCorrect="off"
+        autoCapitalize="off"
       />
 
       <label className="checkbox-row">
@@ -209,12 +228,19 @@ export default function UnmaskViewer({
                   {t.unmaskViewerAutoClearCountdown}: {viewerCountdown}s
                 </span>
               )}
-              <button className="btn btn-secondary btn-sm" onClick={clearViewer}>
+              <button className="btn btn-secondary btn-sm" onClick={() => clearViewer(false)}>
                 {t.unmaskClearViewerBtn}
               </button>
             </div>
           </div>
-          <pre className="viewer-pre">{unmaskedText}</pre>
+          <pre
+            className="viewer-pre"
+            onCopy={(e) => e.preventDefault()}
+            onCut={(e) => e.preventDefault()}
+            onContextMenu={(e) => e.preventDefault()}
+          >
+            {unmaskedText}
+          </pre>
         </div>
       )}
     </section>
