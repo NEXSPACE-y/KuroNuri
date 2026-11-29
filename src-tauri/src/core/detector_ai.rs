@@ -506,7 +506,13 @@ impl AdditiveSpanDetector for BuiltinAiDetector {
                 check_timeout(start_time, timeout)?;
             }
             let slice = &normalized_text[cand.start..cand.end];
-            let feat = compute_numeric_features(slice, cand.label_proximity, cand.structured_signal);
+            let feat = compute_numeric_features(
+                slice,
+                cand.label_proximity,
+                cand.structured_signal,
+                start_time,
+                timeout,
+            )?;
             let (anom, norm_path) = engine.forest.score(&feat)?;
             let mut row10 = [0.0; MLP_IN];
             row10[..8].copy_from_slice(&feat);
@@ -518,7 +524,10 @@ impl AdditiveSpanDetector for BuiltinAiDetector {
             let is_caution_above = class_idx == 1 && probs[1] >= config.caution_threshold;
             // ラベル直後または高エントロピーかつ構造的シグナルがある場合は安全側に計上
             let high_entropy_secret = feat[0] >= 0.45 && feat[1] >= 0.80 && feat[2] >= 0.75;
-            let labeled_value = cand.label_proximity >= 0.90 && slice.chars().count() >= 4;
+            let char_len = slice.chars().count();
+            let labeled_value = cand.label_proximity >= 0.90
+                && (char_len >= 4
+                    || (char_len >= 2 && slice.chars().all(|c| !c.is_ascii())));
 
             if is_secret || is_caution_above || high_entropy_secret || labeled_value {
                 results.push(DetectedSpan {
@@ -533,6 +542,7 @@ impl AdditiveSpanDetector for BuiltinAiDetector {
             }
         }
 
+        check_timeout(start_time, timeout)?;
         Ok(results)
     }
 }
@@ -599,7 +609,8 @@ fn extract_candidates_linear(
     let mut i = 0usize;
     let mut step_count = 0usize;
 
-    let mut recent_label_until: Option<usize> = None;
+    // `(近接窓の終端バイト位置, 個人情報ラベルか, 許可する残りパート数)`
+    let mut recent_label_state: Option<(usize, bool, u8)> = None;
 
     while i < len {
         step_count += 1;
@@ -614,6 +625,9 @@ fn extract_candidates_linear(
         };
 
         if is_token_delimiter(ch) {
+            if is_clause_boundary(ch) {
+                recent_label_state = None;
+            }
             i += ch.len_utf8();
             continue;
         }
@@ -652,7 +666,11 @@ fn extract_candidates_linear(
                     label_proximity: 1.0,
                     structured_signal: 0.85,
                 });
-                recent_label_until = None;
+                if is_personal_info_label(lhs) && !matches!(rhs, "です" | "ます") {
+                    recent_label_state = Some((t_end.saturating_add(16), true, 1));
+                } else {
+                    recent_label_state = None;
+                }
                 continue;
             }
         }
@@ -665,7 +683,7 @@ fn extract_candidates_linear(
                 label_proximity: 0.95,
                 structured_signal: 0.75,
             });
-            recent_label_until = None;
+            recent_label_state = None;
             continue;
         }
 
@@ -677,7 +695,7 @@ fn extract_candidates_linear(
                 label_proximity: 0.6,
                 structured_signal: 1.0,
             });
-            recent_label_until = None;
+            recent_label_state = None;
             continue;
         }
 
@@ -688,32 +706,43 @@ fn extract_candidates_linear(
                 .trim(),
         );
         if is_sensitive_label(clean_label) {
-            recent_label_until = Some(t_end.saturating_add(16));
+            let personal = is_personal_info_label(clean_label);
+            recent_label_state =
+                Some((t_end.saturating_add(16), personal, if personal { 2 } else { 1 }));
             continue;
         }
 
         // ラベル直後の単独区切り記号トークン (`:`, `：`, `=`) は近接窓を維持・延長する
-        if recent_label_until.is_some_and(|until| span_start <= until)
-            && trimmed.chars().all(|c| matches!(c, ':' | '：' | '='))
-        {
-            recent_label_until = Some(t_end.saturating_add(16));
-            continue;
+        if let Some((until, personal, rem)) = recent_label_state {
+            if span_start <= until && trimmed.chars().all(|c| matches!(c, ':' | '：' | '=')) {
+                recent_label_state = Some((t_end.saturating_add(16), personal, rem));
+                continue;
+            }
         }
 
-        let in_label_window = recent_label_until.is_some_and(|until| span_start <= until);
-        recent_label_until = None;
-        if in_label_window && trimmed.chars().count() >= 3 {
-            candidates.push(CandidateSpan {
-                start: t_offset,
-                end: t_end,
-                label_proximity: 1.0,
-                structured_signal: if trimmed.chars().all(|c| c.is_ascii_digit() || c == '-') {
-                    0.75
-                } else {
-                    0.65
-                },
-            });
-            continue;
+        if let Some((until, personal, rem)) = recent_label_state.take() {
+            let min_chars = if personal { 2 } else { 3 };
+            if span_start <= until
+                && rem > 0
+                && trimmed.chars().count() >= min_chars
+                && !(personal
+                    && matches!(trimmed, "です" | "ます" | "でした" | "である" | "さん" | "様" | "殿"))
+            {
+                candidates.push(CandidateSpan {
+                    start: t_offset,
+                    end: t_end,
+                    label_proximity: 1.0,
+                    structured_signal: if trimmed.chars().all(|c| c.is_ascii_digit() || c == '-') {
+                        0.75
+                    } else {
+                        0.65
+                    },
+                });
+                if personal && rem > 1 {
+                    recent_label_state = Some((t_end.saturating_add(16), true, rem - 1));
+                }
+                continue;
+            }
         }
 
         // ラベル近傍でない通常トークンは、文中の日本語助詞等に引っ張られないよう
@@ -764,6 +793,8 @@ fn is_token_delimiter(c: char) -> bool {
                 | '。'
                 | ';'
                 | '；'
+                | '?'
+                | '&'
                 | '('
                 | ')'
                 | '（'
@@ -781,6 +812,19 @@ fn is_token_delimiter(c: char) -> bool {
         )
 }
 
+fn is_clause_boundary(c: char) -> bool {
+    matches!(
+        c,
+        ',' | '、' | '。' | ';' | '；' | '\n' | '\r' | '?' | '&'
+    )
+}
+
+fn is_personal_info_label(label: &str) -> bool {
+    ["氏名", "本名", "住所"]
+        .iter()
+        .any(|lbl| label.ends_with(lbl))
+}
+
 fn split_japanese_particle_assignment(token: &str, base_offset: usize) -> Option<(usize, usize)> {
     for pat in ["は", "を"] {
         if let Some((lhs, rhs_raw)) = token.split_once(pat) {
@@ -791,9 +835,7 @@ fn split_japanese_particle_assignment(token: &str, base_offset: usize) -> Option
             if is_sensitive_label(clean_lhs) {
                 let clean_rhs = trim_outer_quotes(rhs_raw)
                     .trim_end_matches(|c| matches!(c, 'で' | 'す'));
-                let allow_non_ascii = ["氏名", "本名", "住所"]
-                    .iter()
-                    .any(|lbl| clean_lhs.ends_with(lbl));
+                let allow_non_ascii = is_personal_info_label(clean_lhs);
                 let valid_rhs = if allow_non_ascii {
                     clean_rhs.chars().count() >= 2
                 } else {
@@ -862,13 +904,22 @@ fn is_sensitive_label(s: &str) -> bool {
     })
 }
 
-fn compute_numeric_features(slice: &str, label_proximity: f64, structured_signal: f64) -> [f64; 8] {
+fn compute_numeric_features(
+    slice: &str,
+    label_proximity: f64,
+    structured_signal: f64,
+    start_time: Instant,
+    timeout: Duration,
+) -> Result<[f64; 8], DetectorError> {
     let char_count = slice.chars().count().max(1);
     let len_norm = (char_count as f64 / 40.0).clamp(0.0, 1.0);
 
     // 文字単位のシャノンエントロピー計算（O(span_len)・UTF-8多バイト文字による不当高スコアを防止）
     let mut char_counts: std::collections::HashMap<char, u32> = std::collections::HashMap::new();
-    for ch in slice.chars() {
+    for (idx, ch) in slice.chars().enumerate() {
+        if idx & 1023 == 0 {
+            check_timeout(start_time, timeout)?;
+        }
         *char_counts.entry(ch).or_insert(0) += 1;
     }
     let total = char_count as f64;
@@ -888,7 +939,10 @@ fn compute_numeric_features(slice: &str, label_proximity: f64, structured_signal
     let mut transitions = 0usize;
     let mut prev_kind: Option<u8> = None;
 
-    for ch in slice.chars() {
+    for (idx, ch) in slice.chars().enumerate() {
+        if idx & 1023 == 0 {
+            check_timeout(start_time, timeout)?;
+        }
         let kind = if ch.is_ascii_uppercase() {
             has_upper = true;
             1
@@ -927,7 +981,7 @@ fn compute_numeric_features(slice: &str, label_proximity: f64, structured_signal
         0.0
     };
 
-    [
+    Ok([
         len_norm,
         entropy_norm,
         diversity,
@@ -936,7 +990,7 @@ fn compute_numeric_features(slice: &str, label_proximity: f64, structured_signal
         label_proximity.clamp(0.0, 1.0),
         structured_signal.clamp(0.0, 1.0),
         transition_rate,
-    ]
+    ])
 }
 
 #[cfg(test)]
@@ -1091,6 +1145,52 @@ mod tests {
                 .iter()
                 .any(|s| &jp_sample[s.start..s.end] == "東京都港区"),
             "Japanese address missed: {jp_spans:?}"
+        );
+    }
+
+    #[test]
+    fn r14_detects_url_query_secrets_space_separated_names_and_clears_across_clauses() {
+        let detector = BuiltinAiDetector::new();
+        let cfg = DetectorConfig::default();
+
+        // URL クエリ内の api_key / token
+        let url_sample = "https://example.com/callback?api_key=AbcDef123456&token=XyZ987654321";
+        let url_spans = detector.detect_spans(url_sample, &cfg).expect("url spans");
+        assert!(
+            url_spans.iter().any(|s| &url_sample[s.start..s.end] == "AbcDef123456"),
+            "URL query api_key missed: {url_spans:?}"
+        );
+        assert!(
+            url_spans.iter().any(|s| &url_sample[s.start..s.end] == "XyZ987654321"),
+            "URL query token missed: {url_spans:?}"
+        );
+
+        // スペース区切りの日本語氏名 (`氏名: 山田 太郎`)
+        let spaced_name = "氏名: 山田 太郎 が担当です。住所: 大阪府 大阪市";
+        let name_spans = detector.detect_spans(spaced_name, &cfg).expect("spaced name");
+        assert!(
+            name_spans.iter().any(|s| &spaced_name[s.start..s.end] == "山田"),
+            "Surname missed: {name_spans:?}"
+        );
+        assert!(
+            name_spans.iter().any(|s| &spaced_name[s.start..s.end] == "太郎"),
+            "Given name missed: {name_spans:?}"
+        );
+        assert!(
+            name_spans.iter().any(|s| &spaced_name[s.start..s.end] == "大阪府"),
+            "Prefecture missed: {name_spans:?}"
+        );
+        assert!(
+            name_spans.iter().any(|s| &spaced_name[s.start..s.end] == "大阪市"),
+            "City missed: {name_spans:?}"
+        );
+
+        // 節境界 (`,`, `、`, `。`) 越えでラベル窓がクリアされること
+        let clause_sample = "パスワード: 、通常単語";
+        let clause_spans = detector.detect_spans(clause_sample, &cfg).expect("clause");
+        assert!(
+            !clause_spans.iter().any(|s| &clause_sample[s.start..s.end] == "通常単語"),
+            "Label window leaked across clause boundary: {clause_spans:?}"
         );
     }
 }

@@ -12,7 +12,7 @@
 
 ---
 
-## 進捗状況（Phase 0〜Phase 5 ＋ 外部監査改修 Phase R1〜R13 完了）
+## 進捗状況（Phase 0〜Phase 5 ＋ 外部監査改修 Phase R1〜R14 完了）
 
 | Phase | 内容 | 状態 | 主な成果物・実測検証 |
 | :--- | :--- | :--- | :--- |
@@ -35,12 +35,13 @@
 | **Phase R11** | 再監査改修：OS要塞化・デッドロック・最小権限・監査強化 | 完了 | クリップボード保護フラグ先入れ/ロールバック/TOCTOU根絶・AB-BAデッドロック解消・ライブWDA検証・単調時計/Seqlock/クライアント領域＆Zオーダー認証・DXGI形式/RowPitch検証・最小権限capability化・T-08抜け穴閉鎖（`cargo test` 計30件 PASS） |
 | **Phase R12** | 再監査改修：UI非同期競合・直接コピー遮断・世代検証・最終リリース | 完了 | Rust/UI世代必須検証・`UnmaskViewer`直接コピー禁止＆非同期/隠蔽消去・`ImageEditor`キャンバス解放/ウィンドウ外ドラッグ/高DPIクリック/誤Enter抑止・`SecureInput`/`SettingsPanel`隠蔽時消去＆数値検証・トレイ設定同期（`cargo test` 計30件 PASS・`npm run build` / `tauri build --no-bundle` 成功） |
 | **Phase R13** | 最終差分再検証改修：監視終了デッドロック・Seqlock・失敗保護・破棄世代検証 | 完了 | クリップボード監視コールバック非同期オフロード＆終了時Mutex解放順序是正・`PhysicalInputGuard` Seqlockメモリオーダリング＆枯渇時フェイルクローズ・クリップボード未開錠時外部シーケンス保護・`discard_image_session`世代検証＆確定/破棄後次世代保護（`cargo test` 計30件 PASS・`tauri build --no-bundle` 成功） |
+| **Phase R14** | コアセキュリティ強化：Vault上限/増幅防止・検知境界・OCR縮小・画像/設定/辞書検証 | 完了 | Vaultエントリ/総容量/展開増幅・トークン衝突上限設定、`Basic`/PGP/`IPv6`/括弧・単一ハイフン電話番号検知強化、AI URLクエリ区切り・スペース区切り氏名/節境界クリア・特徴量計算タイムアウト監視、OCR自動縮小＆座標逆算＆`SoftwareBitmap::Close()`解放、画像事前寸法上限検証・不透明アルファ検証・辞書上限`try_add_term`実装（`cargo test` 計36件 PASS・`npm run build` 成功） |
 
 ---
 
 ## 検収テスト実測結果（T-01〜T-08）
 
-`cargo test --manifest-path src-tauri\Cargo.toml -- --nocapture` 実行結果：**30 passed / 0 failed / 0 ignored**（ライブラリ単体 28件 ＋ 統合監査 2件）
+`cargo test --manifest-path src-tauri\Cargo.toml -- --nocapture` 実行結果：**36 passed / 0 failed / 0 ignored**（ライブラリ単体 34件 ＋ 統合監査 2件）
 
 | テストID | 対象 | 検証内容と実測結果 |
 | :--- | :--- | :--- |

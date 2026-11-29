@@ -205,6 +205,76 @@ fn match_line_words_to_suggestions(
     Ok(suggestions)
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
+fn downscale_rgba_bilinear(
+    width: u32,
+    height: u32,
+    pixels: &[u8],
+    max_dim: u32,
+) -> Result<(u32, u32, Zeroizing<Vec<u8>>, f64, f64), String> {
+    if width == 0 || height == 0 || max_dim == 0 {
+        return Err("OCR 入力画像サイズが不正です".to_string());
+    }
+    let expected_bytes = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| "OCR 入力画像サイズの計算がオーバーフローしました".to_string())?;
+    if pixels.len() < expected_bytes {
+        return Err("OCR 入力ピクセルバッファが不足しています".to_string());
+    }
+    if width <= max_dim && height <= max_dim {
+        return Ok((width, height, Zeroizing::new(pixels[..expected_bytes].to_vec()), 1.0, 1.0));
+    }
+
+    let scale = (max_dim as f64 / width as f64).min(max_dim as f64 / height as f64);
+    let dst_w = ((width as f64 * scale).floor() as u32).clamp(1, max_dim);
+    let dst_h = ((height as f64 * scale).floor() as u32).clamp(1, max_dim);
+    let dst_bytes = (dst_w as usize)
+        .checked_mul(dst_h as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| "OCR 縮小後画像サイズの計算がオーバーフローしました".to_string())?;
+
+    let mut out = Zeroizing::new(vec![0u8; dst_bytes]);
+    let w_usize = width as usize;
+    let dst_w_usize = dst_w as usize;
+
+    for dy in 0..dst_h {
+        let src_y = ((dy as f64 + 0.5) * height as f64 / dst_h as f64 - 0.5)
+            .clamp(0.0, (height - 1) as f64);
+        let y0 = src_y.floor() as usize;
+        let y1 = (y0 + 1).min((height - 1) as usize);
+        let fy = src_y - y0 as f64;
+
+        for dx in 0..dst_w {
+            let src_x = ((dx as f64 + 0.5) * width as f64 / dst_w as f64 - 0.5)
+                .clamp(0.0, (width - 1) as f64);
+            let x0 = src_x.floor() as usize;
+            let x1 = (x0 + 1).min((width - 1) as usize);
+            let fx = src_x - x0 as f64;
+
+            let i00 = (y0 * w_usize + x0) * 4;
+            let i10 = (y0 * w_usize + x1) * 4;
+            let i01 = (y1 * w_usize + x0) * 4;
+            let i11 = (y1 * w_usize + x1) * 4;
+            let dst_idx = (dy as usize * dst_w_usize + dx as usize) * 4;
+
+            for c in 0..4 {
+                let p00 = pixels[i00 + c] as f64;
+                let p10 = pixels[i10 + c] as f64;
+                let p01 = pixels[i01 + c] as f64;
+                let p11 = pixels[i11 + c] as f64;
+                let top = p00 + (p10 - p00) * fx;
+                let bot = p01 + (p11 - p01) * fx;
+                out[dst_idx + c] = (top + (bot - top) * fy).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+
+    let scale_x = width as f64 / dst_w as f64;
+    let scale_y = height as f64 / dst_h as f64;
+    Ok((dst_w, dst_h, out, scale_x, scale_y))
+}
+
 #[cfg(windows)]
 fn detect_ocr_suggestions_winrt(
     width: u32,
@@ -216,6 +286,26 @@ fn detect_ocr_suggestions_winrt(
     let com_initialized = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
 
     let result = (|| -> Result<Vec<OcrSuggestion>, String> {
+        let max_dim = OcrEngine::MaxImageDimension().unwrap_or(2600).max(1);
+        let scaled_storage: Option<Zeroizing<Vec<u8>>>;
+        let (ocr_w, ocr_h, ocr_pixels, scale_x, scale_y) =
+            if width > max_dim || height > max_dim {
+                let (dw, dh, buf, sx, sy) =
+                    downscale_rgba_bilinear(width, height, pixels, max_dim)?;
+                scaled_storage = Some(buf);
+                (
+                    dw,
+                    dh,
+                    scaled_storage.as_deref().map_or(&[][..], |v| v.as_slice()),
+                    sx,
+                    sy,
+                )
+            } else {
+                scaled_storage = None;
+                let _ = &scaled_storage;
+                (width, height, pixels, 1.0_f64, 1.0_f64)
+            };
+
         let engine = OcrEngine::TryCreateFromUserProfileLanguages()
             .or_else(|_| {
                 let ja = WinRtLanguage::CreateLanguage(&HSTRING::from("ja-JP"))?;
@@ -233,7 +323,7 @@ fn detect_ocr_suggestions_winrt(
 
         let writer = DataWriter::new().map_err(|e| format!("DataWriter 作成失敗: {e}"))?;
         writer
-            .WriteBytes(pixels)
+            .WriteBytes(ocr_pixels)
             .map_err(|e| format!("OCR バッファ書き込み失敗: {e}"))?;
         let ibuffer = writer
             .DetachBuffer()
@@ -242,18 +332,22 @@ fn detect_ocr_suggestions_winrt(
         let bitmap = SoftwareBitmap::CreateCopyWithAlphaFromBuffer(
             &ibuffer,
             BitmapPixelFormat::Rgba8,
-            width as i32,
-            height as i32,
+            ocr_w as i32,
+            ocr_h as i32,
             BitmapAlphaMode::Ignore,
         )
         .map_err(|e| format!("SoftwareBitmap 生成に失敗しました: {e}"))?;
 
-        let async_op = engine
-            .RecognizeAsync(&bitmap)
-            .map_err(|e| format!("OCR 認識開始に失敗しました: {e}"))?;
-        let ocr_result = async_op
-            .get()
-            .map_err(|e| format!("OCR 認識処理に失敗しました: {e}"))?;
+        let ocr_res = (|| {
+            let async_op = engine
+                .RecognizeAsync(&bitmap)
+                .map_err(|e| format!("OCR 認識開始に失敗しました: {e}"))?;
+            async_op
+                .get()
+                .map_err(|e| format!("OCR 認識処理に失敗しました: {e}"))
+        })();
+        let _ = bitmap.Close();
+        let ocr_result = ocr_res?;
         let lines = ocr_result
             .Lines()
             .map_err(|e| format!("OCR 行取得に失敗しました: {e}"))?;
@@ -281,10 +375,10 @@ fn detect_ocr_suggestions_winrt(
                 let Ok(rect) = word.BoundingRect() else {
                     continue;
                 };
-                let x = rect.X.max(0.0).floor() as u32;
-                let y = rect.Y.max(0.0).floor() as u32;
-                let w = rect.Width.max(1.0).ceil() as u32;
-                let h = rect.Height.max(1.0).ceil() as u32;
+                let x = (rect.X.max(0.0) as f64 * scale_x).floor() as u32;
+                let y = (rect.Y.max(0.0) as f64 * scale_y).floor() as u32;
+                let w = (rect.Width.max(1.0) as f64 * scale_x).ceil() as u32;
+                let h = (rect.Height.max(1.0) as f64 * scale_y).ceil() as u32;
                 raw_words.push((w_text, x, y, w, h));
             }
 
@@ -431,5 +525,29 @@ mod tests {
         let res = detect_ocr_suggestions(&img, &dict, &cfg)
             .expect("Windows.Media.Ocr 実機エンジンがエラー/デッドロックなく完走すること");
         assert!(res.is_empty());
+    }
+
+    #[test]
+    fn r14_downscale_rgba_bilinear_preserves_aspect_and_rescales_coordinates() {
+        let w = 400u32;
+        let h = 200u32;
+        let mut pixels = vec![0u8; (w * h * 4) as usize];
+        for px in pixels.chunks_exact_mut(4) {
+            px.copy_from_slice(&[12, 34, 56, 255]);
+        }
+        let (dw, dh, scaled, sx, sy) =
+            downscale_rgba_bilinear(w, h, &pixels, 100).expect("downscale");
+        assert_eq!((dw, dh), (100, 50));
+        assert_eq!(scaled.len(), 100 * 50 * 4);
+        assert!((sx - 4.0).abs() < 1e-9);
+        assert!((sy - 4.0).abs() < 1e-9);
+        assert_eq!(&scaled[0..4], &[12, 34, 56, 255]);
+
+        // 縮小画像の (25, 10, 10, 5) が元画像 (100, 40, 40, 20) へ復元されること
+        let orig_x = (25.0_f64 * sx).floor() as u32;
+        let orig_y = (10.0_f64 * sy).floor() as u32;
+        let orig_w = (10.0_f64 * sx).ceil() as u32;
+        let orig_h = (5.0_f64 * sy).ceil() as u32;
+        assert_eq!((orig_x, orig_y, orig_w, orig_h), (100, 40, 40, 20));
     }
 }

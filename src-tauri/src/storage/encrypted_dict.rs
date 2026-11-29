@@ -145,6 +145,9 @@ pub fn normalize_dict_term(term: &str) -> Zeroizing<String> {
     }
 }
 
+pub const MAX_DICT_ENTRIES: usize = 2_000;
+pub const MAX_DICT_TERM_BYTES: usize = 256;
+
 /// DPAPI で暗号化保存されるカスタム辞書（平文でのディスク保存は行わない）
 #[derive(Default)]
 pub struct EncryptedDictionary {
@@ -176,23 +179,37 @@ impl EncryptedDictionary {
         }
     }
 
-    pub fn add_term(&mut self, term: &str) -> bool {
+    pub fn try_add_term(&mut self, term: &str) -> Result<bool, String> {
         let trimmed = normalize_dict_term(term);
         if trimmed.is_empty() {
-            return false;
+            return Ok(false);
+        }
+        if trimmed.len() > MAX_DICT_TERM_BYTES {
+            return Err(format!(
+                "辞書単語の長さが上限 ({MAX_DICT_TERM_BYTES} バイト) を超えています"
+            ));
         }
         if self
             .terms
             .iter()
             .any(|t| t.as_str().eq_ignore_ascii_case(trimmed.as_str()))
         {
-            return false;
+            return Ok(false);
+        }
+        if self.terms.len() >= MAX_DICT_ENTRIES {
+            return Err(format!(
+                "辞書登録数が上限 ({MAX_DICT_ENTRIES} 件) に達しています"
+            ));
         }
         self.terms.push(trimmed);
         // 最長一致優先（バイト長降順）
         self.terms
             .sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
-        true
+        Ok(true)
+    }
+
+    pub fn add_term(&mut self, term: &str) -> bool {
+        self.try_add_term(term).unwrap_or(false)
     }
 
     pub fn remove_term(&mut self, term: &str) -> bool {
@@ -532,5 +549,22 @@ mod tests {
         assert!(ov_matches.iter().any(|m| &sample_overlap[m.start..m.end] == "ABAB"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r14_dict_enforces_max_entries_and_max_term_bytes() {
+        let mut dict = EncryptedDictionary::new();
+        let too_long = "a".repeat(MAX_DICT_TERM_BYTES + 1);
+        assert!(dict.try_add_term(&too_long).is_err());
+        assert!(!dict.add_term(&too_long));
+
+        let exact_max = "b".repeat(MAX_DICT_TERM_BYTES);
+        assert_eq!(dict.try_add_term(&exact_max), Ok(true));
+        dict.clear();
+
+        for i in 0..MAX_DICT_ENTRIES {
+            assert_eq!(dict.try_add_term(&format!("term-{i:04}")), Ok(true));
+        }
+        assert!(dict.try_add_term("term-overflow").is_err());
     }
 }
