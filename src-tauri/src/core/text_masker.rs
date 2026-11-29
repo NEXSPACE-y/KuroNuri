@@ -348,6 +348,15 @@ fn luhn_valid(digits: &str) -> bool {
     sum % 10 == 0
 }
 
+fn valid_phone(candidate: &str) -> bool {
+    let digits = candidate.bytes().filter(|b| b.is_ascii_digit()).count();
+    if candidate.starts_with('+') {
+        (10..=15).contains(&digits)
+    } else {
+        digits == 10 || digits == 11
+    }
+}
+
 fn valid_ipv4(candidate: &str) -> bool {
     let parts: Vec<&str> = candidate.split('.').collect();
     parts.len() == 4 && parts.iter().all(|p| p.parse::<u8>().is_ok())
@@ -386,6 +395,12 @@ fn valid_ipv6(candidate: &str) -> bool {
         right.split(':').collect()
     };
     if left_groups.len() + right_groups.len() > 7 {
+        return false;
+    }
+    if left_groups.is_empty()
+        && right_groups.len() == 1
+        && !right_groups[0].chars().any(|c| c.is_ascii_digit())
+    {
         return false;
     }
     left_groups
@@ -452,7 +467,7 @@ pub fn detect_regex_spans(normalized_text: &str) -> Vec<DetectedSpan> {
         &bank.phone,
         "regex_phone",
         true,
-        |_| true,
+        valid_phone,
         &mut spans,
     );
     let mut card_pos = 0usize;
@@ -842,5 +857,24 @@ mod tests {
         assert!(!res.masked_text.contains("taro"), "{}", res.masked_text);
         assert!(!res.masked_text.contains("abcDEF1234567890xyz"), "{}", res.masked_text);
         assert!(!res.masked_text.contains("mail2"), "{}", res.masked_text);
+    }
+
+    #[test]
+    fn r16_14_prevents_false_positives_on_dates_signed_numbers_cpp_scope_and_spin() {
+        let dict = EncryptedDictionary::new();
+        let mut vault = UnmaskVault::new(600);
+        let cfg = DetectorConfig::default();
+
+        let safe_input = "01-01-2026 と 05-12-2025 / +100000円 / return ::add(x, y); ::cafe / spin: 3600 Chopin: Nocturne";
+        let res_safe = mask_text(safe_input, &dict, &cfg, &mut vault).expect("r16_14 safe");
+        assert_eq!(res_safe.masked_count, 0, "False positive: {}", res_safe.masked_text);
+
+        let real_input = "::1 / 090-1234-5678 / +81-90-1234-5678 / pin: 1234 / db_pin: 5678";
+        let res_real = mask_text(real_input, &dict, &cfg, &mut vault).expect("r16_14 real");
+        assert!(!res_real.masked_text.contains("::1"), "{}", res_real.masked_text);
+        assert!(!res_real.masked_text.contains("090-1234-5678"), "{}", res_real.masked_text);
+        assert!(!res_real.masked_text.contains("+81-90-1234-5678"), "{}", res_real.masked_text);
+        assert!(!res_real.masked_text.contains("1234"), "{}", res_real.masked_text);
+        assert!(!res_real.masked_text.contains("5678"), "{}", res_real.masked_text);
     }
 }

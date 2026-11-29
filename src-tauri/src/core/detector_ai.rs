@@ -990,7 +990,13 @@ fn is_sensitive_label(s: &str) -> bool {
             return false;
         }
         let split_at = b.len() - lb.len();
-        trimmed.is_char_boundary(split_at) && b[split_at..].eq_ignore_ascii_case(lb)
+        if !trimmed.is_char_boundary(split_at) || !b[split_at..].eq_ignore_ascii_case(lb) {
+            return false;
+        }
+        if lbl.is_ascii() && split_at > 0 && b[split_at - 1].is_ascii_alphabetic() {
+            return false;
+        }
+        true
     })
 }
 
