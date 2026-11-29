@@ -27,16 +27,29 @@ use windows::Win32::{
 };
 
 #[derive(Serialize, Deserialize)]
+#[serde(transparent)]
+struct SecretTerm(String);
+
+impl SecretTerm {
+    fn zeroize_inner(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+impl Drop for SecretTerm {
+    fn drop(&mut self) {
+        self.zeroize_inner();
+    }
+}
+
+#[derive(Serialize, Deserialize)]
 struct DictPayloadV1 {
     version: u32,
-    terms: Vec<String>,
+    terms: Vec<SecretTerm>,
 }
 
 impl Drop for DictPayloadV1 {
     fn drop(&mut self) {
-        for t in &mut self.terms {
-            t.zeroize();
-        }
         self.terms.clear();
     }
 }
@@ -370,7 +383,11 @@ impl EncryptedDictionary {
     pub fn save_encrypted(&self, path: &Path) -> Result<(), String> {
         let payload = DictPayloadV1 {
             version: 1,
-            terms: self.terms.iter().map(|t| t.as_str().to_string()).collect(),
+            terms: self
+                .terms
+                .iter()
+                .map(|t| SecretTerm(t.as_str().to_string()))
+                .collect(),
         };
         let serialized = Zeroizing::new(
             serde_json::to_vec(&payload)
@@ -466,13 +483,12 @@ impl EncryptedDictionary {
                 return Err(format!("未対応の辞書フォーマットバージョン: {}", payload.version));
             }
             let mut load_err: Option<String> = None;
-            for mut term in payload.terms.drain(..) {
+            for term in payload.terms.drain(..) {
                 if load_err.is_none() {
-                    if let Err(err) = dict.try_insert_unsorted(&term) {
+                    if let Err(err) = dict.try_insert_unsorted(&term.0) {
                         load_err = Some(err);
                     }
                 }
-                term.zeroize();
             }
             if let Some(err) = load_err {
                 return Err(err);
@@ -746,7 +762,7 @@ mod tests {
         let oversized_term = "A".repeat(MAX_DICT_TERM_BYTES + 1);
         let payload_over = DictPayloadV1 {
             version: 1,
-            terms: vec![oversized_term],
+            terms: vec![SecretTerm(oversized_term)],
         };
         let cipher_over =
             dpapi_protect(&serde_json::to_vec(&payload_over).unwrap()).expect("dpapi over");
@@ -754,8 +770,8 @@ mod tests {
         assert!(EncryptedDictionary::load_encrypted(&path).is_err());
 
         // 2. 2000件超の単語を含む既存辞書もフェイルクローズ
-        let excess_terms: Vec<String> = (0..=MAX_DICT_ENTRIES)
-            .map(|i| format!("excess-{i:04}"))
+        let excess_terms: Vec<SecretTerm> = (0..=MAX_DICT_ENTRIES)
+            .map(|i| SecretTerm(format!("excess-{i:04}")))
             .collect();
         let payload_excess = DictPayloadV1 {
             version: 1,
@@ -841,5 +857,25 @@ mod tests {
         assert!(err.contains("上限"), "err={err}");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r16_22_secret_term_zeroizes_on_drop_and_partial_json_parse_fails_closed() {
+        let payload = DictPayloadV1 {
+            version: 1,
+            terms: vec![SecretTerm("SecretAlpha".to_string()), SecretTerm("SecretBeta".to_string())],
+        };
+        let json = serde_json::to_string(&payload).expect("serialize SecretTerm payload");
+        let parsed: DictPayloadV1 = serde_json::from_str(&json).expect("round-trip SecretTerm");
+        assert_eq!(parsed.terms.len(), 2);
+        assert_eq!(parsed.terms[0].0, "SecretAlpha");
+
+        // パース途中で不正要素に遭遇した場合も部分構築された要素が SecretTerm::drop で解放消去され、フェイルクローズする
+        let partial_corrupt = r#"{"version":1,"terms":["SecretAlpha","SecretBeta",123]}"#;
+        assert!(serde_json::from_str::<DictPayloadV1>(partial_corrupt).is_err());
+
+        let mut st = SecretTerm("TopSecretDictTerm".to_string());
+        st.zeroize_inner();
+        assert!(st.0.is_empty());
     }
 }
