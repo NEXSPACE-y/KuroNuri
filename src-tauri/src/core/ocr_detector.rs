@@ -35,6 +35,72 @@ struct WordBox {
     height: u32,
 }
 
+fn is_ascii_word_char(c: char) -> bool {
+    c.is_ascii_graphic()
+}
+
+/// M-02是正: 日本語文字(CJK)間は無空白連結し、ASCII語彙間のみスペース挿入する
+fn should_insert_space(prev_word: &str, next_word: &str) -> bool {
+    let Some(last) = prev_word.chars().next_back() else {
+        return false;
+    };
+    let Some(first) = next_word.chars().next() else {
+        return false;
+    };
+    is_ascii_word_char(last) && is_ascii_word_char(first)
+}
+
+fn join_ocr_words(raw_words: Vec<(String, u32, u32, u32, u32)>) -> (String, Vec<WordBox>) {
+    let mut joined = String::new();
+    let mut boxes = Vec::with_capacity(raw_words.len());
+    let mut prev_text: Option<String> = None;
+
+    for (w_text, x, y, width, height) in raw_words {
+        if let Some(ref prev) = prev_text {
+            if should_insert_space(prev, &w_text) {
+                joined.push(' ');
+            }
+        }
+        let byte_start = joined.len();
+        joined.push_str(&w_text);
+        let byte_end = joined.len();
+        boxes.push(WordBox {
+            byte_start,
+            byte_end,
+            x,
+            y,
+            width,
+            height,
+        });
+        prev_text = Some(w_text);
+    }
+
+    (joined, boxes)
+}
+
+fn deduplicate_suggestions(mut list: Vec<OcrSuggestion>) -> Vec<OcrSuggestion> {
+    list.sort_by(|a, b| {
+        a.y.cmp(&b.y)
+            .then_with(|| a.x.cmp(&b.x))
+            .then_with(|| b.width.cmp(&a.width))
+            .then_with(|| b.height.cmp(&a.height))
+    });
+    let mut out: Vec<OcrSuggestion> = Vec::with_capacity(list.len());
+    for item in list {
+        let ix1 = item.x.saturating_add(item.width);
+        let iy1 = item.y.saturating_add(item.height);
+        let contained = out.iter().any(|existing| {
+            let ex1 = existing.x.saturating_add(existing.width);
+            let ey1 = existing.y.saturating_add(existing.height);
+            item.x >= existing.x && item.y >= existing.y && ix1 <= ex1 && iy1 <= ey1
+        });
+        if !contained {
+            out.push(item);
+        }
+    }
+    out
+}
+
 /// 1行分のOCRテキストと単語座標列から、3層検知エンジンにヒットした領域のみを抽出する
 fn match_line_words_to_suggestions(
     line_text: &str,
@@ -133,7 +199,7 @@ pub fn detect_ocr_suggestions(
             BitmapPixelFormat::Rgba8,
             image.width as i32,
             image.height as i32,
-            BitmapAlphaMode::Premultiplied,
+            BitmapAlphaMode::Ignore,
         )
         .map_err(|e| format!("SoftwareBitmap 生成に失敗しました: {e}"))?;
 
@@ -157,8 +223,7 @@ pub fn detect_ocr_suggestions(
                 continue;
             };
             let word_count = ocr_words.Size().unwrap_or(0);
-            let mut joined_line = String::new();
-            let mut word_boxes = Vec::with_capacity(word_count as usize);
+            let mut raw_words = Vec::with_capacity(word_count as usize);
 
             for wi in 0..word_count {
                 let Ok(word) = ocr_words.GetAt(wi) else {
@@ -171,27 +236,14 @@ pub fn detect_ocr_suggestions(
                 let Ok(rect) = word.BoundingRect() else {
                     continue;
                 };
-                if !joined_line.is_empty() {
-                    joined_line.push(' ');
-                }
-                let byte_start = joined_line.len();
-                joined_line.push_str(&w_text);
-                let byte_end = joined_line.len();
-
                 let x = rect.X.max(0.0).floor() as u32;
                 let y = rect.Y.max(0.0).floor() as u32;
                 let w = rect.Width.max(1.0).ceil() as u32;
                 let h = rect.Height.max(1.0).ceil() as u32;
-                word_boxes.push(WordBox {
-                    byte_start,
-                    byte_end,
-                    x,
-                    y,
-                    width: w,
-                    height: h,
-                });
+                raw_words.push((w_text, x, y, w, h));
             }
 
+            let (joined_line, word_boxes) = join_ocr_words(raw_words);
             let matched = match_line_words_to_suggestions(
                 &joined_line,
                 &word_boxes,
@@ -201,9 +253,7 @@ pub fn detect_ocr_suggestions(
             all_suggestions.extend(matched);
         }
 
-        // 重複・同一矩形の整理
-        all_suggestions.dedup();
-        Ok(all_suggestions)
+        Ok(deduplicate_suggestions(all_suggestions))
     }
 
     #[cfg(not(windows))]
@@ -218,52 +268,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ocr_word_matching_maps_detected_secrets_to_bounding_boxes() {
+    fn ocr_word_matching_joins_japanese_words_without_spaces_and_dedups() {
         let mut dict = EncryptedDictionary::new();
-        dict.add_term("極秘プロジェクトX");
+        dict.add_term("黒塗株式会社");
         let cfg = DetectorConfig::default();
 
-        let line = "連絡先 alice@example.com 案件 極秘プロジェクトX";
-        // 各単語のバイト位置を作成
-        let words = vec![
-            WordBox {
-                byte_start: 0,
-                byte_end: "連絡先".len(),
-                x: 10,
-                y: 10,
-                width: 40,
-                height: 20,
-            },
-            WordBox {
-                byte_start: "連絡先 ".len(),
-                byte_end: "連絡先 alice@example.com".len(),
-                x: 60,
-                y: 10,
-                width: 140,
-                height: 20,
-            },
-            WordBox {
-                byte_start: "連絡先 alice@example.com ".len(),
-                byte_end: "連絡先 alice@example.com 案件".len(),
-                x: 210,
-                y: 10,
-                width: 35,
-                height: 20,
-            },
-            WordBox {
-                byte_start: "連絡先 alice@example.com 案件 ".len(),
-                byte_end: line.len(),
-                x: 255,
-                y: 10,
-                width: 120,
-                height: 20,
-            },
+        // Windows.Media.Ocr の日本語分割（1文字ずつ等）を再現
+        let raw_words = vec![
+            ("担当".to_string(), 10, 10, 30, 20),
+            ("黒".to_string(), 50, 10, 16, 20),
+            ("塗".to_string(), 66, 10, 16, 20),
+            ("株".to_string(), 82, 10, 16, 20),
+            ("式".to_string(), 98, 10, 16, 20),
+            ("会".to_string(), 114, 10, 16, 20),
+            ("社".to_string(), 130, 10, 16, 20),
+            ("alice@example.com".to_string(), 160, 10, 150, 20),
+            ("sk-proj-AbCdEfGhIjKlMnOpQr".to_string(), 320, 10, 180, 20),
         ];
 
-        let suggestions =
-            match_line_words_to_suggestions(line, &words, &dict, &cfg).expect("match words");
-        assert_eq!(suggestions.len(), 2);
-        assert_eq!(suggestions[0].x, 60);
-        assert_eq!(suggestions[1].x, 255);
+        let (line, boxes) = join_ocr_words(raw_words);
+        assert!(line.contains("黒塗株式会社"));
+        assert!(line.contains("alice@example.com sk-proj-AbCdEfGhIjKlMnOpQr"));
+
+        let matched = match_line_words_to_suggestions(&line, &boxes, &dict, &cfg).expect("match");
+        let deduped = deduplicate_suggestions(matched);
+        assert_eq!(deduped.len(), 3, "deduped={deduped:?}");
+        assert_eq!(deduped[0].x, 50);
+        assert_eq!(deduped[0].width, 96);
+        assert_eq!(deduped[1].x, 160);
+        assert_eq!(deduped[2].x, 320);
     }
 }

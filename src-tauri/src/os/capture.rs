@@ -6,16 +6,20 @@ use windows::core::Interface;
 #[cfg(windows)]
 use windows::Win32::{
     Foundation::HWND,
-    Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0},
+    Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0},
     Graphics::Direct3D11::{
         D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
         D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
         D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext,
         ID3D11Texture2D,
     },
+    Graphics::Dxgi::Common::{
+        DXGI_MODE_ROTATION, DXGI_MODE_ROTATION_ROTATE90, DXGI_MODE_ROTATION_ROTATE180,
+        DXGI_MODE_ROTATION_ROTATE270,
+    },
     Graphics::Dxgi::{
-        DXGI_OUTDUPL_FRAME_INFO, IDXGIAdapter, IDXGIDevice, IDXGIOutput1, IDXGIResource,
-        DXGI_ERROR_WAIT_TIMEOUT,
+        CreateDXGIFactory1, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, IDXGIFactory1,
+        IDXGIOutput1, IDXGIResource,
     },
     Graphics::Gdi::{
         BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleBitmap,
@@ -49,6 +53,25 @@ pub struct CapturedScreen {
     pub backend: CaptureBackend,
 }
 
+/// 回転モニターのテクスチャ座標をデスクトップ論理座標系へ変換する（rotation: 1=0°, 2=90°, 3=180°, 4=270°）
+pub fn map_rotated_pixel(
+    tx: u32,
+    ty: u32,
+    tex_w: u32,
+    tex_h: u32,
+    rotation_code: u32,
+) -> (u32, u32) {
+    match rotation_code {
+        2 => (tex_h.saturating_sub(1).saturating_sub(ty), tx), // 90 deg
+        3 => (
+            tex_w.saturating_sub(1).saturating_sub(tx),
+            tex_h.saturating_sub(1).saturating_sub(ty),
+        ), // 180 deg
+        4 => (ty, tex_w.saturating_sub(1).saturating_sub(tx)), // 270 deg
+        _ => (tx, ty),
+    }
+}
+
 /// Per-Monitor V2 高 DPI スケーリングを有効化する
 pub fn enable_high_dpi_awareness() {
     #[cfg(windows)]
@@ -79,7 +102,7 @@ pub fn capture_virtual_desktop() -> Result<CapturedScreen, String> {
             }
         };
 
-        // 1. DXGI Desktop Duplication を優先試行
+        // 1. DXGI Desktop Duplication（全アダプタ・全出力走査）を優先試行
         if let Ok(image) = capture_via_dxgi(bounds) {
             return Ok(CapturedScreen {
                 bounds,
@@ -104,31 +127,23 @@ pub fn capture_virtual_desktop() -> Result<CapturedScreen, String> {
 }
 
 #[cfg(windows)]
+fn rotation_to_code(rot: DXGI_MODE_ROTATION) -> u32 {
+    if rot == DXGI_MODE_ROTATION_ROTATE90 {
+        2
+    } else if rot == DXGI_MODE_ROTATION_ROTATE180 {
+        3
+    } else if rot == DXGI_MODE_ROTATION_ROTATE270 {
+        4
+    } else {
+        1
+    }
+}
+
+#[cfg(windows)]
 fn capture_via_dxgi(bounds: VirtualScreenRect) -> Result<RawRgbaImage, String> {
     unsafe {
-        let mut device: Option<ID3D11Device> = None;
-        let mut context: Option<ID3D11DeviceContext> = None;
-        D3D11CreateDevice(
-            None,
-            D3D_DRIVER_TYPE_HARDWARE,
-            None,
-            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-            Some(&[D3D_FEATURE_LEVEL_11_0]),
-            D3D11_SDK_VERSION,
-            Some(&mut device),
-            None,
-            Some(&mut context),
-        )
-        .map_err(|e| format!("D3D11CreateDevice 失敗: {e}"))?;
-
-        let device = device.ok_or_else(|| "D3D11Device が取得できません".to_string())?;
-        let context = context.ok_or_else(|| "D3D11DeviceContext が取得できません".to_string())?;
-        let dxgi_device: IDXGIDevice = device
-            .cast()
-            .map_err(|e| format!("IDXGIDevice キャスト失敗: {e}"))?;
-        let adapter: IDXGIAdapter = dxgi_device
-            .GetAdapter()
-            .map_err(|e| format!("IDXGIAdapter 取得失敗: {e}"))?;
+        let factory: IDXGIFactory1 = CreateDXGIFactory1()
+            .map_err(|e| format!("CreateDXGIFactory1 失敗: {e}"))?;
 
         let total_bytes = (bounds.width as usize)
             .checked_mul(bounds.height as usize)
@@ -137,108 +152,142 @@ fn capture_via_dxgi(bounds: VirtualScreenRect) -> Result<RawRgbaImage, String> {
         let mut canvas = Zeroizing::new(vec![0u8; total_bytes]);
         let mut captured_outputs = 0usize;
 
-        let mut output_idx = 0u32;
-        while let Ok(output) = adapter.EnumOutputs(output_idx) {
-            output_idx += 1;
-            let Ok(desc) = output.GetDesc() else {
-                continue;
-            };
-            if !desc.AttachedToDesktop.as_bool() {
+        let mut adapter_idx = 0u32;
+        while let Ok(adapter) = factory.EnumAdapters1(adapter_idx) {
+            adapter_idx += 1;
+
+            let mut device: Option<ID3D11Device> = None;
+            let mut context: Option<ID3D11DeviceContext> = None;
+            if D3D11CreateDevice(
+                &adapter,
+                D3D_DRIVER_TYPE_UNKNOWN,
+                None,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                Some(&[D3D_FEATURE_LEVEL_11_0]),
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )
+            .is_err()
+            {
                 continue;
             }
-            let Ok(output1) = output.cast::<IDXGIOutput1>() else {
-                continue;
-            };
-            let Ok(dupl) = output1.DuplicateOutput(&device) else {
+            let (Some(device), Some(context)) = (device, context) else {
                 continue;
             };
 
-            let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
-            let mut resource: Option<IDXGIResource> = None;
-            // 初回フレーム到着を最大2回試行
-            let mut acquired = false;
-            for _ in 0..2 {
-                match dupl.AcquireNextFrame(120, &mut frame_info, &mut resource) {
-                    Ok(()) => {
-                        acquired = true;
-                        break;
-                    }
-                    Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
-                        continue;
-                    }
-                    Err(_) => break,
+            let mut output_idx = 0u32;
+            while let Ok(output) = adapter.EnumOutputs(output_idx) {
+                output_idx += 1;
+                let Ok(desc) = output.GetDesc() else {
+                    continue;
+                };
+                if !desc.AttachedToDesktop.as_bool() {
+                    continue;
                 }
-            }
-            if !acquired {
-                continue;
-            }
+                let Ok(output1) = output.cast::<IDXGIOutput1>() else {
+                    continue;
+                };
+                let Ok(dupl) = output1.DuplicateOutput(&device) else {
+                    continue;
+                };
 
-            let copy_res = (|| -> Result<(), String> {
-                let res = resource.ok_or_else(|| "DXGIResource が空です".to_string())?;
-                let tex: ID3D11Texture2D = res
-                    .cast()
-                    .map_err(|e| format!("Texture2D キャスト失敗: {e}"))?;
-                let mut tdesc = D3D11_TEXTURE2D_DESC::default();
-                tex.GetDesc(&mut tdesc);
-                tdesc.Usage = D3D11_USAGE_STAGING;
-                tdesc.BindFlags = 0;
-                tdesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
-                tdesc.MiscFlags = 0;
-
-                let mut staging: Option<ID3D11Texture2D> = None;
-                device
-                    .CreateTexture2D(&tdesc, None, Some(&mut staging))
-                    .map_err(|e| format!("Staging Texture 作成失敗: {e}"))?;
-                let staging = staging.ok_or_else(|| "Staging Texture が空です".to_string())?;
-                context.CopyResource(&staging, &tex);
-
-                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-                context
-                    .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-                    .map_err(|e| format!("Staging Map 失敗: {e}"))?;
-
-                let mon_x = desc.DesktopCoordinates.left;
-                let mon_y = desc.DesktopCoordinates.top;
-                let mon_w = tdesc.Width;
-                let mon_h = tdesc.Height;
-
-                for ry in 0..mon_h {
-                    let dst_y = mon_y + ry as i32 - bounds.y;
-                    if dst_y < 0 || dst_y >= bounds.height as i32 {
-                        continue;
-                    }
-                    let src_row_ptr = (mapped.pData as *const u8)
-                        .add((ry as usize) * (mapped.RowPitch as usize));
-                    let dst_row_base = (dst_y as usize) * (bounds.width as usize);
-                    for rx in 0..mon_w {
-                        let dst_x = mon_x + rx as i32 - bounds.x;
-                        if dst_x < 0 || dst_x >= bounds.width as i32 {
+                let mut acquired_resource: Option<IDXGIResource> = None;
+                for _ in 0..3 {
+                    let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
+                    let mut resource: Option<IDXGIResource> = None;
+                    match dupl.AcquireNextFrame(100, &mut frame_info, &mut resource) {
+                        Ok(()) => {
+                            // LastPresentTime == 0 は画像フレーム未更新の空フレーム（黒画面防止のため破棄）
+                            if frame_info.LastPresentTime > 0 && resource.is_some() {
+                                acquired_resource = resource;
+                                break;
+                            }
+                            let _ = dupl.ReleaseFrame();
+                            std::thread::sleep(std::time::Duration::from_millis(20));
+                        }
+                        Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
                             continue;
                         }
-                        let s = (rx as usize) * 4;
-                        let b = *src_row_ptr.add(s);
-                        let g = *src_row_ptr.add(s + 1);
-                        let r = *src_row_ptr.add(s + 2);
-                        let d = (dst_row_base + dst_x as usize) * 4;
-                        canvas[d] = r;
-                        canvas[d + 1] = g;
-                        canvas[d + 2] = b;
-                        canvas[d + 3] = 255;
+                        Err(_) => break,
                     }
                 }
+                let Some(res) = acquired_resource else {
+                    continue;
+                };
 
-                context.Unmap(&staging, 0);
-                Ok(())
-            })();
+                let rot_code = rotation_to_code(desc.Rotation);
+                let copy_res = (|| -> Result<(), String> {
+                    let tex: ID3D11Texture2D = res
+                        .cast()
+                        .map_err(|e| format!("Texture2D キャスト失敗: {e}"))?;
+                    let mut tdesc = D3D11_TEXTURE2D_DESC::default();
+                    tex.GetDesc(&mut tdesc);
+                    tdesc.Usage = D3D11_USAGE_STAGING;
+                    tdesc.BindFlags = 0;
+                    tdesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+                    tdesc.MiscFlags = 0;
 
-            let _ = dupl.ReleaseFrame();
-            if copy_res.is_ok() {
-                captured_outputs += 1;
+                    let mut staging: Option<ID3D11Texture2D> = None;
+                    device
+                        .CreateTexture2D(&tdesc, None, Some(&mut staging))
+                        .map_err(|e| format!("Staging Texture 作成失敗: {e}"))?;
+                    let staging = staging.ok_or_else(|| "Staging Texture が空です".to_string())?;
+                    context.CopyResource(&staging, &tex);
+
+                    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                    context
+                        .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                        .map_err(|e| format!("Staging Map 失敗: {e}"))?;
+
+                    let mon_x = desc.DesktopCoordinates.left;
+                    let mon_y = desc.DesktopCoordinates.top;
+                    let tex_w = tdesc.Width;
+                    let tex_h = tdesc.Height;
+
+                    for ty in 0..tex_h {
+                        let src_row_ptr = (mapped.pData as *const u8)
+                            .add((ty as usize) * (mapped.RowPitch as usize));
+                        for tx in 0..tex_w {
+                            let (rx, ry) = map_rotated_pixel(tx, ty, tex_w, tex_h, rot_code);
+                            let dst_x = mon_x + rx as i32 - bounds.x;
+                            let dst_y = mon_y + ry as i32 - bounds.y;
+                            if dst_x < 0
+                                || dst_y < 0
+                                || dst_x >= bounds.width as i32
+                                || dst_y >= bounds.height as i32
+                            {
+                                continue;
+                            }
+                            let s = (tx as usize) * 4;
+                            let b = *src_row_ptr.add(s);
+                            let g = *src_row_ptr.add(s + 1);
+                            let r = *src_row_ptr.add(s + 2);
+                            let d = ((dst_y as usize) * (bounds.width as usize) + (dst_x as usize))
+                                * 4;
+                            canvas[d] = r;
+                            canvas[d + 1] = g;
+                            canvas[d + 2] = b;
+                            canvas[d + 3] = 255;
+                        }
+                    }
+
+                    context.Unmap(&staging, 0);
+                    Ok(())
+                })();
+
+                let _ = dupl.ReleaseFrame();
+                if copy_res.is_ok() {
+                    captured_outputs += 1;
+                }
             }
         }
 
         if captured_outputs == 0 {
-            return Err("DXGI Desktop Duplication で有効なフレームを取得できませんでした".to_string());
+            return Err(
+                "DXGI Desktop Duplication で有効なフレームを取得できませんでした".to_string(),
+            );
         }
         RawRgbaImage::from_rgba(bounds.width, bounds.height, std::mem::take(&mut *canvas))
     }
@@ -323,5 +372,18 @@ fn capture_via_gdi(bounds: VirtualScreenRect) -> Result<RawRgbaImage, String> {
         let _ = DeleteDC(mem_dc);
         let _ = ReleaseDC(HWND::default(), screen_dc);
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_rotated_display_coordinates_accurately() {
+        assert_eq!(map_rotated_pixel(10, 20, 100, 200, 1), (10, 20));
+        assert_eq!(map_rotated_pixel(10, 20, 100, 200, 2), (179, 10));
+        assert_eq!(map_rotated_pixel(10, 20, 100, 200, 3), (89, 179));
+        assert_eq!(map_rotated_pixel(10, 20, 100, 200, 4), (20, 89));
     }
 }

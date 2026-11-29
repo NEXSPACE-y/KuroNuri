@@ -15,8 +15,9 @@ use os::clipboard::{
     write_clean_image, write_protected_text,
 };
 use os::hardening::{
-    HardeningReport, PhysicalInputGuard, apply_exclude_from_capture, apply_process_hardening,
-    global_physical_guard, start_physical_input_monitor,
+    HardeningReport, PhysicalInputGuard, PhysicalInputMonitorHandle, apply_cpu_affinity_only,
+    apply_exclude_from_capture, apply_process_hardening_once, global_physical_guard,
+    start_physical_input_monitor,
 };
 use os::hotkey::{HotkeyAction, HotkeyHandle, start_global_hotkeys};
 use os::tray::{
@@ -41,6 +42,7 @@ pub struct AppState {
     pub config_path: PathBuf,
     pub dict: Mutex<EncryptedDictionary>,
     pub dict_path: PathBuf,
+    pub dict_corrupted: Mutex<Option<String>>,
     pub vault: Mutex<UnmaskVault>,
     pub hardening_report: Mutex<HardeningReport>,
     pub active_image: Mutex<Option<ActiveImageSession>>,
@@ -48,6 +50,7 @@ pub struct AppState {
     pub loop_guard: Arc<ClipboardLoopGuard>,
     pub watch_handle: Mutex<Option<ClipboardWatchHandle>>,
     pub hotkey_handle: Mutex<Option<HotkeyHandle>>,
+    pub physical_monitor_handle: Mutex<Option<PhysicalInputMonitorHandle>>,
     pub physical_guard: Arc<PhysicalInputGuard>,
 }
 
@@ -177,6 +180,32 @@ fn refresh_tray_menu(app: &AppHandle, lang: Language, snipping_enabled: bool) {
     }
 }
 
+fn cleanup_on_exit(app_handle: &AppHandle) {
+    let st = app_handle.state::<AppState>();
+    if let Ok(mut v) = st.vault.lock() {
+        v.clear();
+    }
+    if let Ok(mut img) = st.active_image.lock() {
+        *img = None;
+    }
+    st.loop_guard.clear_pending_if_still_active();
+    if let Ok(mut w) = st.watch_handle.lock() {
+        if let Some(wh) = w.take() {
+            wh.stop();
+        }
+    }
+    if let Ok(mut h) = st.hotkey_handle.lock() {
+        if let Some(hk) = h.take() {
+            hk.stop();
+        }
+    }
+    if let Ok(mut pm) = st.physical_monitor_handle.lock() {
+        if let Some(mon) = pm.take() {
+            mon.stop();
+        }
+    };
+}
+
 #[tauri::command]
 fn get_config(state: tauri::State<'_, AppState>) -> Result<AppConfig, String> {
     state
@@ -213,11 +242,13 @@ fn update_config(
 
 #[tauri::command]
 fn get_hardening_report(state: tauri::State<'_, AppState>) -> Result<HardeningReport, String> {
-    state
+    let mut report = state
         .hardening_report
         .lock()
         .map(|r| r.clone())
-        .map_err(|_| "要塞化ステータス取得失敗".to_string())
+        .map_err(|_| "要塞化ステータス取得失敗".to_string())?;
+    report.physical_hooks_active = state.physical_guard.hooks_active();
+    Ok(report)
 }
 
 #[tauri::command]
@@ -251,6 +282,64 @@ fn clear_vault_now(state: tauri::State<'_, AppState>) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub struct DictStatusInfo {
+    pub corrupted: bool,
+    pub error: Option<String>,
+    pub entry_count: usize,
+}
+
+#[tauri::command]
+fn get_dict_status(state: tauri::State<'_, AppState>) -> Result<DictStatusInfo, String> {
+    let err_opt = state
+        .dict_corrupted
+        .lock()
+        .map_err(|_| "辞書状態ロック失敗".to_string())?
+        .clone();
+    let entry_count = state
+        .dict
+        .lock()
+        .map_err(|_| "辞書ロック失敗".to_string())?
+        .list_terms()
+        .len();
+    Ok(DictStatusInfo {
+        corrupted: err_opt.is_some(),
+        error: err_opt,
+        entry_count,
+    })
+}
+
+#[tauri::command]
+fn reset_corrupted_dict(state: tauri::State<'_, AppState>) -> Result<Vec<String>, String> {
+    if state.dict_path.exists() {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let backup_name = format!("dictionary.enc.corrupt.{ts}.bak");
+        let backup_path = state.dict_path.with_file_name(backup_name);
+        std::fs::rename(&state.dict_path, &backup_path)
+            .map_err(|e| format!("破損辞書の退避リネームに失敗しました: {e}"))?;
+    }
+
+    let fresh = EncryptedDictionary::new();
+    fresh.save_encrypted(&state.dict_path)?;
+
+    {
+        let mut dict_guard = state.dict.lock().map_err(|_| "辞書ロック失敗".to_string())?;
+        *dict_guard = fresh;
+    }
+    {
+        let mut corrupt_guard = state
+            .dict_corrupted
+            .lock()
+            .map_err(|_| "辞書状態ロック失敗".to_string())?;
+        *corrupt_guard = None;
+    }
+
+    Ok(Vec::new())
+}
+
 #[tauri::command]
 fn list_dict_entries(state: tauri::State<'_, AppState>) -> Result<Vec<String>, String> {
     let dict = state.dict.lock().map_err(|_| "辞書ロック失敗".to_string())?;
@@ -259,6 +348,16 @@ fn list_dict_entries(state: tauri::State<'_, AppState>) -> Result<Vec<String>, S
 
 #[tauri::command]
 fn add_dict_entry(state: tauri::State<'_, AppState>, term: String) -> Result<Vec<String>, String> {
+    if let Some(err) = state
+        .dict_corrupted
+        .lock()
+        .map_err(|_| "辞書状態ロック失敗".to_string())?
+        .as_ref()
+    {
+        return Err(format!(
+            "暗号化辞書が破損状態のため追加を拒否しました（先に初期化リセットを実行してください）: {err}"
+        ));
+    }
     let mut dict = state.dict.lock().map_err(|_| "辞書ロック失敗".to_string())?;
     dict.add_term(&term);
     dict.save_encrypted(&state.dict_path)?;
@@ -267,6 +366,16 @@ fn add_dict_entry(state: tauri::State<'_, AppState>, term: String) -> Result<Vec
 
 #[tauri::command]
 fn remove_dict_entry(state: tauri::State<'_, AppState>, term: String) -> Result<Vec<String>, String> {
+    if let Some(err) = state
+        .dict_corrupted
+        .lock()
+        .map_err(|_| "辞書状態ロック失敗".to_string())?
+        .as_ref()
+    {
+        return Err(format!(
+            "暗号化辞書が破損状態のため削除を拒否しました（先に初期化リセットを実行してください）: {err}"
+        ));
+    }
     let mut dict = state.dict.lock().map_err(|_| "辞書ロック失敗".to_string())?;
     dict.remove_term(&term);
     dict.save_encrypted(&state.dict_path)?;
@@ -525,19 +634,36 @@ pub fn run() {
     let dict_path = config_dir.join("dictionary.enc");
 
     let config = AppConfig::load_or_default(&config_path).unwrap_or_default();
-    let dict = EncryptedDictionary::load_encrypted(&dict_path).unwrap_or_default();
+    let (dict, dict_corrupted) = match EncryptedDictionary::load_encrypted(&dict_path) {
+        Ok(d) => (d, None),
+        Err(e) => (EncryptedDictionary::new(), Some(e)),
+    };
     let vault = UnmaskVault::new(config.vault_ttl_secs);
     let loop_guard = Arc::new(ClipboardLoopGuard::new());
     let physical_guard = global_physical_guard();
 
-    // 初期段階では CPU アフィニティ制限と DACL 強化等を適用
-    let initial_hardening = apply_process_hardening(false);
+    // 初期段階では CPU アフィニティ 80% 上限のみを1回適用
+    let (cpu_applied, allowed_cores, total_cores) = apply_cpu_affinity_only();
+    let initial_hardening = HardeningReport {
+        cpu_affinity_applied: cpu_applied,
+        cpu_allowed_cores: allowed_cores,
+        cpu_total_cores: total_cores,
+        dynamic_code_acg: false,
+        signature_policy: false,
+        extension_point_disable: false,
+        image_load_policy: false,
+        process_dacl_hardened: false,
+        window_capture_excluded: false,
+        physical_hooks_active: false,
+        notes: Vec::new(),
+    };
 
     let app_state = AppState {
         config: Mutex::new(config.clone()),
         config_path,
         dict: Mutex::new(dict),
         dict_path,
+        dict_corrupted: Mutex::new(dict_corrupted),
         vault: Mutex::new(vault),
         hardening_report: Mutex::new(initial_hardening),
         active_image: Mutex::new(None),
@@ -545,6 +671,7 @@ pub fn run() {
         loop_guard: loop_guard.clone(),
         watch_handle: Mutex::new(None),
         hotkey_handle: Mutex::new(None),
+        physical_monitor_handle: Mutex::new(None),
         physical_guard,
     };
 
@@ -553,21 +680,32 @@ pub fn run() {
         .setup(move |app| {
             let handle = app.handle().clone();
 
+            let mut window_capture_excluded = false;
             if let Some(win) = app.get_webview_window("main") {
                 #[cfg(windows)]
                 if let Ok(hwnd) = win.hwnd() {
-                    let _ = apply_exclude_from_capture(hwnd.0 as isize);
+                    window_capture_excluded = apply_exclude_from_capture(hwnd.0 as isize).is_ok();
                 }
             }
 
-            // WebView2 生成後に厳格緩和ポリシーを安全適用＆レポート更新
-            let full_report = apply_process_hardening(true);
+            // 物理入力検証低レベルフック起動
+            let phys_handle = start_physical_input_monitor();
+            if let Ok(mut slot) = handle.state::<AppState>().physical_monitor_handle.lock() {
+                *slot = Some(phys_handle);
+            }
+            let physical_hooks_active = handle.state::<AppState>().physical_guard.hooks_active();
+
+            // WebView2 生成後に厳格緩和ポリシーと DACL 強化を1回だけ適用＆レポート更新
+            let full_report = apply_process_hardening_once(
+                cpu_applied,
+                allowed_cores,
+                total_cores,
+                window_capture_excluded,
+                physical_hooks_active,
+            );
             if let Ok(mut rep) = handle.state::<AppState>().hardening_report.lock() {
                 *rep = full_report;
             }
-
-            // 物理入力検証低レベルフック起動
-            start_physical_input_monitor();
 
             // Snipping Tool 連携クリップボード監視起動
             let handle_clip = handle.clone();
@@ -645,23 +783,7 @@ pub fn run() {
                         bring_main_window_to_front(app_h, "settings");
                     }
                     MENU_QUIT => {
-                        let st = app_h.state::<AppState>();
-                        if let Ok(mut v) = st.vault.lock() {
-                            v.clear();
-                        }
-                        if let Ok(mut img) = st.active_image.lock() {
-                            *img = None;
-                        }
-                        if let Ok(w) = st.watch_handle.lock() {
-                            if let Some(wh) = w.as_ref() {
-                                wh.stop();
-                            }
-                        }
-                        if let Ok(h) = st.hotkey_handle.lock() {
-                            if let Some(hk) = h.as_ref() {
-                                hk.stop();
-                            }
-                        }
+                        cleanup_on_exit(app_h);
                         app_h.exit(0);
                     }
                     _ => {}
@@ -683,6 +805,8 @@ pub fn run() {
             get_hardening_report,
             get_vault_stats,
             clear_vault_now,
+            get_dict_status,
+            reset_corrupted_dict,
             list_dict_entries,
             add_dict_entry,
             remove_dict_entry,
@@ -703,13 +827,7 @@ pub fn run() {
 
     app.run(|app_handle, event| {
         if let RunEvent::Exit = event {
-            let st = app_handle.state::<AppState>();
-            if let Ok(mut v) = st.vault.lock() {
-                v.clear();
-            }
-            if let Ok(mut img) = st.active_image.lock() {
-                *img = None;
-            };
+            cleanup_on_exit(app_handle);
         }
     });
 }

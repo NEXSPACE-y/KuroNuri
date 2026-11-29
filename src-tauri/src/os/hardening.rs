@@ -7,23 +7,25 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use windows::Win32::{
     Foundation::{CloseHandle, HANDLE, HWND, LPARAM, LRESULT, WPARAM},
     Security::{
-        ACL, GetTokenInformation, NO_INHERITANCE, PSID, TOKEN_QUERY, TOKEN_USER, TokenUser,
+        ACL, CreateWellKnownSid, GetTokenInformation, NO_INHERITANCE, PSID, TOKEN_QUERY,
+        TOKEN_USER, TokenUser, WinLocalSystemSid,
     },
     Security::Authorization::{
         EXPLICIT_ACCESS_W, GRANT_ACCESS, SE_KERNEL_OBJECT, SET_ACCESS, SetEntriesInAclW,
         SetSecurityInfo, TRUSTEE_IS_SID, TRUSTEE_IS_USER, TRUSTEE_W,
     },
     System::Threading::{
-        GetCurrentProcess, GetProcessAffinityMask, OpenProcessToken, ProcessDynamicCodePolicy,
-        ProcessExtensionPointDisablePolicy, ProcessImageLoadPolicy, ProcessSignaturePolicy,
-        SetProcessAffinityMask, SetProcessMitigationPolicy,
+        GetCurrentProcess, GetCurrentThreadId, GetProcessAffinityMask, OpenProcessToken,
+        ProcessDynamicCodePolicy, ProcessExtensionPointDisablePolicy, ProcessImageLoadPolicy,
+        ProcessSignaturePolicy, SetProcessAffinityMask, SetProcessMitigationPolicy,
     },
     UI::WindowsAndMessaging::{
         CallNextHookEx, DispatchMessageW, GetForegroundWindow, GetMessageW, HHOOK,
         KBDLLHOOKSTRUCT, LLKHF_INJECTED, LLKHF_LOWER_IL_INJECTED, LLMHF_INJECTED,
-        LLMHF_LOWER_IL_INJECTED, MSG, MSLLHOOKSTRUCT, SetWindowDisplayAffinity,
-        SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WDA_EXCLUDEFROMCAPTURE,
-        WH_KEYBOARD_LL, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+        LLMHF_LOWER_IL_INJECTED, MSG, MSLLHOOKSTRUCT, PostThreadMessageW,
+        SetWindowDisplayAffinity, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
+        WDA_EXCLUDEFROMCAPTURE, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_LBUTTONUP,
+        WM_MOUSEMOVE, WM_QUIT,
     },
 };
 
@@ -75,6 +77,8 @@ pub struct HardeningReport {
     pub extension_point_disable: bool,
     pub image_load_policy: bool,
     pub process_dacl_hardened: bool,
+    pub window_capture_excluded: bool,
+    pub physical_hooks_active: bool,
     pub notes: Vec<String>,
 }
 
@@ -252,36 +256,77 @@ pub fn is_window_foreground(hwnd_raw: isize) -> bool {
     }
 }
 
+pub struct PhysicalInputMonitorHandle {
+    stop_flag: Arc<AtomicBool>,
+    #[cfg(windows)]
+    thread_id: Arc<std::sync::atomic::AtomicU32>,
+}
+
+impl PhysicalInputMonitorHandle {
+    pub fn stop(&self) {
+        self.stop_flag.store(true, Ordering::SeqCst);
+        #[cfg(windows)]
+        {
+            let tid = self.thread_id.load(Ordering::SeqCst);
+            if tid != 0 {
+                unsafe {
+                    let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
+                }
+            }
+        }
+    }
+}
+
 /// 低レベル物理入力監視フックを起動（常駐バックグラウンドスレッド）
-pub fn start_physical_input_monitor() {
+pub fn start_physical_input_monitor() -> PhysicalInputMonitorHandle {
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    #[cfg(windows)]
+    let thread_id = Arc::new(std::sync::atomic::AtomicU32::new(0));
+
     #[cfg(windows)]
     {
         let guard = global_physical_guard();
-        if guard.hooks_active() {
-            return;
+        if !guard.hooks_active() {
+            let stop = stop_flag.clone();
+            let tid_slot = thread_id.clone();
+            let (tx, rx) = std::sync::mpsc::sync_channel::<bool>(1);
+            if std::thread::Builder::new()
+                .name("kuronuri-ll-input".to_string())
+                .spawn(move || unsafe {
+                    tid_slot.store(GetCurrentThreadId(), Ordering::SeqCst);
+                    let kb_hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), None, 0);
+                    let ms_hook = SetWindowsHookExW(WH_MOUSE_LL, Some(ll_mouse_proc), None, 0);
+                    let active = kb_hook.is_ok() && ms_hook.is_ok();
+                    if active {
+                        guard.set_hooks_active(true);
+                    }
+                    let _ = tx.send(active);
+                    let mut msg = MSG::default();
+                    while !stop.load(Ordering::SeqCst)
+                        && GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool()
+                    {
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                    if let Ok(h) = kb_hook {
+                        let _ = UnhookWindowsHookEx(h);
+                    }
+                    if let Ok(h) = ms_hook {
+                        let _ = UnhookWindowsHookEx(h);
+                    }
+                    guard.set_hooks_active(false);
+                })
+                .is_ok()
+            {
+                let _ = rx.recv_timeout(std::time::Duration::from_millis(500));
+            }
         }
-        std::thread::Builder::new()
-            .name("kuronuri-ll-input".to_string())
-            .spawn(move || unsafe {
-                let kb_hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), None, 0);
-                let ms_hook = SetWindowsHookExW(WH_MOUSE_LL, Some(ll_mouse_proc), None, 0);
-                if kb_hook.is_ok() && ms_hook.is_ok() {
-                    guard.set_hooks_active(true);
-                }
-                let mut msg = MSG::default();
-                while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
-                    let _ = TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
-                }
-                if let Ok(h) = kb_hook {
-                    let _ = UnhookWindowsHookEx(h);
-                }
-                if let Ok(h) = ms_hook {
-                    let _ = UnhookWindowsHookEx(h);
-                }
-                guard.set_hooks_active(false);
-            })
-            .ok();
+    }
+
+    PhysicalInputMonitorHandle {
+        stop_flag,
+        #[cfg(windows)]
+        thread_id,
     }
 }
 
@@ -291,30 +336,17 @@ pub fn compute_80_percent_core_cap(total_cores: usize) -> usize {
     ((total * 80) / 100).max(1)
 }
 
-/// プロセス要塞化＆CPU 80% アフィニティ上限制御を適用する
-/// （環境・WebView2都合で一部緩和フラグがOSから拒否された場合は詳細を記録して残余防御を継続）
-pub fn apply_process_hardening(apply_strict_mitigations: bool) -> HardeningReport {
+/// CPU アフィニティ 80% 上限のみを適用する（重複適用を避けるための初期呼び出し用）
+pub fn apply_cpu_affinity_only() -> (bool, usize, usize) {
     let total_cores = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1);
     let allowed_cores = compute_80_percent_core_cap(total_cores);
-    let mut report = HardeningReport {
-        cpu_affinity_applied: false,
-        cpu_allowed_cores: allowed_cores,
-        cpu_total_cores: total_cores,
-        dynamic_code_acg: false,
-        signature_policy: false,
-        extension_point_disable: false,
-        image_load_policy: false,
-        process_dacl_hardened: false,
-        notes: Vec::new(),
-    };
+    let mut applied = false;
 
     #[cfg(windows)]
     unsafe {
         let proc_handle = GetCurrentProcess();
-
-        // 1. CPU アフィニティ 80% 上限制御
         let mut proc_mask = 0usize;
         let mut sys_mask = 0usize;
         if GetProcessAffinityMask(proc_handle, &mut proc_mask, &mut sys_mask).is_ok() {
@@ -331,69 +363,97 @@ pub fn apply_process_hardening(apply_strict_mitigations: bool) -> HardeningRepor
                 }
             }
             if target_mask != 0 && SetProcessAffinityMask(proc_handle, target_mask).is_ok() {
-                report.cpu_affinity_applied = true;
-            } else {
-                report
-                    .notes
-                    .push("CPU アフィニティ制限の適用に失敗しました".to_string());
+                applied = true;
             }
         }
+    }
+    (applied, allowed_cores, total_cores)
+}
 
-        if apply_strict_mitigations {
-            // 2. 拡張ポイント無効化 (DLLフック系インジェクション緩和)
-            let ext_policy = MitigationPolicyFlags { flags: 1 };
-            match SetProcessMitigationPolicy(
-                ProcessExtensionPointDisablePolicy,
-                &ext_policy as *const _ as *const core::ffi::c_void,
-                std::mem::size_of::<MitigationPolicyFlags>(),
-            ) {
-                Ok(_) => report.extension_point_disable = true,
-                Err(e) => report
-                    .notes
-                    .push(format!("ExtensionPointDisable 未適用(環境互換): {e}")),
-            }
+/// プロセス要塞化を1回だけ適用する（MitigationPolicy + DACL強化）
+pub fn apply_process_hardening_once(
+    cpu_applied: bool,
+    allowed_cores: usize,
+    total_cores: usize,
+    window_capture_excluded: bool,
+    physical_hooks_active: bool,
+) -> HardeningReport {
+    let mut report = HardeningReport {
+        cpu_affinity_applied: cpu_applied,
+        cpu_allowed_cores: allowed_cores,
+        cpu_total_cores: total_cores,
+        dynamic_code_acg: false,
+        signature_policy: false,
+        extension_point_disable: false,
+        image_load_policy: false,
+        process_dacl_hardened: false,
+        window_capture_excluded,
+        physical_hooks_active,
+        notes: Vec::new(),
+    };
+    if !cpu_applied {
+        report
+            .notes
+            .push("CPU アフィニティ制限の適用に失敗しました".to_string());
+    }
 
-            // 3. イメージロードポリシー（リモート共有・低整合性イメージの読み込み拒否）
-            let img_policy = MitigationPolicyFlags { flags: 0b111 };
-            match SetProcessMitigationPolicy(
-                ProcessImageLoadPolicy,
-                &img_policy as *const _ as *const core::ffi::c_void,
-                std::mem::size_of::<MitigationPolicyFlags>(),
-            ) {
-                Ok(_) => report.image_load_policy = true,
-                Err(e) => report
-                    .notes
-                    .push(format!("ImageLoadPolicy 未適用(環境互換): {e}")),
-            }
+    #[cfg(windows)]
+    unsafe {
+        let proc_handle = GetCurrentProcess();
 
-            // 4. 未署名DLL拒否（MicrosoftSignedOnly: WebView2互換性の都合で拒否された場合記録のみ）
-            let sig_policy = MitigationPolicyFlags { flags: 1 };
-            match SetProcessMitigationPolicy(
-                ProcessSignaturePolicy,
-                &sig_policy as *const _ as *const core::ffi::c_void,
-                std::mem::size_of::<MitigationPolicyFlags>(),
-            ) {
-                Ok(_) => report.signature_policy = true,
-                Err(e) => report
-                    .notes
-                    .push(format!("SignaturePolicy 未適用(環境互換): {e}")),
-            }
-
-            // 5. 動的コード生成禁止 (ACG)
-            let acg_policy = MitigationPolicyFlags { flags: 1 };
-            match SetProcessMitigationPolicy(
-                ProcessDynamicCodePolicy,
-                &acg_policy as *const _ as *const core::ffi::c_void,
-                std::mem::size_of::<MitigationPolicyFlags>(),
-            ) {
-                Ok(_) => report.dynamic_code_acg = true,
-                Err(e) => report
-                    .notes
-                    .push(format!("DynamicCodePolicy(ACG) 未適用(WebView2互換): {e}")),
-            }
+        // 1. 拡張ポイント無効化 (DLLフック系インジェクション緩和)
+        let ext_policy = MitigationPolicyFlags { flags: 1 };
+        match SetProcessMitigationPolicy(
+            ProcessExtensionPointDisablePolicy,
+            &ext_policy as *const _ as *const core::ffi::c_void,
+            std::mem::size_of::<MitigationPolicyFlags>(),
+        ) {
+            Ok(_) => report.extension_point_disable = true,
+            Err(e) => report
+                .notes
+                .push(format!("ExtensionPointDisable 未適用(環境互換): {e}")),
         }
 
-        // 6. プロセス DACL 強化（現在ユーザーへ最小権限のみ許可し、他プロセスからの VM_READ/WRITE を遮断）
+        // 2. イメージロードポリシー（リモート共有・低整合性イメージの読み込み拒否）
+        let img_policy = MitigationPolicyFlags { flags: 0b111 };
+        match SetProcessMitigationPolicy(
+            ProcessImageLoadPolicy,
+            &img_policy as *const _ as *const core::ffi::c_void,
+            std::mem::size_of::<MitigationPolicyFlags>(),
+        ) {
+            Ok(_) => report.image_load_policy = true,
+            Err(e) => report
+                .notes
+                .push(format!("ImageLoadPolicy 未適用(環境互換): {e}")),
+        }
+
+        // 3. 未署名DLL拒否（MicrosoftSignedOnly）
+        let sig_policy = MitigationPolicyFlags { flags: 1 };
+        match SetProcessMitigationPolicy(
+            ProcessSignaturePolicy,
+            &sig_policy as *const _ as *const core::ffi::c_void,
+            std::mem::size_of::<MitigationPolicyFlags>(),
+        ) {
+            Ok(_) => report.signature_policy = true,
+            Err(e) => report
+                .notes
+                .push(format!("SignaturePolicy 未適用(環境互換): {e}")),
+        }
+
+        // 4. 動的コード生成禁止 (ACG)
+        let acg_policy = MitigationPolicyFlags { flags: 1 };
+        match SetProcessMitigationPolicy(
+            ProcessDynamicCodePolicy,
+            &acg_policy as *const _ as *const core::ffi::c_void,
+            std::mem::size_of::<MitigationPolicyFlags>(),
+        ) {
+            Ok(_) => report.dynamic_code_acg = true,
+            Err(e) => report
+                .notes
+                .push(format!("DynamicCodePolicy(ACG) 未適用(WebView2互換): {e}")),
+        }
+
+        // 5. プロセス DACL 強化（現在ユーザーと SYSTEM に最小保護権限のみ許可）
         match harden_current_process_dacl(proc_handle) {
             Ok(_) => report.process_dacl_hardened = true,
             Err(e) => report.notes.push(format!("DACL強化記録: {e}")),
@@ -431,13 +491,25 @@ unsafe fn harden_current_process_dacl(proc_handle: HANDLE) -> Result<(), String>
     let token_user = &*(buf.as_ptr() as *const TOKEN_USER);
     let user_sid: PSID = token_user.User.Sid;
 
-    // 現在ユーザーにのみ限定権限を付与（他プロセスからのデバッグ/メモリダンプを遮断）
+    // 現在ユーザーおよび SYSTEM にのみ限定権限を付与（他プロセスからのデバッグ/メモリダンプを遮断）
     const PROCESS_QUERY_LIMITED_INFO: u32 = 0x1000;
     const SYNCHRONIZE_RIGHT: u32 = 0x0010_0000;
     const PROCESS_TERMINATE_RIGHT: u32 = 0x0001;
+    let restricted_rights =
+        PROCESS_QUERY_LIMITED_INFO | SYNCHRONIZE_RIGHT | PROCESS_TERMINATE_RIGHT;
 
-    let ea = EXPLICIT_ACCESS_W {
-        grfAccessPermissions: PROCESS_QUERY_LIMITED_INFO | SYNCHRONIZE_RIGHT | PROCESS_TERMINATE_RIGHT,
+    let mut sys_sid_buf = [0u8; 64];
+    let mut sys_sid_len = sys_sid_buf.len() as u32;
+    let has_sys_sid = CreateWellKnownSid(
+        WinLocalSystemSid,
+        None,
+        PSID(sys_sid_buf.as_mut_ptr() as *mut core::ffi::c_void),
+        &mut sys_sid_len,
+    )
+    .is_ok();
+
+    let mut entries = vec![EXPLICIT_ACCESS_W {
+        grfAccessPermissions: restricted_rights,
         grfAccessMode: GRANT_ACCESS,
         grfInheritance: NO_INHERITANCE,
         Trustee: TRUSTEE_W {
@@ -447,11 +519,26 @@ unsafe fn harden_current_process_dacl(proc_handle: HANDLE) -> Result<(), String>
             TrusteeType: TRUSTEE_IS_USER,
             ptstrName: windows::core::PWSTR(user_sid.0 as *mut u16),
         },
-    };
+    }];
+    if has_sys_sid {
+        entries.push(EXPLICIT_ACCESS_W {
+            grfAccessPermissions: restricted_rights,
+            grfAccessMode: GRANT_ACCESS,
+            grfInheritance: NO_INHERITANCE,
+            Trustee: TRUSTEE_W {
+                pMultipleTrustee: std::ptr::null_mut(),
+                MultipleTrusteeOperation:
+                    windows::Win32::Security::Authorization::NO_MULTIPLE_TRUSTEE,
+                TrusteeForm: TRUSTEE_IS_SID,
+                TrusteeType: TRUSTEE_IS_USER,
+                ptstrName: windows::core::PWSTR(sys_sid_buf.as_mut_ptr() as *mut u16),
+            },
+        });
+    }
     let _ = SET_ACCESS;
 
     let mut new_dacl: *mut ACL = std::ptr::null_mut();
-    let acl_err = SetEntriesInAclW(Some(&[ea]), None, &mut new_dacl);
+    let acl_err = SetEntriesInAclW(Some(&entries), None, &mut new_dacl);
     if acl_err.0 != 0 {
         return Err(format!("SetEntriesInAclW エラー: {}", acl_err.0));
     }
