@@ -356,18 +356,27 @@ fn capture_via_dxgi(bounds: VirtualScreenRect) -> Result<RawRgbaImage, String> {
             }
         }
 
-        if expected_outputs == 0 || captured_outputs < expected_outputs {
-            let detail = if dxgi_errors.is_empty() {
-                "詳細情報なし".to_string()
-            } else {
-                dxgi_errors.join("; ")
-            };
-            return Err(format!(
-                "DXGI Desktop Duplication で全モニターフレームを取得できませんでした ({captured_outputs}/{expected_outputs}): {detail}"
-            ));
-        }
+        validate_dxgi_capture_result(expected_outputs, captured_outputs, &dxgi_errors)?;
         RawRgbaImage::from_rgba_zeroizing(bounds.width, bounds.height, canvas)
     }
+}
+
+fn validate_dxgi_capture_result(
+    expected_outputs: usize,
+    captured_outputs: usize,
+    dxgi_errors: &[String],
+) -> Result<(), String> {
+    if expected_outputs == 0 || captured_outputs < expected_outputs || !dxgi_errors.is_empty() {
+        let detail = if dxgi_errors.is_empty() {
+            "詳細情報なし".to_string()
+        } else {
+            dxgi_errors.join("; ")
+        };
+        return Err(format!(
+            "DXGI Desktop Duplication で全モニターフレームを取得できませんでした ({captured_outputs}/{expected_outputs}): {detail}"
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -525,5 +534,17 @@ mod tests {
         assert_eq!(map_rotated_pixel(10, 20, 100, 200, 2), (179, 10));
         assert_eq!(map_rotated_pixel(10, 20, 100, 200, 3), (89, 179));
         assert_eq!(map_rotated_pixel(10, 20, 100, 200, 4), (20, 89));
+    }
+
+    #[test]
+    fn r17_26_dxgi_partial_adapter_or_output_error_forces_fallback() {
+        assert!(validate_dxgi_capture_result(1, 1, &[]).is_ok());
+        assert!(validate_dxgi_capture_result(0, 0, &[]).is_err());
+        assert!(validate_dxgi_capture_result(2, 1, &[]).is_err());
+        assert!(
+            validate_dxgi_capture_result(1, 1, &["adapter#0 D3D11CreateDevice 失敗".to_string()])
+                .is_err(),
+            "Any partial DXGI adapter/output error must force GDI fallback"
+        );
     }
 }
