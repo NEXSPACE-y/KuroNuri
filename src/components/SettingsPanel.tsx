@@ -122,7 +122,7 @@ export default function SettingsPanel({
             <span>{t.settingsCaptureHotkey}</span>
             <input
               type="text"
-              className="text-input"
+              className="hotkey-input"
               value={draft.capture_hotkey}
               onChange={(e) => setDraft({ ...draft, capture_hotkey: e.target.value })}
             />
@@ -131,7 +131,7 @@ export default function SettingsPanel({
             <span>{t.settingsTextMaskHotkey}</span>
             <input
               type="text"
-              className="text-input"
+              className="hotkey-input"
               value={draft.text_mask_hotkey}
               onChange={(e) => setDraft({ ...draft, text_mask_hotkey: e.target.value })}
             />
@@ -140,7 +140,7 @@ export default function SettingsPanel({
             <span>{t.settingsUnmaskHotkey}</span>
             <input
               type="text"
-              className="text-input"
+              className="hotkey-input"
               value={draft.unmask_hotkey}
               onChange={(e) => setDraft({ ...draft, unmask_hotkey: e.target.value })}
             />

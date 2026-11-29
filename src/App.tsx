@@ -88,6 +88,13 @@ export default function App() {
       setVaultClearSeq((s) => s + 1);
       void refreshVaultStats();
     });
+    const u4 = listen<{ is_error: boolean; message: string }>(
+      "kuronuri://operation-alert",
+      (e) => {
+        showStatus(e.payload.message, e.payload.is_error);
+        void refreshVaultStats();
+      }
+    );
 
     const interval = window.setInterval(() => {
       void refreshVaultStats();
@@ -97,9 +104,10 @@ export default function App() {
       void u1.then((f) => f());
       void u2.then((f) => f());
       void u3.then((f) => f());
+      void u4.then((f) => f());
       window.clearInterval(interval);
     };
-  }, [refreshVaultStats, refreshStartupWarnings]);
+  }, [refreshVaultStats, refreshStartupWarnings, showStatus]);
 
   useEffect(() => {
     if (activeTab === "settings") {

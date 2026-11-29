@@ -12,7 +12,7 @@
 
 ---
 
-## 進捗状況（Phase 0〜Phase 5 ＋ 外部監査改修 Phase R1〜R8 完了）
+## 進捗状況（Phase 0〜Phase 5 ＋ 外部監査改修 Phase R1〜R9 完了）
 
 | Phase | 内容 | 状態 | 主な成果物・実測検証 |
 | :--- | :--- | :--- | :--- |
@@ -30,6 +30,7 @@
 | **Phase R6** | 実運用競合解消・TTL自動解放・ビューア60秒化 | 完了 | ホットキー同期再登録・Vault TTL自動ゼロクリア・`UnmaskViewer` 純粋状態更新/60秒化（`cargo test` 計23件 PASS） |
 | **Phase R7** | メモリフォレンジック・認証厳格化・検知抜け是正 | 完了 | キー打鍵バイパス/領域外クリック拒否・WDA未適用アンマスク拒否・0バイト辞書拒否・`Zeroizing`徹底・偽`[KN:`耐性・カード/トークン/日本語助詞検知強化（`cargo test` 計23件 PASS） |
 | **Phase R8** | OS保護・画像/OCR安全化・多重起動排他制御 | 完了 | DXGI全モニター検証・`CF_DIB`上限/`BI_BITFIELDS`・OCR MTA分離/3pxパディング・クリップボード上限/CAS消去・ホットキー競合ロールバック・`SingleInstanceGuard`（`cargo test` 計25件 PASS） |
+| **Phase R9** | UI安全性・通知改善・要塞化下実動作自己診断 | 完了 | `ImageEditor`再描画競合/ドラッグ解放是正・`SecureInput`自動消去/手動クリア・`SettingsPanel`インラインスタイル完全撤廃・`kuronuri://operation-alert`異常通知・D3D11/OCR/Vault要塞化下自己診断（`cargo test` 計25件 PASS） |
 
 ---
 
@@ -95,6 +96,7 @@ $env:UV_THREADPOOL_SIZE = "4"
 npx.cmd tauri build --no-bundle
 ```
 
-* 生成バイナリ実測：`src-tauri\target\release\kuronuri.exe`（`6,805,504 bytes`）
-* 要塞化自己診断（`--self-check-hardening`）：`cpu_affinity_applied: true`（`4/6 cores`）、`dynamic_code_acg: true`、`signature_policy: true`、`extension_point_disable: true`、`image_load_policy: true`、`process_dacl_hardened: true`（終了コード `0`）
-* 実機起動確認：起動後 10秒間の生存確認（`HasExited = False`）およびプロセスアフィニティ `15`（`0x0F`：6コア中4コア = 66.7%）を確認済み。
+* 生成バイナリ実測：`src-tauri\target\release\kuronuri.exe`（`6,857,728 bytes`）
+* 要塞化自己診断（`--self-check-hardening`）：`cpu_affinity_applied: true`（`4/6 cores`）、`dynamic_code_acg: true`、`signature_policy: true`、`extension_point_disable: true`、`image_load_policy: true`、`process_dacl_hardened: true`、`d3d11_after_hardening_ok: true`（2アダプタ）、`ocr_after_hardening_ok: true`、`vault_lock_after_hardening_ok: true`、`notes: []`（終了コード `0`）
+  * ※ `capture_after_hardening_ok` は非対話シェル環境ではデスクトップセッション権限により DXGI `DuplicateOutput` / GDI `BitBlt` ともに `0x80070005`（アクセス拒否）となる制約を確認済み（通常デスクトップセッションでの起動・キャプチャは対話確認対象）。
+* 実機確認：単一リリースバイナリの `--self-check-hardening` 実行後残存プロセス `0`、および通常起動時のプロセスアフィニティ `15`（`0x0F`：6コア中4コア = 66.7%）・多重起動抑止を確認済み。

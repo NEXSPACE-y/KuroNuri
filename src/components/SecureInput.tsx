@@ -1,5 +1,6 @@
-import { useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { UiMessages } from "../i18n/messages";
 import { TextMaskResponse } from "../types";
 
@@ -13,6 +14,29 @@ export default function SecureInput({ t, onStatusMessage, onVaultUpdated }: Prop
   const [rawInput, setRawInput] = useState("");
   const [result, setResult] = useState<TextMaskResponse | null>(null);
   const [busy, setBusy] = useState(false);
+
+  const clearInputs = useCallback(() => {
+    setRawInput("");
+    setResult(null);
+  }, []);
+
+  useEffect(() => {
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "hidden") {
+        clearInputs();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    const unlistenHidden = listen<boolean>("kuronuri://window-hidden", () => {
+      clearInputs();
+    });
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      void unlistenHidden.then((fn) => fn());
+      setRawInput("");
+      setResult(null);
+    };
+  }, [clearInputs]);
 
   const runMask = async (copyToClipboard: boolean) => {
     if (!rawInput.trim() || busy) return;
@@ -55,6 +79,13 @@ export default function SecureInput({ t, onStatusMessage, onVaultUpdated }: Prop
         </button>
         <button className="btn btn-primary" disabled={busy} onClick={() => void runMask(true)}>
           {t.secureRunAndCopy}
+        </button>
+        <button
+          className="btn btn-danger"
+          disabled={busy || (!rawInput && !result)}
+          onClick={clearInputs}
+        >
+          {t.secureClearInputBtn}
         </button>
       </div>
 

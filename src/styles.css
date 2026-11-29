@@ -186,13 +186,20 @@ body {
 
 select,
 input[type="number"],
-.text-input {
+.text-input,
+.hotkey-input {
   background: #0f172a;
   color: #e2e8f0;
   border: 1px solid #334155;
   border-radius: 6px;
   padding: 6px 10px;
   font-size: 0.88rem;
+}
+
+.hotkey-input {
+  width: 210px;
+  max-width: 100%;
+  font-family: Consolas, "Yu Gothic UI", monospace;
 }
 
 .text-input {

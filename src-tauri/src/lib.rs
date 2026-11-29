@@ -148,6 +148,27 @@ fn show_main_window_protected(app: &AppHandle, route: Option<&str>) {
     }
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub struct OperationAlertPayload {
+    pub is_error: bool,
+    pub message: String,
+}
+
+fn emit_operation_alert(
+    app: &AppHandle,
+    is_error: bool,
+    message: String,
+    bring_front_on_error: bool,
+) {
+    if is_error && bring_front_on_error {
+        show_main_window_protected(app, None);
+    }
+    let _ = app.emit(
+        "kuronuri://operation-alert",
+        OperationAlertPayload { is_error, message },
+    );
+}
+
 fn register_app_hotkeys(app_handle: &AppHandle, cfg: &AppConfig) -> HotkeyHandle {
     let handle_hk = app_handle.clone();
     start_global_hotkeys(
@@ -156,12 +177,38 @@ fn register_app_hotkeys(app_handle: &AppHandle, cfg: &AppConfig) -> HotkeyHandle
         &cfg.unmask_hotkey,
         move |action| match action {
             HotkeyAction::NativeCapture => {
-                let _ = capture_virtual_desktop_hiding_main(&handle_hk);
+                if let Err(err) = capture_virtual_desktop_hiding_main(&handle_hk) {
+                    emit_operation_alert(
+                        &handle_hk,
+                        true,
+                        format!("画面キャプチャに失敗しました: {err}"),
+                        true,
+                    );
+                }
             }
-            HotkeyAction::MaskClipboardText => {
-                let res = mask_clipboard_text_internal(&handle_hk);
-                let _ = handle_hk.emit("kuronuri://text-mask-toast", res.is_ok());
-            }
+            HotkeyAction::MaskClipboardText => match mask_clipboard_text_internal(&handle_hk) {
+                Ok(res) => {
+                    emit_operation_alert(
+                        &handle_hk,
+                        false,
+                        format!(
+                            "クリップボードのテキストを不可逆マスクしました（置換 {} 件）",
+                            res.masked_count
+                        ),
+                        false,
+                    );
+                }
+                Err(err) => {
+                    emit_operation_alert(
+                        &handle_hk,
+                        true,
+                        format!(
+                            "クリップボードテキストのマスクに失敗しました（生データが残留している可能性があります）: {err}"
+                        ),
+                        true,
+                    );
+                }
+            },
             HotkeyAction::OpenUnmaskViewer => {
                 bring_main_window_to_front(&handle_hk, "unmask");
             }
@@ -825,13 +872,83 @@ fn acknowledge_snipping_warning(state: tauri::State<'_, AppState>) -> Result<(),
     Ok(())
 }
 
-/// GUI/常駐ループを起動せず、プロセス要塞化と CPU 80% 上限制御の自己診断結果を JSON 出力する
+#[derive(Clone, Debug, Serialize)]
+pub struct SelfCheckReport {
+    pub hardening: HardeningReport,
+    pub d3d11_after_hardening_ok: bool,
+    pub d3d11_adapters_ok: usize,
+    pub d3d11_error: Option<String>,
+    pub capture_after_hardening_ok: bool,
+    pub capture_backend: Option<String>,
+    pub capture_error: Option<String>,
+    pub ocr_after_hardening_ok: bool,
+    pub ocr_error: Option<String>,
+    pub vault_lock_after_hardening_ok: bool,
+    pub vault_error: Option<String>,
+}
+
+/// GUI/常駐ループを起動せず、要塞化適用後の同一プロセス内でキャプチャ・ローカルOCR・Vault保護がすべて実動作するかを自己診断する
 pub fn run_self_check_hardening() -> Result<(), String> {
+    os::capture::enable_high_dpi_awareness();
     let (cpu_applied, allowed_cores, total_cores) = apply_cpu_affinity_only();
-    let report =
+    let hardening =
         apply_process_hardening_once(cpu_applied, allowed_cores, total_cores, false, false);
+
+    let (d3d11_after_hardening_ok, d3d11_adapters_ok, d3d11_error) =
+        match os::capture::probe_d3d11_device_creation() {
+            Ok(count) => (true, count, None),
+            Err(e) => (false, 0, Some(e)),
+        };
+
+    let (capture_after_hardening_ok, capture_backend, capture_error) =
+        match capture_virtual_desktop() {
+            Ok(cap) => (true, Some(format!("{:?}", cap.backend)), None),
+            Err(e) => (false, None, Some(e)),
+        };
+
+    let (ocr_after_hardening_ok, ocr_error) =
+        match RawRgbaImage::filled(64, 32, [255, 255, 255, 255]) {
+            Ok(dummy) => {
+                let dict = EncryptedDictionary::new();
+                let cfg = DetectorConfig::default();
+                match detect_ocr_suggestions(&dummy, &dict, &cfg) {
+                    Ok(_) => (true, None),
+                    Err(e) => (false, Some(e)),
+                }
+            }
+            Err(e) => (false, Some(e)),
+        };
+
+    let (vault_lock_after_hardening_ok, vault_error) = {
+        let mut vault = UnmaskVault::new(60);
+        match vault.store_or_get_token("self-check-secret") {
+            Ok(tok) => match vault.unmask_text(&tok) {
+                Ok(restored) if restored.as_str() == "self-check-secret" => {
+                    vault.clear();
+                    (vault.stats().entry_count == 0, None)
+                }
+                Ok(_) => (false, Some("復元一致検証に失敗".to_string())),
+                Err(e) => (false, Some(e)),
+            },
+            Err(e) => (false, Some(e)),
+        }
+    };
+
+    let report = SelfCheckReport {
+        hardening,
+        d3d11_after_hardening_ok,
+        d3d11_adapters_ok,
+        d3d11_error,
+        capture_after_hardening_ok,
+        capture_backend,
+        capture_error,
+        ocr_after_hardening_ok,
+        ocr_error,
+        vault_lock_after_hardening_ok,
+        vault_error,
+    };
     let json = serde_json::to_string_pretty(&report)
-        .map_err(|e| format!("HardeningReport の JSON シリアライズに失敗しました: {e}"))?;
+        .map_err(|e| format!("SelfCheckReport の JSON シリアライズに失敗しました: {e}"))?;
     println!("{json}");
     Ok(())
 }
@@ -973,19 +1090,56 @@ pub fn run() {
                             .lock()
                             .map(|c| !c.snipping_watch_enabled)
                             .unwrap_or(false);
-                        if let Ok(res) = toggle_snipping_watch(app_h.clone(), st, next_enabled) {
-                            if res.show_autosave_warning {
-                                bring_main_window_to_front(app_h, "settings");
-                                let _ = app_h.emit("kuronuri://snipping-warning", true);
+                        match toggle_snipping_watch(app_h.clone(), st, next_enabled) {
+                            Ok(res) => {
+                                if res.show_autosave_warning {
+                                    bring_main_window_to_front(app_h, "settings");
+                                    let _ = app_h.emit("kuronuri://snipping-warning", true);
+                                }
+                            }
+                            Err(err) => {
+                                emit_operation_alert(
+                                    app_h,
+                                    true,
+                                    format!("Snipping 監視設定の切替に失敗しました: {err}"),
+                                    true,
+                                );
                             }
                         }
                     }
                     MENU_NATIVE_CAPTURE => {
-                        let _ = capture_virtual_desktop_hiding_main(app_h);
+                        if let Err(err) = capture_virtual_desktop_hiding_main(app_h) {
+                            emit_operation_alert(
+                                app_h,
+                                true,
+                                format!("画面キャプチャに失敗しました: {err}"),
+                                true,
+                            );
+                        }
                     }
-                    MENU_MASK_TEXT_NOW => {
-                        let _ = mask_clipboard_text_internal(app_h);
-                    }
+                    MENU_MASK_TEXT_NOW => match mask_clipboard_text_internal(app_h) {
+                        Ok(res) => {
+                            emit_operation_alert(
+                                app_h,
+                                false,
+                                format!(
+                                    "クリップボードのテキストを不可逆マスクしました（置換 {} 件）",
+                                    res.masked_count
+                                ),
+                                false,
+                            );
+                        }
+                        Err(err) => {
+                            emit_operation_alert(
+                                app_h,
+                                true,
+                                format!(
+                                    "クリップボードテキストのマスクに失敗しました（生データが残留している可能性があります）: {err}"
+                                ),
+                                true,
+                            );
+                        }
+                    },
                     MENU_OPEN_UNMASK => {
                         bring_main_window_to_front(app_h, "unmask");
                     }
