@@ -12,7 +12,7 @@
 
 ---
 
-## 進捗状況（Phase 0〜Phase 5 ＋ 外部監査改修 Phase R1〜R15 完了）
+## 進捗状況（Phase 0〜Phase 5 ＋ 外部監査改修 Phase R1〜R19 完了）
 
 | Phase | 内容 | 状態 | 主な成果物・実測検証 |
 | :--- | :--- | :--- | :--- |
@@ -37,12 +37,16 @@
 | **Phase R13** | 最終差分再検証改修：監視終了デッドロック・Seqlock・失敗保護・破棄世代検証 | 完了 | クリップボード監視コールバック非同期オフロード＆終了時Mutex解放順序是正・`PhysicalInputGuard` Seqlockメモリオーダリング＆枯渇時フェイルクローズ・クリップボード未開錠時外部シーケンス保護・`discard_image_session`世代検証＆確定/破棄後次世代保護（`cargo test` 計30件 PASS・`tauri build --no-bundle` 成功） |
 | **Phase R14** | コアセキュリティ強化：Vault上限/増幅防止・検知境界・OCR縮小・画像/設定/辞書検証 | 完了 | Vaultエントリ/総容量/展開増幅・トークン衝突上限設定、`Basic`/PGP/`IPv6`/括弧・単一ハイフン電話番号検知強化、AI URLクエリ区切り・スペース区切り氏名/節境界クリア・特徴量計算タイムアウト監視、OCR自動縮小＆座標逆算＆`SoftwareBitmap::Close()`解放、画像事前寸法上限検証・不透明アルファ検証・辞書上限`try_add_term`実装（`cargo test` 計36件 PASS・`npm run build` 成功） |
 | **Phase R15** | OS要塞化・フェイルクローズ統合・最終リリース検証 | 完了 | `dict_corrupted` 時マスク/OCRフェイルクローズ、`capture_in_progress` RAII排他制御、`backup_corrupted_config` 破損設定退避、トレイ即時マスク非同期オフロード、`instance.lock` + SID派生DACLミューテックスによるスクワッティング耐性、`read_clipboard_text` オープン先行TOCTOU排除＆UTF-16 `Zeroizing` 復号、IPC不透明/辞書検証結合（`cargo test` 計40件 PASS・`tauri build --no-bundle` 成功） |
+| **Phase R16** | 完全是正第1段：コア検知・Vault・辞書・設定・画像処理・panic戦略（`#01`〜`#24`・`main` `31ef91a`） | 完了 | 1修正1コミット＋独立クロス監査追跡8件の計32コミット実施（単体69件＋統合2件＝計71件 PASS） |
+| **Phase R17** | 完全是正第2段：OS要塞化・IPC・クリップボード・キャプチャ・T-08（`#25`〜`#40`・`main` `50626bc`） | 完了 | 1修正1コミット＋独立クロス監査追跡4件の計20コミット実施（単体81件＋統合4件＝計85件 PASS） |
+| **Phase R18** | 完全是正第3段：WebView2要塞化・UI非同期競合・CSP厳格化（`#41`〜`#53`・`main` `cb2490a`） | 完了 | 1修正1コミット＋独立クロス監査追跡4件の計17コミット実施（単体84件＋統合4件＝計88件 PASS・`npm.cmd run build` 成功） |
+| **Phase R19** | 最終リリースビルド・自己診断・53件エビデンス記録 | 完了 | `cargo test` 計88件 PASS・`npm.cmd run build` 成功・`tauri build --no-bundle`（`11,762,688 bytes`）・`--self-check-hardening` 終了コード `0`・53件エビデンス確定 |
 
 ---
 
 ## 検収テスト実測結果（T-01〜T-08）
 
-`cargo test --manifest-path src-tauri\Cargo.toml -- --nocapture` 実行結果：**40 passed / 0 failed / 0 ignored**（ライブラリ単体 38件 ＋ 統合監査 2件）
+`cargo test --manifest-path src-tauri\Cargo.toml -- --nocapture` 実行結果：**88 passed / 0 failed / 0 ignored**（ライブラリ単体 84件 ＋ 統合監査 4件・警告 0 件）
 
 | テストID | 対象 | 検証内容と実測結果 |
 | :--- | :--- | :--- |
@@ -51,11 +55,71 @@
 | **T-03** | `image_redactor` | `tEXt("SECRET_META")`・`eXIf`・`IEND` 後の余剰末尾データ入りPNG処理後、出力バイナリに不要チャンク・余剰データが 0バイト残存（PASS） |
 | **T-04** | `text_masker` | 全角電話番号・ゼロ幅文字混入メール・`sk-...`・DPAPI暗号化辞書語・文脈機密を処理し、元文字列残存ゼロ・`[KN:xxxxxx]` 置換・同一語同一トークン（PASS） |
 | **T-05** | `detector_ai` / `text_masker` | AI検知0件でも正規表現・辞書検知が解除されず、超長文・タイムアウト・上限超過入力で安全にフェイルクローズ（PASS） |
-| **T-06** | `unmask_vault` | `CryptProtectMemory` 暗号化格納・復元・TTL超過／手動クリア後の復元不能とゼロクリア完了を確認（PASS） |
-| **T-07** | `hardening` / `clipboard` | `LLKHF_INJECTED` / `LLMHF_INJECTED` 偽装入力拒否、および `ClipboardLoopGuard` による自アプリ書き込みループ遮断（PASS） |
-| **T-08** | `security_audit` | `Cargo.toml` / `Cargo.lock`（`kuronuri` ブロック直接解析＋`reqwest` 参照元が `tauri` のみ）・Windows 依存グラフ内禁止クレート 0件、`TODO`/`FIXME`/`unimplemented!`/`todo!` 0件、Rust 通信（`std::net::`/`TcpStream`/`UdpSocket`/`TcpListener`）・`std::process::Command`・ブラー 0件、TS/TSX/CSS 通信（`fetch`/`XMLHttpRequest`/`WebSocket`）・Web ストレージ・インラインスタイル 0件、Vault ディスク書き出し API 0件、DevTools 無効化＆CSP（`connect-src 'none'`, `'unsafe-inline'` なし）＆`visible: false` 確認、辞書破損フェイルクローズ＆Vault 統合確認（2件 PASS） |
+| **T-06** | `unmask_vault` | `CryptProtectMemory` 暗号化格納・復元・TTL超過／手動クリア後の復元不能とゼロクリア完了、および 1秒未満残時間切り上げを検証（PASS） |
+| **T-07** | `hardening` / `clipboard` | `LLKHF_INJECTED` / `LLMHF_INJECTED` 偽装入力拒否、ボタン矩形・有限性・クライアント境界検証、`ClipboardLoopGuard` 自己書き込みループ遮断＆ワーカーデッドロック回避を検証（PASS） |
+| **T-08** | `security_audit` | `Cargo.toml` / `Cargo.lock`・Windows 依存グラフ禁止クレート/feature 0件、`TODO`/`FIXME`/禁止マーカー 0件、Rust 通信（`std::net`/`WinHttp`/`Win32::Networking`/`Web::Http`/`Networking::Sockets` 等）・プロセス起動 API・ブラー 0件、TS/TSX/CSS 通信・インラインコメント悪用・Web ストレージ・インラインスタイル 0件、WebView2 要塞化（`incognito`/`generalAutofillEnabled:false`/`browser_accelerator_keys(false)`/`@media print`）・CSP（`connect-src 'none'`, `blob:` 禁止, `frame-ancestors 'none'`）・`visible: false` 確認、辞書破損フェイルクローズ＆Vault 統合確認（4件 PASS） |
 
-> **注記（T-08 依存ロックについて）**: `tauri v2.13.0` 本体の `Cargo.toml` が Android/iOS 専用ターゲット条件付き依存として `reqwest` を定義しているため、`Cargo.lock` には非Windowsターゲット用の `reqwest` / `hyper` エントリが記録されますが、`cargo tree -i reqwest` および `cargo metadata --filter-platform x86_64-pc-windows-msvc` で Windows ビルド依存グラフには 1件も含まれないことを機械的に検証済みです。
+> **注記（T-08 依存ロックについて）**: `tauri v2.13.0` 本体の `Cargo.toml` が Android/iOS 専用ターゲット条件付き依存として `reqwest` を定義しているため、`Cargo.lock` には非Windowsターゲット用の `reqwest` / `hyper` エントリが記録されますが、`cargo metadata --filter-platform x86_64-pc-windows-msvc` で Windows ビルド依存グラフには 1件も含まれないことを機械的に検証済みです。
+
+---
+
+## 全53件是正エビデンス一覧（Phase R16〜R18）
+
+| ID | コミット（追跡含む） | 主な対象ファイル | 是正内容・検証根拠 |
+| :--- | :--- | :--- | :--- |
+| `#01` | `203fa3e` | `detector_ai.rs` | クエリ・フラグメント専用走査による URL 秘密抽出と一般パスワード値保護（`r16_01_*` PASS） |
+| `#02` | `0a3a69a`, `dc53d34` | `text_masker.rs` | IPv6/IPv4/電話番号境界拒否時の1文字前進と過大不正一致45Bジャンプで線形時間維持（`r16_02_*` PASS） |
+| `#03` | `494f2a9` | `unmask_vault.rs` | 固定11バイト `[KN:xxxxxx]` 判定による O(N²) 擬似トークン退行解消（`r16_03_*` PASS） |
+| `#04` | `a085e2e` | `encrypted_dict.rs` | 辞書読み込み件数・項目長超過時の無言切り捨て廃止とフェイルクローズ化（`r16_04_*` PASS） |
+| `#05` | `655bda2` | `encrypted_dict.rs`, `config.rs` | `Path::exists()` 廃止と `ErrorKind::NotFound` 明示分岐による誤初期化防止（`r16_05_*` PASS） |
+| `#06` | `e69f00f` | `ocr_detector.rs` | OCR 単語間の広ギャップへの空白挿入による日本語・英数字連結改善（`r16_06_*` PASS） |
+| `#07` | `f0648c2` | `detector_ai.rs` | 1文字姓/名および漢字・カナ・ひらがな混在氏名の検知対応（`r16_07_*` PASS） |
+| `#08` | `983aacd`, `080bb98`, `7265081` | `encrypted_dict.rs` | 辞書一致上限と 2x ヒステリシス圧縮・時間計測によるメモリ枯渇・遅延防御（`r16_08_*` PASS） |
+| `#09` | `4b0c401` | `image_redactor.rs` | デコード前後の総画素数上限チェックによる RGBA 変換ピークメモリ制限（`r16_09_*` PASS） |
+| `#10` | `9808c3b` | `text_masker.rs` | ハイフン後続数値列があるカード番号の部分Luhn誤一致・漏洩防止（`r16_10_*` PASS） |
+| `#11` | `a922cd1` | `text_masker.rs` | 異体字セレクタ・タグ文字・非空白 C0 制御文字の不可視文字事前除去（`r16_11_*` PASS） |
+| `#12` | `2be0dac`, `5dab5d0` | `detector_ai.rs` | 日本語助詞・接尾辞剝離および敬称終端での個人情報後続ウィンドウ閉鎖（`r16_12_*` PASS） |
+| `#13` | `5d9755b`, `a386ad0` | `detector_ai.rs` | 接頭辞付き代入と URL フラグメント/直書き URL 値の保護（`r16_13_*` PASS） |
+| `#14` | `cb6ff5a`, `403f6a9` | `text_masker.rs`, `detector_ai.rs` | 日付/符号付き数値/C++スコープ/`spin` 誤検知抑止と camelCase 機密キー維持（`r16_14_*` PASS） |
+| `#15` | `70223c3` | `ocr_detector.rs` | `std::thread::scope` による全画像複製削減と WinRT `IBuffer` 即時解放（`ocr_detector` 全テスト PASS） |
+| `#16` | `0b17383` | `encrypted_dict.rs` | 事前 NFKC 生語長検証・辞書ファイル上限・ロード時 O(N log N) 一括ソート（`r16_16_*` PASS） |
+| `#17` | `e94b6e9`, `c1a7c05` | `config.rs` | `backup_corrupted_config` の `create_new` 原子的書き込みと 1 MiB ストリーミング上限（`r16_17_*` PASS） |
+| `#18` | `4264703`, `7fbbf22` | `text_masker.rs` | 8文字以上の Basic 認証（片側/URL安全/非パディング含む）の英単語誤爆なし検知（`r16_18_*` PASS） |
+| `#19` | `b870f93` | `detector_ai.rs` | 空の引用符値・空トークン到達時の `recent_label_state` 即時クリア（`r16_19_*` PASS） |
+| `#20` | `8774b55` | `unmask_vault.rs` | 格納成功および既存ヒット時のみ Vault `last_activity` を更新し失敗時の TTL 延長遮断（`r16_20_*` PASS） |
+| `#21` | `e92b195` | `image_redactor.rs` | `BI_ALPHABITFIELDS` 16バイトマスクオフセットの正確な `CF_DIB` デコード（`r16_21_*` PASS） |
+| `#22` | `6d17752` | `encrypted_dict.rs` | `DictPayloadV1` 内の語句要素を `SecretTerm` 化し部分パース失敗時も含め `Zeroize`（`r16_22_*` PASS） |
+| `#23` | `f72ccf1` | `config.rs` | `AppConfig::load_or_default` での 1 MiB ファイルサイズ上限検証（`r16_23_*` PASS） |
+| `#24` | `cc84137` | `src-tauri/Cargo.toml` | release プロファイルを `panic = "unwind"` へ設定し `Drop` ゼロ化と OCR 異常回復を維持 |
+| `#25` | `0b1ede3` | `hardening.rs` | `SingleInstanceGuard` の `AlreadyRunning` を共有/ロック違反のみに限定し非ファイル/リパースポイントを拒否（`r17_25_*` PASS） |
+| `#26` | `9707fb3` | `capture.rs` | DXGI アダプタ・出力エラー発生時の確実な失敗返却と GDI フォールバック強制（`r17_26_*` PASS） |
+| `#27` | `f3e21a2` | `capture.rs` | GDI キャプチャで `BitBlt` 直後・`GetDIBits` 前に `SelectObject(..., old_obj)` を復元 |
+| `#28` | `47c86db`, `84806b9` | `clipboard.rs`, `lib.rs` | 単一 `Condvar` 自動消去ワーカーの世代管理・競合リトライ・終了時自己 `join` デッドロック防止（`r17_28_*` PASS） |
+| `#29` | `0a1d280` | `clipboard.rs` | `GlobalSize == 0` 時に空文字で成功扱いせず明示的 `Err` 返却（`r17_29_*` PASS） |
+| `#30` | `25cd342` | `clipboard.rs` | バッファ複製直後の即時 `CloseClipboard()` によるデコード前のクリップボードロック解放 |
+| `#31` | `bc08e95` | `clipboard.rs` | `OpenClipboard` ロック内での `GetClipboardSequenceNumber()` 再検証による画像 TOCTOU 遮断（`r17_31_*` PASS） |
+| `#32` | `f33c6b7` | `lib.rs` | ホットキー未変更の `update_config` 時にホットキー競合警告を保持（`r17_32_*` PASS） |
+| `#33` | `187dac1` | `lib.rs` | トレイ `MENU_TOGGLE_SNIPPING` 失敗時に永続設定とメニューチェックを再同期 |
+| `#34` | `1685ce9`, `60ac390` | `hardening.rs`, `lib.rs`, `UnmaskViewer.tsx` | コピー含むライブ WDA 強制・800ms クリック窓・ボタンクライアント矩形（境界/有限性/上限含む）検証（`r17_34_*` PASS） |
+| `#35` | `24649e4` | `lib.rs` | `get_active_image_preview` / `commit_image_redaction` の短ロック＋`spawn_blocking` 非同期化と世代検証 |
+| `#36` | `33b609b` | `hardening.rs`, `clipboard.rs`, `hotkey.rs` | 全4常駐スレッドの RAII `ThreadIdClearGuard` と `stop()` 内 `swap(0)`（`r17_36_*` PASS） |
+| `#37` | `4b05c7d` | `hardening.rs` | `CreateMutexW` 直後かつ `LocalFree` 前の `GetLastError()` 退避 |
+| `#38` | `2da2095` | `lib.rs` | `mask_text_direct` / `add_dict_entry` / `remove_dict_entry` 引数の先頭 `Zeroizing` 化 |
+| `#39` | `a201b54`, `782a646` | `clipboard.rs`, `lib.rs` | 破損 PNG の `CF_DIB` フォールバック・失敗時 `WATCH_CONTEXT` 解放・非活性リスナーの警告と有効化拒否（`r17_39_*` PASS） |
+| `#40` | `1396e29`, `3b55ade` | `tests/security_audit.rs` | T-08 へ `Cargo.toml` feature・`Win32::Networking`/`Web::Http`/`Networking::Sockets`・CSS/コメントバイパス検査を追加（`r17_40_*` PASS） |
+| `#41` | `ce4ea65` | `tauri.conf.json`, `lib.rs`, `styles.css`, `App.tsx`, `UnmaskViewer.tsx`, `security_audit.rs` | WebView2 `incognito` / `generalAutofillEnabled:false` / `browser_accelerator_keys(false)`・`@media print`・印刷/保存/検索遮断（T-08 PASS・`npm build` 成功） |
+| `#42` | `993cbbd` | `App.tsx`, `SecureInput.tsx` | Vault 消去連動・`blur`・60秒アイドル壁時計・安全コピー後 `rawInput` 自動消去（`npm build` 成功） |
+| `#43` | `93ddb17` | `unmask_vault.rs` | `remaining_ttl_secs` の1秒未満切り上げ（`vault_ttl_secs = 1` 即失効防止）（`r18_43_*` PASS） |
+| `#44` | `dcb78e4`, `0928488` | `lib.rs`, `ImageEditor.tsx`, `SettingsPanel.tsx` | 可視状態確認付き `kuronuri://window-shown` 通知とエディタ/辞書再読込（`r18_44_*` PASS・`npm build` 成功） |
+| `#45` | `2b48198`, `54e127f` | `ImageEditor.tsx`, `styles.css` | `Escape`/`Ctrl+Z` 修正と `<canvas tabIndex={-1}>` への `focusCanvas()` による誤 `Enter` 抑止（T-08 PASS・`npm build` 成功） |
+| `#46` | `53a46b2` | `UnmaskViewer.tsx` | ビューア60秒・クリップボード自動消去の壁時計デッドライン化と復帰時即再計算（`npm build` 成功） |
+| `#47` | `b26ec25` | `UnmaskViewer.tsx` | `mountedRef`・`clearEpochRef`・エラー時 `clearViewer(false)` による非同期競合・残留防止（`npm build` 成功） |
+| `#48` | `95a2760`, `2c59d5f` | `SettingsPanel.tsx` | `dirtyKeysRef` による項目別未保存保護と外部変更（言語・Snipping設定等）の非破壊マージ（`npm build` 成功） |
+| `#49` | `1ea8382` | `lib.rs`, `App.tsx` | 破損 `config.toml` 保存回復時の警告単独解除と UI 側警告再同期（`r18_49_*` PASS・`npm build` 成功） |
+| `#50` | `36aff88`, `72d0528` | `SecureInput.tsx` | 入力変更・失敗時の結果消去、処理中 `disabled={busy}`、編集時エポック更新（`npm build` 成功） |
+| `#51` | `4fdab74` | `ImageEditor.tsx`, `styles.css` | `e.preventDefault()`/`user-select: none`・`blur` 時ドラッグ中断・Canvas バッファ再利用・`handleDiscard` `busy` 保護（`npm build` 成功） |
+| `#52` | `b6a2285` | `App.tsx`, `SettingsPanel.tsx`, `ImageEditor.tsx`, `messages.ts` | クイック操作連打抑止・永続 `solid_fill_rgba` カラーピッカー・閾値下限一致・残語句 i18n 化（`npm build` 成功） |
+| `#53` | `e51b4f6` | `tauri.conf.json`, `types.ts`, `security_audit.rs` | CSP から `blob:` 削除＋`frame-ancestors 'none'` 追加・未使用型削除・T-08 強制（T-08 PASS・`npm build` 成功） |
 
 ---
 
@@ -102,7 +166,7 @@ $env:UV_THREADPOOL_SIZE = "4"
 npx.cmd tauri build --no-bundle
 ```
 
-* 生成バイナリ実測：`src-tauri\target\release\kuronuri.exe`（`6,964,224 bytes`）
-* 要塞化自己診断（`--self-check-hardening`）：`cpu_affinity_applied: true`（`4/6 cores`）、`dynamic_code_acg: true`、`signature_policy: true`、`extension_point_disable: true`、`image_load_policy: true`、`process_dacl_hardened: true`、`d3d11_after_hardening_ok: true`（2アダプタ）、`ocr_after_hardening_ok: true`、`vault_lock_after_hardening_ok: true`、`notes: []`（終了コード `0`）
-  * ※ `capture_after_hardening_ok` は非対話シェル環境ではデスクトップセッション権限により DXGI `DuplicateOutput` / GDI `BitBlt` ともに `0x80070005`（アクセス拒否）となる制約を確認済み（通常デスクトップセッションでの起動・キャプチャは対話確認対象）。
-* 実機確認：単一リリースバイナリの `--self-check-hardening` 実行後残存プロセス `0`、および通常起動時のプロセスアフィニティ `15`（`0x0F`：6コア中4コア = 66.7%）・多重起動抑止を確認済み。
+* 生成バイナリ実測：`src-tauri\target\release\kuronuri.exe`（`11,762,688 bytes`）
+* 要塞化自己診断（`--self-check-hardening`）：`cpu_affinity_applied: true`（`4/6 cores`）、`dynamic_code_acg: true`、`signature_policy: true`、`extension_point_disable: true`、`image_load_policy: true`、`process_dacl_hardened: true`、`d3d11_after_hardening_ok: true`（2アダプタ）、`ocr_after_hardening_ok: true`、`vault_lock_after_hardening_ok: true`、`notes: []`（終了コード `0`・残存プロセス `0`）
+  * ※ `capture_after_hardening_ok` は非対話シェル環境ではデスクトップセッション権限により DXGI `DuplicateOutput` / GDI `BitBlt` ともに `0x80070005`（アクセス拒否）となる制約を確認済み（通常デスクトップセッションでの起動・キャプチャ・UI操作は対話 E2E 確認対象）。
+* 実機確認：単一リリースバイナリの `--self-check-hardening` 実行後の残存プロセス `0` 件およびハードニング全項目適用を確認済み。
