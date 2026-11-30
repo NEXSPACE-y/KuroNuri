@@ -4,6 +4,7 @@ use crate::core::text_masker::{NormalizedMapping, detect_regex_spans};
 use crate::storage::encrypted_dict::EncryptedDictionary;
 use serde::Serialize;
 use std::time::{Duration, Instant};
+use unicode_normalization::UnicodeNormalization;
 use zeroize::Zeroizing;
 
 #[cfg(windows)]
@@ -663,6 +664,30 @@ fn detect_tier2_numeric_spans(
     Ok(spans)
 }
 
+fn clamp_padded_box(
+    min_x: u32,
+    min_y: u32,
+    max_x: u32,
+    max_y: u32,
+    image_width: u32,
+    image_height: u32,
+) -> Option<(u32, u32, u32, u32)> {
+    if max_x <= min_x || max_y <= min_y {
+        return None;
+    }
+    let pad_x0 = min_x.saturating_sub(OCR_PADDING_PX);
+    let pad_y0 = min_y.saturating_sub(OCR_PADDING_PX);
+    let pad_x1 = max_x.saturating_add(OCR_PADDING_PX).min(image_width.max(1));
+    let pad_y1 = max_y.saturating_add(OCR_PADDING_PX).min(image_height.max(1));
+    let w = pad_x1.saturating_sub(pad_x0);
+    let h = pad_y1.saturating_sub(pad_y0);
+    if w == 0 || h == 0 {
+        None
+    } else {
+        Some((pad_x0, pad_y0, w, h))
+    }
+}
+
 fn span_to_suggestion(
     line_text: &str,
     mapping: &NormalizedMapping,
@@ -691,31 +716,23 @@ fn span_to_suggestion(
         }
     }
 
-    if !hit || max_x <= min_x || max_y <= min_y {
+    if !hit {
         return None;
     }
-
-    let pad_x0 = min_x.saturating_sub(OCR_PADDING_PX);
-    let pad_y0 = min_y.saturating_sub(OCR_PADDING_PX);
-    let pad_x1 = max_x.saturating_add(OCR_PADDING_PX).min(image_width.max(1));
-    let pad_y1 = max_y.saturating_add(OCR_PADDING_PX).min(image_height.max(1));
-    let w = pad_x1.saturating_sub(pad_x0);
-    let h = pad_y1.saturating_sub(pad_y0);
-    if w == 0 || h == 0 {
-        return None;
-    }
+    let (x, y, width, height) =
+        clamp_padded_box(min_x, min_y, max_x, max_y, image_width, image_height)?;
 
     Some(OcrSuggestion {
-        x: pad_x0,
-        y: pad_y0,
-        width: w,
-        height: h,
+        x,
+        y,
+        width,
+        height,
         category: category.to_string(),
         tier,
     })
 }
 
-/// 1行分のOCRテキストと単語座標列から、第1層（高確度機密）および第2層（番号・金額系）の候補を抽出する
+/// 1行分のOCRテキストと単語座標列から、第1層（高確度機密）・第2層（番号・金額系）・第3層（日付表記）の候補を抽出する
 fn match_line_words_to_suggestions(
     line_text: &str,
     words: &[WordBox],
@@ -783,7 +800,387 @@ fn match_line_words_to_suggestions(
         }
     }
 
+    for (d_start, d_end) in date_spans {
+        if let Some(sug) = span_to_suggestion(
+            line_text,
+            &mapping,
+            words,
+            d_start,
+            d_end,
+            "ocr_date",
+            3,
+            image_width,
+            image_height,
+        ) {
+            suggestions.push(sug);
+        }
+    }
+
     Ok(suggestions)
+}
+
+struct OcrRecognizedLine {
+    joined_line: Zeroizing<String>,
+    word_boxes: Vec<WordBox>,
+}
+
+struct OcrCellCluster {
+    text: Zeroizing<String>,
+    min_x: u32,
+    min_y: u32,
+    max_x: u32,
+    max_y: u32,
+}
+
+impl OcrCellCluster {
+    fn center_x(&self) -> u32 {
+        self.min_x.saturating_add(self.max_x) / 2
+    }
+
+    fn center_y_doubled(&self) -> u32 {
+        self.min_y.saturating_add(self.max_y)
+    }
+
+    fn height(&self) -> u32 {
+        self.max_y.saturating_sub(self.min_y).max(1)
+    }
+}
+
+struct VisualRow {
+    clusters: Vec<OcrCellCluster>,
+    min_y: u32,
+    max_y: u32,
+    height: u32,
+}
+
+struct TableColumnBound {
+    left_x: u32,
+    right_x: u32,
+    sensitive: bool,
+}
+
+const SENSITIVE_TABLE_HEADERS: &[&str] = &[
+    "支店名",
+    "支店",
+    "口座番号",
+    "口座名義",
+    "名義",
+    "名義人",
+    "残高",
+    "支払可能残高",
+    "出金金額",
+    "入金金額",
+    "出金",
+    "入金",
+    "金額",
+    "摘要",
+    "お取引内容",
+    "取引内容",
+    "振込先",
+    "お取引先",
+    "取引先",
+    "証券番号",
+    "氏名",
+    "名前",
+    "お名前",
+    "顧客名",
+    "担当者",
+    "住所",
+    "電話番号",
+    "メール",
+    "個人番号",
+    "マイナンバー",
+    "会員番号",
+    "診察券番号",
+    "免許証番号",
+    "社員番号",
+    "顧客id",
+];
+
+fn normalize_table_header_text(raw: &str) -> Zeroizing<String> {
+    let mut out = Zeroizing::new(String::with_capacity(raw.len()));
+    for ch in raw.nfkc() {
+        if ch.is_whitespace() {
+            continue;
+        }
+        out.push(ch.to_ascii_lowercase());
+    }
+    out
+}
+
+fn is_sensitive_table_header(raw: &str) -> bool {
+    let norm = normalize_table_header_text(raw);
+    SENSITIVE_TABLE_HEADERS.contains(&norm.as_str())
+}
+
+fn cell_has_meaningful_content(text: &str) -> bool {
+    text.chars()
+        .any(|c| c.is_alphanumeric() || matches!(c, 'ー' | '々'))
+}
+
+fn extract_cell_clusters(lines: &[OcrRecognizedLine]) -> Vec<OcrCellCluster> {
+    let mut clusters = Vec::new();
+    for line in lines {
+        let line_str = line.joined_line.as_str();
+        let mut current: Option<(Zeroizing<String>, u32, u32, u32, u32, u32)> = None;
+
+        for wb in &line.word_boxes {
+            if wb.byte_start >= wb.byte_end || wb.byte_end > line_str.len() {
+                continue;
+            }
+            let w_text = &line_str[wb.byte_start..wb.byte_end];
+            if w_text.trim().is_empty() {
+                continue;
+            }
+            let wx0 = wb.x;
+            let wy0 = wb.y;
+            let wx1 = wb.x.saturating_add(wb.width);
+            let wy1 = wb.y.saturating_add(wb.height);
+
+            if let Some((mut buf, mut min_x, mut min_y, mut max_x, mut max_y, prev_h)) =
+                current.take()
+            {
+                let char_h = prev_h.max(wb.height).max(1);
+                let merge_gap = (char_h * 3 / 2).max(12);
+                let gap = wx0.saturating_sub(max_x);
+                if gap <= merge_gap && wx0.saturating_add(char_h) >= min_x {
+                    if let (Some(last), Some(first)) = (buf.chars().next_back(), w_text.chars().next())
+                    {
+                        if is_ascii_word_char(last)
+                            && is_ascii_word_char(first)
+                            && !is_contact_or_id_separator(last)
+                            && !is_contact_or_id_separator(first)
+                            && gap > 1
+                        {
+                            buf.push(' ');
+                        }
+                    }
+                    buf.push_str(w_text);
+                    min_x = min_x.min(wx0);
+                    min_y = min_y.min(wy0);
+                    max_x = max_x.max(wx1);
+                    max_y = max_y.max(wy1);
+                    current = Some((buf, min_x, min_y, max_x, max_y, wb.height));
+                    continue;
+                }
+                clusters.push(OcrCellCluster {
+                    text: buf,
+                    min_x,
+                    min_y,
+                    max_x,
+                    max_y,
+                });
+            }
+
+            current = Some((
+                Zeroizing::new(w_text.to_string()),
+                wx0,
+                wy0,
+                wx1,
+                wy1,
+                wb.height,
+            ));
+        }
+
+        if let Some((buf, min_x, min_y, max_x, max_y, _)) = current {
+            clusters.push(OcrCellCluster {
+                text: buf,
+                min_x,
+                min_y,
+                max_x,
+                max_y,
+            });
+        }
+    }
+    clusters
+}
+
+fn group_clusters_into_visual_rows(mut clusters: Vec<OcrCellCluster>) -> Vec<VisualRow> {
+    if clusters.is_empty() {
+        return Vec::new();
+    }
+    clusters.sort_by(|a, b| {
+        a.center_y_doubled()
+            .cmp(&b.center_y_doubled())
+            .then_with(|| a.min_x.cmp(&b.min_x))
+    });
+
+    let mut rows: Vec<VisualRow> = Vec::new();
+    for cluster in clusters {
+        let c_cy2 = cluster.center_y_doubled();
+        let c_h = cluster.height();
+        let attach = rows.last().is_some_and(|row| {
+            let row_cy2 = row.min_y.saturating_add(row.max_y);
+            let tol2 = ((row.height.max(c_h) * 65 / 100).max(8)).saturating_mul(2);
+            c_cy2.abs_diff(row_cy2) <= tol2
+        });
+
+        if attach {
+            if let Some(row) = rows.last_mut() {
+                row.min_y = row.min_y.min(cluster.min_y);
+                row.max_y = row.max_y.max(cluster.max_y);
+                row.height = row.max_y.saturating_sub(row.min_y).max(1);
+                row.clusters.push(cluster);
+            }
+        } else {
+            let min_y = cluster.min_y;
+            let max_y = cluster.max_y;
+            let height = max_y.saturating_sub(min_y).max(1);
+            rows.push(VisualRow {
+                clusters: vec![cluster],
+                min_y,
+                max_y,
+                height,
+            });
+        }
+    }
+
+    for row in &mut rows {
+        row.clusters.sort_by(|a, b| a.min_x.cmp(&b.min_x));
+    }
+    rows.sort_by(|a, b| a.min_y.cmp(&b.min_y));
+    rows
+}
+
+fn build_table_columns(row: &VisualRow, image_width: u32) -> Vec<TableColumnBound> {
+    let n = row.clusters.len();
+    let mut cols = Vec::with_capacity(n);
+    let img_max_x = image_width.max(1);
+
+    for i in 0..n {
+        let c = &row.clusters[i];
+        let c_w = c.max_x.saturating_sub(c.min_x);
+        let side_margin = c_w.max(row.height.saturating_mul(4));
+        let left_x = if i == 0 {
+            c.min_x.saturating_sub(side_margin)
+        } else {
+            row.clusters[i - 1].max_x.saturating_add(c.min_x) / 2
+        };
+        let right_x = if i + 1 == n {
+            c.max_x.saturating_add(side_margin).min(img_max_x)
+        } else {
+            c.max_x.saturating_add(row.clusters[i + 1].min_x) / 2
+        };
+        cols.push(TableColumnBound {
+            left_x,
+            right_x,
+            sensitive: is_sensitive_table_header(c.text.as_str()),
+        });
+    }
+    cols
+}
+
+/// 第3層（表見出し直下のセル文脈）を 2 次元配置から抽出する
+fn detect_tier3_table_cell_suggestions(
+    lines: &[OcrRecognizedLine],
+    image_width: u32,
+    image_height: u32,
+    start_time: Instant,
+    timeout: Duration,
+) -> Result<Vec<OcrSuggestion>, String> {
+    check_ocr_timeout(start_time, timeout)?;
+    let clusters = extract_cell_clusters(lines);
+    let rows = group_clusters_into_visual_rows(clusters);
+    let mut out = Vec::new();
+
+    for (h_idx, header_row) in rows.iter().enumerate() {
+        check_ocr_timeout(start_time, timeout)?;
+        if !header_row
+            .clusters
+            .iter()
+            .any(|c| is_sensitive_table_header(c.text.as_str()))
+        {
+            continue;
+        }
+
+        let cols = build_table_columns(header_row, image_width);
+        let max_row_gap = (header_row.height * 9 / 2).max(48);
+        let mut prev_max_y = header_row.max_y;
+
+        for data_row in rows.iter().skip(h_idx + 1) {
+            check_ocr_timeout(start_time, timeout)?;
+            if data_row.min_y.saturating_sub(prev_max_y) > max_row_gap {
+                break;
+            }
+            if data_row
+                .clusters
+                .iter()
+                .any(|c| is_sensitive_table_header(c.text.as_str()))
+            {
+                break;
+            }
+
+            for cell in &data_row.clusters {
+                if !cell_has_meaningful_content(cell.text.as_str()) {
+                    continue;
+                }
+                let cx = cell.center_x();
+                let in_sensitive_col = cols
+                    .iter()
+                    .any(|col| col.sensitive && cx >= col.left_x && cx <= col.right_x);
+                if !in_sensitive_col {
+                    continue;
+                }
+                if let Some((x, y, width, height)) = clamp_padded_box(
+                    cell.min_x,
+                    cell.min_y,
+                    cell.max_x,
+                    cell.max_y,
+                    image_width,
+                    image_height,
+                ) {
+                    out.push(OcrSuggestion {
+                        x,
+                        y,
+                        width,
+                        height,
+                        category: "ocr_table_cell".to_string(),
+                        tier: 3,
+                    });
+                }
+            }
+            prev_max_y = prev_max_y.max(data_row.max_y);
+        }
+    }
+
+    Ok(out)
+}
+
+/// 収集済み全OCR行から第1層・第2層・第3層の候補を統合抽出し、上位層優先で重複排除する
+fn extract_tiered_suggestions_from_lines(
+    lines: &[OcrRecognizedLine],
+    dict: &EncryptedDictionary,
+    detector_cfg: &DetectorConfig,
+    image_width: u32,
+    image_height: u32,
+) -> Result<Vec<OcrSuggestion>, String> {
+    let start_time = Instant::now();
+    let timeout = Duration::from_millis(detector_cfg.timeout_ms);
+    let mut all_suggestions = Vec::new();
+
+    for line in lines {
+        check_ocr_timeout(start_time, timeout)?;
+        let matched = match_line_words_to_suggestions(
+            line.joined_line.as_str(),
+            &line.word_boxes,
+            dict,
+            detector_cfg,
+            image_width,
+            image_height,
+        )?;
+        all_suggestions.extend(matched);
+    }
+
+    let table_cells = detect_tier3_table_cell_suggestions(
+        lines,
+        image_width,
+        image_height,
+        start_time,
+        timeout,
+    )?;
+    all_suggestions.extend(table_cells);
+
+    Ok(deduplicate_suggestions(all_suggestions))
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -938,8 +1335,8 @@ fn detect_ocr_suggestions_winrt(
             .Lines()
             .map_err(|e| format!("OCR 行取得に失敗しました: {e}"))?;
 
-        let mut all_suggestions = Vec::new();
         let line_count = lines.Size().unwrap_or(0);
+        let mut recognized_lines = Vec::with_capacity(line_count as usize);
         for li in 0..line_count {
             let Ok(line) = lines.GetAt(li) else {
                 continue;
@@ -969,18 +1366,19 @@ fn detect_ocr_suggestions_winrt(
             }
 
             let (joined_line, word_boxes) = join_ocr_words(raw_words);
-            let matched = match_line_words_to_suggestions(
-                joined_line.as_str(),
-                &word_boxes,
-                dict,
-                detector_cfg,
-                width,
-                height,
-            )?;
-            all_suggestions.extend(matched);
+            recognized_lines.push(OcrRecognizedLine {
+                joined_line,
+                word_boxes,
+            });
         }
 
-        Ok(deduplicate_suggestions(all_suggestions))
+        extract_tiered_suggestions_from_lines(
+            &recognized_lines,
+            dict,
+            detector_cfg,
+            width,
+            height,
+        )
     })();
 
     if com_initialized {
@@ -1240,7 +1638,7 @@ mod tests {
         assert_eq!(deduped_t1.len(), 3, "deduped_t1={deduped_t1:?}");
         assert!(deduped_t1.iter().all(|s| s.tier == 1), "deduped_t1={deduped_t1:?}");
 
-        // 3) 時刻および日付は第2層へ誤検出・誤分断されないこと
+        // 3) 時刻および日付は第2層へ誤検出・誤分断されず、時刻は非検出・日付は第3層(ocr_date)になること
         let words_dt = vec![
             (Zeroizing::new("10:11".to_string()), 10, 70, 50, 20),
             (Zeroizing::new("23:59:59".to_string()), 80, 70, 70, 20),
@@ -1259,6 +1657,139 @@ mod tests {
         )
         .expect("date/time exclusion match");
         let deduped_dt = deduplicate_suggestions(matched_dt);
-        assert!(deduped_dt.is_empty(), "expected empty tier2 for date/time: {deduped_dt:?}");
+        assert!(
+            deduped_dt.iter().all(|s| s.tier == 3 && s.category == "ocr_date"),
+            "expected only tier3 dates without tier2/time: {deduped_dt:?}"
+        );
+        assert_eq!(deduped_dt.len(), 3, "deduped_dt={deduped_dt:?}");
+    }
+
+    fn make_recognized_line(
+        words: Vec<(&str, u32, u32, u32, u32)>,
+    ) -> OcrRecognizedLine {
+        let raw = words
+            .into_iter()
+            .map(|(t, x, y, w, h)| (Zeroizing::new(t.to_string()), x, y, w, h))
+            .collect();
+        let (joined_line, word_boxes) = join_ocr_words(raw);
+        OcrRecognizedLine {
+            joined_line,
+            word_boxes,
+        }
+    }
+
+    #[test]
+    fn r21_tier3_extracts_table_cells_and_dates_with_footer_cutoff() {
+        let dict = EncryptedDictionary::new();
+        let cfg = DetectorConfig::default();
+
+        // 銀行画面相当の2テーブル＋遠方フッター（見出し行の列分割OCRも再現）
+        let lines = vec![
+            // 口座情報 見出し行 (y=100, h=20)
+            make_recognized_line(vec![("支店名", 20, 100, 50, 20), ("科目", 160, 100, 35, 20)]),
+            make_recognized_line(vec![
+                ("口座番号", 250, 100, 70, 20),
+                ("残高", 380, 100, 40, 20),
+                ("支払可能残高", 480, 100, 90, 20),
+            ]),
+            // 口座情報 データ行 (y=135, h=20)
+            make_recognized_line(vec![
+                ("郡", 20, 135, 15, 20),
+                ("山", 36, 135, 15, 20),
+                ("支", 52, 135, 15, 20),
+                ("店", 68, 135, 15, 20),
+                ("普通預金", 150, 135, 70, 20),
+                ("1234567", 260, 135, 70, 20),
+                ("123,456", 370, 135, 65, 20),
+                ("123,456", 500, 135, 65, 20),
+            ]),
+            // 入出金明細 見出し行 (y=260, h=20)
+            make_recognized_line(vec![
+                ("日付", 20, 260, 35, 20),
+                ("摘要", 130, 260, 40, 20),
+                ("出金金額", 260, 260, 70, 20),
+                ("入金金額", 370, 260, 70, 20),
+                ("残高", 480, 260, 40, 20),
+                ("メモ", 570, 260, 35, 20),
+            ]),
+            // 入出金明細 データ行1 (y=295, h=20)
+            make_recognized_line(vec![
+                ("2026/11/30", 20, 295, 75, 20),
+                ("カ）", 130, 295, 20, 20),
+                ("テストフリコミ", 152, 295, 78, 20),
+                ("50,000", 275, 295, 50, 20),
+                ("200,000", 475, 295, 60, 20),
+            ]),
+            // 入出金明細 データ行2 (y=330, h=20): 3桁入金金額は第3層表セルで拾われること
+            make_recognized_line(vec![
+                ("11/30", 20, 330, 40, 20),
+                ("500", 390, 330, 30, 20),
+            ]),
+            // 遠方フッター (y=500, h=20): テーブル追跡が遮断されること
+            make_recognized_line(vec![
+                ("Copyright", 20, 500, 70, 20),
+                ("BANK", 130, 500, 45, 20),
+            ]),
+        ];
+
+        let suggestions = extract_tiered_suggestions_from_lines(&lines, &dict, &cfg, 800, 600)
+            .expect("tier3 extraction");
+
+        let find_near = |cx: u32, cy: u32| -> Option<&OcrSuggestion> {
+            suggestions.iter().find(|s| {
+                cx >= s.x && cx <= s.x + s.width && cy >= s.y && cy <= s.y + s.height
+            })
+        };
+
+        // 支店名("郡山支店") -> tier 3 table cell
+        let branch = find_near(45, 145).expect("支店名 should be tier 3");
+        assert_eq!(branch.tier, 3);
+        assert_eq!(branch.category, "ocr_table_cell");
+
+        // 科目("普通預金") -> 非機密列のため非検出
+        assert!(find_near(180, 145).is_none(), "普通預金 must not be detected");
+
+        // 口座番号("1234567")・残高("123,456")・支払可能残高("123,456") -> tier 2 優先で重複なし
+        assert_eq!(find_near(280, 145).map(|s| s.tier), Some(2));
+        assert_eq!(find_near(400, 145).map(|s| s.tier), Some(2));
+        assert_eq!(find_near(530, 145).map(|s| s.tier), Some(2));
+
+        // 入出金明細: 日付("2026/11/30", "11/30") -> tier 3 ocr_date
+        let date1 = find_near(50, 305).expect("2026/11/30 should be tier 3");
+        assert_eq!(date1.tier, 3);
+        assert_eq!(date1.category, "ocr_date");
+        let date2 = find_near(40, 340).expect("11/30 should be tier 3");
+        assert_eq!(date2.tier, 3);
+        assert_eq!(date2.category, "ocr_date");
+
+        // 摘要("カ）テストフリコミ") & 3桁入金("500") -> tier 3 ocr_table_cell
+        let memo = find_near(170, 305).expect("摘要 should be tier 3");
+        assert_eq!(memo.tier, 3);
+        assert_eq!(memo.category, "ocr_table_cell");
+        let small_amt = find_near(405, 340).expect("500 in 入金金額 should be tier 3");
+        assert_eq!(small_amt.tier, 3);
+        assert_eq!(small_amt.category, "ocr_table_cell");
+
+        // 出金金額("50,000")・残高("200,000") -> tier 2
+        assert_eq!(find_near(300, 305).map(|s| s.tier), Some(2));
+        assert_eq!(find_near(500, 305).map(|s| s.tier), Some(2));
+
+        // 遠方フッター -> 非検出
+        assert!(find_near(40, 510).is_none(), "footer Copyright must not be detected");
+        assert!(find_near(150, 510).is_none(), "footer BANK must not be detected");
+    }
+
+    #[test]
+    fn r21_tier3_fails_closed_on_timeout() {
+        let lines = vec![make_recognized_line(vec![("支店名", 20, 100, 50, 20)])];
+        let expired_start = Instant::now() - Duration::from_millis(50);
+        let res = detect_tier3_table_cell_suggestions(
+            &lines,
+            800,
+            600,
+            expired_start,
+            Duration::from_millis(10),
+        );
+        assert!(res.is_err(), "timeout must fail closed");
     }
 }
