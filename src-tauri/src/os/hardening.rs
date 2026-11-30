@@ -1201,6 +1201,7 @@ impl SingleInstanceGuard {
             };
 
             let mutex_res = CreateMutexW(sa_opt, false, PCWSTR(mutex_wide.as_ptr()));
+            let create_err = GetLastError();
             if !dacl_ptr.is_null() {
                 let _ = windows::Win32::Foundation::LocalFree(
                     windows::Win32::Foundation::HLOCAL(dacl_ptr as *mut core::ffi::c_void),
@@ -1208,7 +1209,7 @@ impl SingleInstanceGuard {
             }
             match mutex_res {
                 Ok(h) => {
-                    if GetLastError() == ERROR_ALREADY_EXISTS {
+                    if create_err == ERROR_ALREADY_EXISTS {
                         let _ = CloseHandle(h);
                         None
                     } else {
