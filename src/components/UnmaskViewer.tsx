@@ -219,6 +219,7 @@ export default function UnmaskViewer({
       setViewerCountdown(VIEWER_AUTO_CLEAR_SECS);
       setOneTimeConfirmed(false);
     } catch (err) {
+      onVaultUpdated();
       if (mountedRef.current) {
         clearViewer(false);
         onStatusMessage(String(err), true);
@@ -242,14 +243,15 @@ export default function UnmaskViewer({
         oneTimeConfirmed,
         buttonRect,
       });
+      onVaultUpdated();
       if (!mountedRef.current) return;
       clipDeadlineRef.current = Date.now() + secs * 1000;
       setCountdown(secs);
-      onVaultUpdated();
       if (clearEpochRef.current === epoch) {
         setOneTimeConfirmed(false);
       }
     } catch (err) {
+      onVaultUpdated();
       if (mountedRef.current) {
         clearViewer(false);
         onStatusMessage(String(err), true);
@@ -272,6 +274,7 @@ export default function UnmaskViewer({
 
       <textarea
         className="text-box"
+        aria-label={t.unmaskInputLabel}
         rows={6}
         disabled={busy}
         value={maskedInput}

@@ -73,6 +73,9 @@ export default function ImageEditor({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const loadedImgRef = useRef<HTMLImageElement | null>(null);
   const previewReqSeqRef = useRef(0);
+  const previewInFlightRef = useRef(false);
+  const previewPendingReloadRef = useRef(false);
+  const loadActivePreviewRef = useRef<() => Promise<void>>(async () => {});
   const activeGenerationRef = useRef<number | null>(null);
   const cropVersionRef = useRef(0);
   const mountedRef = useRef(true);
@@ -122,6 +125,7 @@ export default function ImageEditor({
 
   const releasePreviewImage = useCallback(() => {
     previewReqSeqRef.current += 1;
+    previewPendingReloadRef.current = false;
     cropVersionRef.current += 1;
     activeGenerationRef.current = null;
     if (loadedImgRef.current) {
@@ -141,6 +145,12 @@ export default function ImageEditor({
   }, [clearCanvasBacking, clearDragState, commitUndoStack]);
 
   const loadActivePreview = useCallback(async () => {
+    if (previewInFlightRef.current) {
+      previewPendingReloadRef.current = true;
+      return;
+    }
+    previewInFlightRef.current = true;
+    previewPendingReloadRef.current = false;
     const reqId = ++previewReqSeqRef.current;
     try {
       const data = await invoke<ImagePreviewResponse | null>("get_active_image_preview");
@@ -170,8 +180,19 @@ export default function ImageEditor({
       if (reqId === previewReqSeqRef.current && mountedRef.current) {
         onStatusMessage(String(e), true);
       }
+    } finally {
+      previewInFlightRef.current = false;
+      if (
+        previewPendingReloadRef.current &&
+        mountedRef.current &&
+        document.visibilityState !== "hidden"
+      ) {
+        previewPendingReloadRef.current = false;
+        void loadActivePreviewRef.current();
+      }
     }
   }, [clearCanvasBacking, clearDragState, commitUndoStack, onStatusMessage]);
+  loadActivePreviewRef.current = loadActivePreview;
 
   useEffect(() => {
     setMode(config.default_image_mask_mode);
@@ -584,7 +605,6 @@ export default function ImageEditor({
 
   const handleToggleTier = (tier: OcrTier) => {
     setVisibleTiers((prev) => ({ ...prev, [tier]: !prev[tier] }));
-    focusCanvas();
   };
 
   const handleApplyTier = (tier: OcrTier) => {
@@ -600,7 +620,6 @@ export default function ImageEditor({
       ...undoStackRef.current,
       { kind: "ocr", count: targets.length, restored: targets },
     ]);
-    focusCanvas();
   };
 
   const handleApplyVisibleOcr = () => {
@@ -616,7 +635,6 @@ export default function ImageEditor({
       ...undoStackRef.current,
       { kind: "ocr", count: targets.length, restored: targets },
     ]);
-    focusCanvas();
   };
 
   useEffect(() => {
@@ -625,7 +643,9 @@ export default function ImageEditor({
       if (document.querySelector(".modal-backdrop")) return;
       const targetEl = e.target as HTMLElement | null;
       const isInputOrControl = Boolean(
-        targetEl?.closest("input, textarea, select, [contenteditable='true']")
+        targetEl?.closest(
+          "textarea, select, [contenteditable='true'], input:not([type='color']):not([type='checkbox']):not([type='radio']):not([type='button']):not([type='submit'])"
+        )
       );
       const isInteractive = Boolean(
         targetEl?.closest("input, textarea, select, button, a, [contenteditable='true']")
@@ -702,11 +722,11 @@ export default function ImageEditor({
         <div className="editor-workspace">
           <div className="toolbar">
             <select
+              aria-label={t.editorMaskModeLabel}
               disabled={busy}
               value={mode}
               onChange={(e) => {
                 setMode(e.target.value as ImageMaskMode);
-                focusCanvas();
               }}
             >
               <option value="solid">{t.editorModeSolid}</option>
@@ -726,7 +746,6 @@ export default function ImageEditor({
               disabled={busy}
               onClick={() => {
                 setTool("redact");
-                focusCanvas();
               }}
             >
               {t.editorToolRedact}
@@ -736,7 +755,6 @@ export default function ImageEditor({
               disabled={busy}
               onClick={() => {
                 setTool("crop");
-                focusCanvas();
               }}
             >
               {t.editorToolCrop}
@@ -752,7 +770,6 @@ export default function ImageEditor({
                   commitUndoStack([]);
                   setOcrSuggestions([]);
                   setVisibleTiers(createDefaultVisibleTiers());
-                  focusCanvas();
                 }}
               >
                 {t.editorResetCrop}
@@ -762,7 +779,6 @@ export default function ImageEditor({
               className="btn btn-secondary"
               disabled={busy}
               onClick={() => {
-                focusCanvas();
                 void handleRunOcr();
               }}
             >
@@ -773,7 +789,6 @@ export default function ImageEditor({
               disabled={busy || (undoStack.length === 0 && rects.length === 0)}
               onClick={() => {
                 handleUndo();
-                focusCanvas();
               }}
             >
               {t.editorUndo}
@@ -807,6 +822,7 @@ export default function ImageEditor({
                   </label>
                   <button
                     className="btn btn-sm btn-secondary"
+                    aria-label={`${getTierLabel(tier)} ${t.editorApplyTierBtn}`}
                     disabled={busy || !visibleTiers[tier] || tierCounts[tier] === 0}
                     onClick={() => handleApplyTier(tier)}
                   >

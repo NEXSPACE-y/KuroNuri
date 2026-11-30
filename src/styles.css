@@ -239,6 +239,7 @@ body {
 select,
 input[type="number"],
 .threshold-input,
+.int-draft-input,
 .text-input,
 .hotkey-input {
   background: #0f172a;
@@ -403,7 +404,7 @@ input[type="number"],
   gap: 16px;
 }
 
-.panel-header.full-span {
+.full-span {
   grid-column: 1 / -1;
 }
 
@@ -416,10 +417,6 @@ input[type="number"],
   flex-direction: column;
   gap: 10px;
   min-width: 0;
-}
-
-.panel-card.full-span {
-  grid-column: 1 / -1;
 }
 
 .panel-card h3 {

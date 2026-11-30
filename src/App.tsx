@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { type KeyboardEvent as ReactKeyboardEvent, useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import ImageEditor from "./components/ImageEditor";
@@ -31,6 +31,8 @@ const DEFAULT_CONFIG: AppConfig = {
   max_ai_input_bytes: 2000000,
 };
 
+const TAB_ORDER: RouteTab[] = ["editor", "secure_input", "unmask", "settings"];
+
 export default function App() {
   const [config, setConfig] = useState<AppConfig>(DEFAULT_CONFIG);
   const [configLoaded, setConfigLoaded] = useState(false);
@@ -45,9 +47,14 @@ export default function App() {
   const [snippingModalError, setSnippingModalError] = useState<string | null>(null);
   const [snippingModalBusy, setSnippingModalBusy] = useState(false);
   const [quickBusy, setQuickBusy] = useState(false);
+  const [settingsBusy, setSettingsBusy] = useState(false);
 
   const configReqSeqRef = useRef(0);
   const vaultStatsSeqRef = useRef(0);
+  const warningsReqSeqRef = useRef(0);
+  const hardeningReqSeqRef = useRef(0);
+  const prevFocusedElRef = useRef<HTMLElement | null>(null);
+  const tabRefs = useRef<Partial<Record<RouteTab, HTMLButtonElement | null>>>({});
   const modalBoxRef = useRef<HTMLDivElement | null>(null);
   const modalAckBtnRef = useRef<HTMLButtonElement | null>(null);
   const t = getMessages(config.language);
@@ -96,9 +103,24 @@ export default function App() {
   }, []);
 
   const refreshStartupWarnings = useCallback(async () => {
+    const seq = ++warningsReqSeqRef.current;
     try {
       const warnings = await invoke<string[]>("get_startup_warnings");
-      setStartupWarnings(warnings);
+      if (seq === warningsReqSeqRef.current) {
+        setStartupWarnings(warnings);
+      }
+    } catch {
+      // 初期化中の場合は次回更新で取得
+    }
+  }, []);
+
+  const refreshHardening = useCallback(async () => {
+    const seq = ++hardeningReqSeqRef.current;
+    try {
+      const report = await invoke<HardeningReport>("get_hardening_report");
+      if (seq === hardeningReqSeqRef.current) {
+        setHardening(report);
+      }
     } catch {
       // 初期化中の場合は次回更新で取得
     }
@@ -106,7 +128,7 @@ export default function App() {
 
   useEffect(() => {
     void fetchLatestConfig();
-    void invoke<HardeningReport>("get_hardening_report").then(setHardening).catch(() => {});
+    void refreshHardening();
     void refreshVaultStats();
     void refreshStartupWarnings();
 
@@ -152,7 +174,14 @@ export default function App() {
       void u5.then((f) => f());
       window.clearInterval(interval);
     };
-  }, [fetchLatestConfig, handleConfigUpdated, refreshVaultStats, refreshStartupWarnings, showStatus]);
+  }, [
+    fetchLatestConfig,
+    handleConfigUpdated,
+    refreshHardening,
+    refreshVaultStats,
+    refreshStartupWarnings,
+    showStatus,
+  ]);
 
   useEffect(() => {
     const onKeyDownCapture = (e: KeyboardEvent) => {
@@ -182,14 +211,26 @@ export default function App() {
   useEffect(() => {
     if (activeTab === "settings") {
       void fetchLatestConfig();
-      void invoke<HardeningReport>("get_hardening_report").then(setHardening).catch(() => {});
+      void refreshHardening();
       void refreshStartupWarnings();
     }
-  }, [activeTab, fetchLatestConfig, refreshStartupWarnings]);
+  }, [activeTab, fetchLatestConfig, refreshHardening, refreshStartupWarnings]);
 
   useEffect(() => {
     if (!showSnippingModal) return;
+    prevFocusedElRef.current = document.activeElement as HTMLElement | null;
     modalAckBtnRef.current?.focus();
+    return () => {
+      const prev = prevFocusedElRef.current;
+      prevFocusedElRef.current = null;
+      if (prev && prev.isConnected) {
+        prev.focus();
+      }
+    };
+  }, [showSnippingModal]);
+
+  useEffect(() => {
+    if (!showSnippingModal) return;
     const onModalKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape" && !snippingModalBusy) {
         e.preventDefault();
@@ -227,7 +268,7 @@ export default function App() {
   }, [showSnippingModal, snippingModalBusy]);
 
   const handleQuickToggleLang = async () => {
-    if (quickBusy || !configLoaded) return;
+    if (quickBusy || settingsBusy || !configLoaded) return;
     const nextLang = config.language === "jp" ? "en" : "jp";
     setQuickBusy(true);
     try {
@@ -301,9 +342,37 @@ export default function App() {
     }
   };
 
+  const handleTabKeyDown = (e: ReactKeyboardEvent<HTMLButtonElement>, current: RouteTab) => {
+    const idx = TAB_ORDER.indexOf(current);
+    if (idx < 0) return;
+    let nextIdx: number | null = null;
+    if (e.key === "ArrowRight") {
+      nextIdx = (idx + 1) % TAB_ORDER.length;
+    } else if (e.key === "ArrowLeft") {
+      nextIdx = (idx - 1 + TAB_ORDER.length) % TAB_ORDER.length;
+    } else if (e.key === "Home") {
+      nextIdx = 0;
+    } else if (e.key === "End") {
+      nextIdx = TAB_ORDER.length - 1;
+    }
+    if (nextIdx !== null) {
+      e.preventDefault();
+      const nextTab = TAB_ORDER[nextIdx];
+      setActiveTab(nextTab);
+      tabRefs.current[nextTab]?.focus();
+    }
+  };
+
+  const tabLabels: Record<RouteTab, string> = {
+    editor: t.navEditor,
+    secure_input: t.navSecureInput,
+    unmask: t.navUnmask,
+    settings: t.navSettings,
+  };
+
   return (
     <div className="app-shell">
-      <header className="top-bar">
+      <header className="top-bar" aria-hidden={showSnippingModal || undefined}>
         <div>
           <h1>KuroNuri</h1>
           <span className="subtitle">{t.appSubtitle}</span>
@@ -335,7 +404,7 @@ export default function App() {
           </button>
           <button
             className="btn btn-secondary btn-sm"
-            disabled={quickBusy || !configLoaded}
+            disabled={quickBusy || settingsBusy || !configLoaded}
             onClick={() => void handleQuickToggleLang()}
           >
             {t.langToggle}
@@ -343,45 +412,37 @@ export default function App() {
         </div>
       </header>
 
-      <nav className="tab-nav" role="tablist">
-        <button
-          role="tab"
-          aria-selected={activeTab === "editor"}
-          className={`tab-btn ${activeTab === "editor" ? "active" : ""}`}
-          onClick={() => setActiveTab("editor")}
-        >
-          {t.navEditor}
-        </button>
-        <button
-          role="tab"
-          aria-selected={activeTab === "secure_input"}
-          className={`tab-btn ${activeTab === "secure_input" ? "active" : ""}`}
-          onClick={() => setActiveTab("secure_input")}
-        >
-          {t.navSecureInput}
-        </button>
-        <button
-          role="tab"
-          aria-selected={activeTab === "unmask"}
-          className={`tab-btn ${activeTab === "unmask" ? "active" : ""}`}
-          onClick={() => setActiveTab("unmask")}
-        >
-          {t.navUnmask}
-        </button>
-        <button
-          role="tab"
-          aria-selected={activeTab === "settings"}
-          className={`tab-btn ${activeTab === "settings" ? "active" : ""}`}
-          onClick={() => setActiveTab("settings")}
-        >
-          {t.navSettings}
-        </button>
+      <nav
+        className="tab-nav"
+        role="tablist"
+        aria-label={t.navTabsLabel}
+        aria-hidden={showSnippingModal || undefined}
+      >
+        {TAB_ORDER.map((tab) => (
+          <button
+            key={tab}
+            ref={(el) => {
+              tabRefs.current[tab] = el;
+            }}
+            id={`tab-${tab}`}
+            role="tab"
+            aria-selected={activeTab === tab}
+            aria-controls={`tabpanel-${tab}`}
+            tabIndex={activeTab === tab ? 0 : -1}
+            className={`tab-btn ${activeTab === tab ? "active" : ""}`}
+            onClick={() => setActiveTab(tab)}
+            onKeyDown={(e) => handleTabKeyDown(e, tab)}
+          >
+            {tabLabels[tab]}
+          </button>
+        ))}
       </nav>
 
       {banner && (
         <div
           className={`status-banner ${banner.isError ? "error" : "ok"}`}
           role={banner.isError ? "alert" : "status"}
+          aria-hidden={showSnippingModal || undefined}
         >
           <span>{banner.text}</span>
           <button
@@ -395,7 +456,7 @@ export default function App() {
       )}
 
       {startupWarnings.length > 0 && (
-        <div className="warning-banner">
+        <div className="warning-banner" aria-hidden={showSnippingModal || undefined}>
           <strong>{t.startupWarningsTitle}</strong>
           <ul className="notes-list">
             {startupWarnings.map((w, idx) => (
@@ -405,7 +466,13 @@ export default function App() {
         </div>
       )}
 
-      <main className="main-content">
+      <main
+        className="main-content"
+        role="tabpanel"
+        id={`tabpanel-${activeTab}`}
+        aria-labelledby={`tab-${activeTab}`}
+        aria-hidden={showSnippingModal || undefined}
+      >
         {activeTab === "editor" && (
           <ImageEditor
             t={t}
@@ -440,6 +507,7 @@ export default function App() {
             configLoadError={configLoadError}
             quickBusy={quickBusy}
             hardening={hardening}
+            onBusyChange={setSettingsBusy}
             onConfigUpdated={handleConfigUpdated}
             onRetryLoadConfig={() => void fetchLatestConfig()}
             onStatusMessage={showStatus}
