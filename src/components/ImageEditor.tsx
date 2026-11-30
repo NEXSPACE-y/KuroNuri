@@ -7,8 +7,23 @@ import {
   ImageMaskMode,
   ImagePreviewResponse,
   OcrSuggestion,
+  OcrTier,
   RedactRect,
 } from "../types";
+
+const OCR_TIERS: readonly OcrTier[] = [1, 2, 3];
+
+const createDefaultVisibleTiers = (): Record<OcrTier, boolean> => ({
+  1: true,
+  2: true,
+  3: true,
+});
+
+const TIER_STYLES: Record<OcrTier, { stroke: string; fill: string }> = {
+  1: { stroke: "#ef4444", fill: "rgba(239, 68, 68, 0.16)" },
+  2: { stroke: "#f59e0b", fill: "rgba(245, 158, 11, 0.16)" },
+  3: { stroke: "#38bdf8", fill: "rgba(56, 189, 248, 0.16)" },
+};
 
 interface Props {
   t: UiMessages;
@@ -34,6 +49,9 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
   const [cropRect, setCropRect] = useState<RedactRect | null>(null);
   const [rects, setRects] = useState<RedactRect[]>([]);
   const [ocrSuggestions, setOcrSuggestions] = useState<OcrSuggestion[]>([]);
+  const [visibleTiers, setVisibleTiers] = useState<Record<OcrTier, boolean>>(
+    createDefaultVisibleTiers
+  );
   const [dragStart, setDragStart] = useState<{ x: number; y: number } | null>(null);
   const [dragCurrent, setDragCurrent] = useState<{ x: number; y: number } | null>(null);
   const [imgLoadedTick, setImgLoadedTick] = useState(0);
@@ -81,6 +99,7 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
     setRects([]);
     setCropRect(null);
     setOcrSuggestions([]);
+    setVisibleTiers(createDefaultVisibleTiers());
   }, [clearCanvasBacking]);
 
   const loadActivePreview = useCallback(async () => {
@@ -110,6 +129,7 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
       setRects([]);
       setCropRect(null);
       setOcrSuggestions([]);
+      setVisibleTiers(createDefaultVisibleTiers());
     } catch (e) {
       if (reqId === previewReqSeqRef.current && mountedRef.current) {
         onStatusMessage(String(e), true);
@@ -192,16 +212,21 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
       ctx.restore();
     }
 
-    // ローカル OCR 赤枠候補（提案専用・クリックで採用）
-    for (const sug of ocrSuggestions) {
-      ctx.save();
-      ctx.strokeStyle = "#ef4444";
-      ctx.lineWidth = 2;
-      ctx.setLineDash([6, 4]);
-      ctx.strokeRect(sug.x, sug.y, sug.width, sug.height);
-      ctx.fillStyle = "rgba(239, 68, 68, 0.16)";
-      ctx.fillRect(sug.x, sug.y, sug.width, sug.height);
-      ctx.restore();
+    // ローカル OCR 3層候補枠（提案専用・第3層→第2層→第1層の順で描画）
+    for (const tier of [3, 2, 1] as const) {
+      if (!visibleTiers[tier]) continue;
+      const style = TIER_STYLES[tier];
+      for (const sug of ocrSuggestions) {
+        if (sug.tier !== tier) continue;
+        ctx.save();
+        ctx.strokeStyle = style.stroke;
+        ctx.lineWidth = 2;
+        ctx.setLineDash([6, 4]);
+        ctx.strokeRect(sug.x, sug.y, sug.width, sug.height);
+        ctx.fillStyle = style.fill;
+        ctx.fillRect(sug.x, sug.y, sug.width, sug.height);
+        ctx.restore();
+      }
     }
 
     // ドラッグ中の矩形
@@ -216,7 +241,7 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
       ctx.strokeRect(rx, ry, rw, rh);
       ctx.restore();
     }
-  }, [preview, cropRect, rects, ocrSuggestions, dragStart, dragCurrent, mode, solidColorHex, tool]);
+  }, [preview, cropRect, rects, ocrSuggestions, visibleTiers, dragStart, dragCurrent, mode, solidColorHex, tool]);
 
   useEffect(() => {
     if (!preview) {
@@ -308,11 +333,21 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
 
     if (busy) return;
 
-    // CSS ピクセル距離ベースのクリック扱い：高DPI/4K環境でも OCR 赤枠候補を正確に採用
+    // CSS ピクセル距離ベースのクリック扱い：高DPI/4K環境でも OCR 3層候補を上位層優先で正確に採用
     if (distCss < 5) {
-      const hitIdx = ocrSuggestions.findIndex(
-        (s) => x >= s.x && x <= s.x + s.width && y >= s.y && y <= s.y + s.height
-      );
+      let hitIdx = -1;
+      for (const tier of OCR_TIERS) {
+        if (!visibleTiers[tier]) continue;
+        hitIdx = ocrSuggestions.findIndex(
+          (s) =>
+            s.tier === tier &&
+            x >= s.x &&
+            x <= s.x + s.width &&
+            y >= s.y &&
+            y <= s.y + s.height
+        );
+        if (hitIdx >= 0) break;
+      }
       if (hitIdx >= 0) {
         const picked = ocrSuggestions[hitIdx];
         setRects((prev) => [
@@ -332,6 +367,7 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
       setCropRect({ x: baseX + x, y: baseY + y, width, height });
       setRects([]);
       setOcrSuggestions([]);
+      setVisibleTiers(createDefaultVisibleTiers());
       setTool("redact");
     } else if (width > 0 && height > 0) {
       setRects((prev) => [...prev, { x, y, width, height }]);
@@ -458,6 +494,10 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
         return;
       }
       setOcrSuggestions(list);
+      setVisibleTiers(createDefaultVisibleTiers());
+      if (list.length === 0) {
+        onStatusMessage(t.editorOcrNoHitsMsg);
+      }
     } catch (e) {
       if (mountedRef.current && activeGenerationRef.current === targetGen) {
         onStatusMessage(String(e), true);
@@ -469,13 +509,33 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
     }
   };
 
-  const handleApplyAllOcr = () => {
-    if (busy || ocrSuggestions.length === 0) return;
+  const handleToggleTier = (tier: OcrTier) => {
+    setVisibleTiers((prev) => ({ ...prev, [tier]: !prev[tier] }));
+    focusCanvas();
+  };
+
+  const handleApplyTier = (tier: OcrTier) => {
+    if (busy) return;
+    const targets = ocrSuggestions.filter((s) => s.tier === tier);
+    if (targets.length === 0) return;
     setRects((prev) => [
       ...prev,
-      ...ocrSuggestions.map((s) => ({ x: s.x, y: s.y, width: s.width, height: s.height })),
+      ...targets.map((s) => ({ x: s.x, y: s.y, width: s.width, height: s.height })),
     ]);
-    setOcrSuggestions([]);
+    setOcrSuggestions((prev) => prev.filter((s) => s.tier !== tier));
+    focusCanvas();
+  };
+
+  const handleApplyVisibleOcr = () => {
+    if (busy) return;
+    const targets = ocrSuggestions.filter((s) => visibleTiers[s.tier]);
+    if (targets.length === 0) return;
+    setRects((prev) => [
+      ...prev,
+      ...targets.map((s) => ({ x: s.x, y: s.y, width: s.width, height: s.height })),
+    ]);
+    setOcrSuggestions((prev) => prev.filter((s) => !visibleTiers[s.tier]));
+    focusCanvas();
   };
 
   useEffect(() => {
@@ -520,6 +580,20 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
         setCaptureBusy(false);
       }
     }
+  };
+
+  const tierCounts: Record<OcrTier, number> = { 1: 0, 2: 0, 3: 0 };
+  for (const s of ocrSuggestions) {
+    tierCounts[s.tier] += 1;
+  }
+  const visibleSuggestionCount = ocrSuggestions.reduce(
+    (acc, s) => (visibleTiers[s.tier] ? acc + 1 : acc),
+    0
+  );
+  const getTierLabel = (tier: OcrTier) => {
+    if (tier === 1) return t.editorOcrTier1Label;
+    if (tier === 2) return t.editorOcrTier2Label;
+    return t.editorOcrTier3Label;
   };
 
   return (
@@ -592,6 +666,7 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
                   setCropRect(null);
                   setRects([]);
                   setOcrSuggestions([]);
+                  setVisibleTiers(createDefaultVisibleTiers());
                   focusCanvas();
                 }}
               >
@@ -608,18 +683,6 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
             >
               {t.editorRunOcr}
             </button>
-            {ocrSuggestions.length > 0 && (
-              <button
-                className="btn btn-warning"
-                disabled={busy}
-                onClick={() => {
-                  handleApplyAllOcr();
-                  focusCanvas();
-                }}
-              >
-                {t.editorApplyAllOcr} ({ocrSuggestions.length})
-              </button>
-            )}
             <button
               className="btn btn-secondary"
               disabled={busy || rects.length === 0}
@@ -637,6 +700,44 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
               {t.editorDiscard}
             </button>
           </div>
+
+          {ocrSuggestions.length > 0 && (
+            <div className="ocr-tier-bar">
+              {OCR_TIERS.map((tier) => (
+                <div
+                  key={tier}
+                  className={`ocr-tier-chip ${visibleTiers[tier] ? "" : "ocr-tier-chip-inactive"}`}
+                >
+                  <label className="ocr-tier-toggle">
+                    <input
+                      type="checkbox"
+                      disabled={busy}
+                      checked={visibleTiers[tier]}
+                      onChange={() => handleToggleTier(tier)}
+                    />
+                    <span className={`ocr-tier-dot ocr-tier-dot-${tier}`} />
+                    <span>
+                      {getTierLabel(tier)} ({tierCounts[tier]})
+                    </span>
+                  </label>
+                  <button
+                    className="btn btn-sm btn-secondary"
+                    disabled={busy || tierCounts[tier] === 0}
+                    onClick={() => handleApplyTier(tier)}
+                  >
+                    {t.editorApplyTierBtn}
+                  </button>
+                </div>
+              ))}
+              <button
+                className="btn btn-sm btn-warning"
+                disabled={busy || visibleSuggestionCount === 0}
+                onClick={handleApplyVisibleOcr}
+              >
+                {t.editorApplyVisibleOcr} ({visibleSuggestionCount})
+              </button>
+            </div>
+          )}
 
           <p className="hint-line">
             {t.editorShortcuts} / {t.editorOcrHint}

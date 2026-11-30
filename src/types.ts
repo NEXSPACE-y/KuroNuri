@@ -70,10 +70,13 @@ export interface ImagePreviewResponse {
   png_data_url: string;
 }
 
+export type OcrTier = 1 | 2 | 3;
+
 export interface OcrSuggestion {
   x: number;
   y: number;
   width: number;
   height: number;
   category: string;
+  tier: OcrTier;
 }
