@@ -18,8 +18,8 @@ use windows::Win32::{
         DXGI_MODE_ROTATION_ROTATE90, DXGI_MODE_ROTATION_ROTATE180, DXGI_MODE_ROTATION_ROTATE270,
     },
     Graphics::Dxgi::{
-        CreateDXGIFactory1, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, IDXGIFactory1,
-        IDXGIOutput1, IDXGIResource,
+        CreateDXGIFactory1, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_DESC,
+        DXGI_OUTDUPL_FRAME_INFO, IDXGIFactory1, IDXGIOutput1, IDXGIResource,
     },
     Graphics::Gdi::{
         BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleBitmap,
@@ -89,6 +89,21 @@ pub fn effective_rotation_code(
     } else {
         output_rot_code
     }
+}
+
+/// DXGI OutputDuplication の `Rotation` を加味し、180° を含む OS 回転済みフレームの二重回転を防止する
+pub fn effective_rotation_code_with_dupl(
+    output_rot_code: u32,
+    dupl_rot_code: u32,
+    tex_w: u32,
+    tex_h: u32,
+    desktop_w: u32,
+    desktop_h: u32,
+) -> u32 {
+    if matches!(dupl_rot_code, 0 | 1) && matches!(output_rot_code, 2..=4) {
+        return 1;
+    }
+    effective_rotation_code(output_rot_code, tex_w, tex_h, desktop_w, desktop_h)
 }
 
 /// Per-Monitor V2 高 DPI スケーリングを有効化する
@@ -278,6 +293,7 @@ fn capture_via_dxgi(bounds: VirtualScreenRect) -> Result<RawRgbaImage, String> {
                                 acquired_resource = resource;
                                 break;
                             }
+                            drop(resource);
                             let _ = dupl.ReleaseFrame();
                             std::thread::sleep(std::time::Duration::from_millis(25));
                         }
@@ -301,6 +317,8 @@ fn capture_via_dxgi(bounds: VirtualScreenRect) -> Result<RawRgbaImage, String> {
                     continue;
                 };
 
+                let dupl_desc: DXGI_OUTDUPL_DESC = dupl.GetDesc();
+                let dupl_rot_code = rotation_to_code(dupl_desc.Rotation);
                 let rot_code = rotation_to_code(desc.Rotation);
                 let desktop_w = desc
                     .DesktopCoordinates
@@ -350,8 +368,13 @@ fn capture_via_dxgi(bounds: VirtualScreenRect) -> Result<RawRgbaImage, String> {
                         let mon_y = desc.DesktopCoordinates.top;
                         let tex_w = tdesc.Width;
                         let tex_h = tdesc.Height;
-                        let effective_rot = effective_rotation_code(
-                            rot_code, tex_w, tex_h, desktop_w, desktop_h,
+                        let effective_rot = effective_rotation_code_with_dupl(
+                            rot_code,
+                            dupl_rot_code,
+                            tex_w,
+                            tex_h,
+                            desktop_w,
+                            desktop_h,
                         );
                         let min_row_bytes = (tex_w as usize).checked_mul(4);
                         let map_res = if mapped.pData.is_null()
@@ -615,5 +638,14 @@ mod tests {
         assert_eq!(effective_rotation_code(2, 1920, 1080, 1080, 1920), 2);
         assert_eq!(effective_rotation_code(4, 1920, 1080, 1080, 1920), 4);
         assert_eq!(effective_rotation_code(3, 1920, 1080, 1920, 1080), 3);
+    }
+
+    #[test]
+    fn r37_aud3_effective_rotation_with_dupl_prevents_180_double_rotation() {
+        // WDDM 2.x 等で OS が既に回転済みフレームを返すとき dupl.Rotation は IDENTITY(1) または UNSPECIFIED(0) になる
+        assert_eq!(effective_rotation_code_with_dupl(3, 1, 1920, 1080, 1920, 1080), 1);
+        assert_eq!(effective_rotation_code_with_dupl(3, 0, 1920, 1080, 1920, 1080), 1);
+        // dupl.Rotation が 3 (ROTATE180) のまま未回転テクスチャなら 180° 回転を維持する
+        assert_eq!(effective_rotation_code_with_dupl(3, 3, 1920, 1080, 1920, 1080), 3);
     }
 }
