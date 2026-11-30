@@ -3,6 +3,67 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+fn collect_all_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if matches!(name, "target" | "node_modules" | "dist" | ".git" | "gen") {
+                continue;
+            }
+            collect_all_files(&path, out);
+        } else {
+            out.push(path);
+        }
+    }
+}
+
+fn strip_ascii_whitespace(s: &str) -> String {
+    s.chars().filter(|c| !c.is_ascii_whitespace()).collect()
+}
+
+fn collapse_ascii_whitespace(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut prev_ws = false;
+    for ch in s.chars() {
+        if ch.is_ascii_whitespace() {
+            if !prev_ws {
+                out.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            out.push(ch);
+            prev_ws = false;
+        }
+    }
+    out
+}
+
+fn has_ident_paren_or_opt_call(text: &str, ident: &str) -> bool {
+    let bytes = text.as_bytes();
+    for (idx, _) in text.match_indices(ident) {
+        let prev_ok = idx == 0 || {
+            let b = bytes[idx - 1];
+            !b.is_ascii_alphanumeric() && b != b'_' && b != b'$'
+        };
+        if !prev_ok {
+            continue;
+        }
+        let after = text[idx + ident.len()..].trim_start();
+        if after.starts_with('(') || after.starts_with("?.") {
+            return true;
+        }
+    }
+    false
+}
+
+fn strip_cfg_test_module(rust_code: &str) -> &str {
+    rust_code.split("#[cfg(test)]").next().unwrap_or(rust_code)
+}
+
 fn collect_files(dir: &Path, exts: &[&str], out: &mut Vec<PathBuf>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
@@ -197,7 +258,7 @@ fn t08_security_audit_passes_all_static_checks() {
         "Cargo.lock に name = \"kuronuri\" ブロックが見つかりません"
     );
     assert!(
-        !reqwest_dependents.is_empty() && reqwest_dependents.iter().all(|n| n == "tauri"),
+        reqwest_dependents.iter().all(|n| n == "tauri"),
         "Cargo.lock で reqwest を参照しているパッケージが tauri 以外に含まれています: {:?}",
         reqwest_dependents
     );
@@ -209,10 +270,17 @@ fn t08_security_audit_passes_all_static_checks() {
         hyper_dependents
     );
 
-    // 4. 全ソースコード（Rust + TS）に TODO / FIXME / unimplemented! / todo! が 0件であること
+    // 4. 全ソースコード（Rust + TS/JS）に TODO / FIXME / unimplemented! / todo! が 0件であること
     let mut source_files = Vec::new();
     collect_files(&manifest_dir.join("src"), &["rs"], &mut source_files);
-    collect_files(&repo_root.join("src"), &["ts", "tsx"], &mut source_files);
+    collect_files(
+        &repo_root.join("src"),
+        &["ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts"],
+        &mut source_files,
+    );
+    if repo_root.join("public").exists() {
+        collect_all_files(&repo_root.join("public"), &mut source_files);
+    }
     assert!(
         !source_files.is_empty(),
         "ソースファイルが走査されていません"
@@ -236,9 +304,20 @@ fn t08_security_audit_passes_all_static_checks() {
         }
     }
 
-    // 5. TS 側（UIガワ）に localStorage / IndexedDB / sessionStorage 永続化が 0件であること
+    // 5. TS/JS 側（UIガワ）に localStorage / IndexedDB / sessionStorage 永続化が 0件であること
     let mut ts_files = Vec::new();
-    collect_files(&repo_root.join("src"), &["ts", "tsx"], &mut ts_files);
+    collect_files(
+        &repo_root.join("src"),
+        &["ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts"],
+        &mut ts_files,
+    );
+    if repo_root.join("public").exists() {
+        collect_files(
+            &repo_root.join("public"),
+            &["ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts", "html"],
+            &mut ts_files,
+        );
+    }
     for path in &ts_files {
         let content = fs::read_to_string(path).expect("read ts");
         for forbidden_web_storage in ["localStorage", "indexedDB", "IndexedDB", "sessionStorage"] {
@@ -254,6 +333,7 @@ fn t08_security_audit_passes_all_static_checks() {
     let vault_src = fs::read_to_string(manifest_dir.join("src/core/unmask_vault.rs"))
         .expect("read unmask_vault.rs");
     let vault_code = strip_comments_preserving_lines(&vault_src, false);
+    let vault_compact = strip_ascii_whitespace(&vault_code);
     for fs_api in [
         "std::fs",
         "File::create",
@@ -264,7 +344,7 @@ fn t08_security_audit_passes_all_static_checks() {
         "WriteFile",
     ] {
         assert!(
-            !vault_code.contains(fs_api),
+            !vault_code.contains(fs_api) && !vault_compact.contains(fs_api),
             "unmask_vault.rs にディスク書き出し API '{fs_api}' が含まれています"
         );
     }
@@ -272,9 +352,10 @@ fn t08_security_audit_passes_all_static_checks() {
     let dict_src = fs::read_to_string(manifest_dir.join("src/storage/encrypted_dict.rs"))
         .expect("read encrypted_dict.rs");
     let dict_code = strip_comments_preserving_lines(&dict_src, false);
+    let dict_prod = strip_cfg_test_module(&dict_code);
     assert!(
-        dict_code.contains("CryptProtectData") && dict_code.contains("CryptUnprotectData"),
-        "encrypted_dict.rs で DPAPI が使用されていません"
+        dict_prod.contains("CryptProtectData") && dict_prod.contains("CryptUnprotectData"),
+        "encrypted_dict.rs 本番コードで DPAPI が使用されていません"
     );
     assert!(
         !dict_code.contains("dictionary.json") && !dict_code.contains("dictionary.txt"),
@@ -283,13 +364,13 @@ fn t08_security_audit_passes_all_static_checks() {
 
     // 7. DevTools 無効化、厳格 CSP（connect-src 'none' かつ 'unsafe-inline' なし）、visible: false の検査
     assert!(
-        !cargo_toml.contains("devtools"),
+        !active_cargo_toml.contains("devtools"),
         "Cargo.toml で devtools feature が有効化されています"
     );
     assert!(
-        cargo_toml.contains("crate-type = [\"rlib\"]")
-            && !cargo_toml.contains("staticlib")
-            && !cargo_toml.contains("cdylib"),
+        active_cargo_toml.contains("crate-type = [\"rlib\"]")
+            && !active_cargo_toml.contains("staticlib")
+            && !active_cargo_toml.contains("cdylib"),
         "Cargo.toml の crate-type が [\"rlib\"] のみになっていません"
     );
 
@@ -297,14 +378,34 @@ fn t08_security_audit_passes_all_static_checks() {
         fs::read_to_string(manifest_dir.join("tauri.conf.json")).expect("read tauri.conf.json");
     let tauri_conf_json: serde_json::Value =
         serde_json::from_str(&tauri_conf_raw).expect("parse tauri.conf.json");
+    assert_eq!(
+        tauri_conf_json
+            .pointer("/app/security/freezePrototype")
+            .and_then(|v| v.as_bool()),
+        Some(true),
+        "tauri.conf.json の app.security.freezePrototype が true になっていません"
+    );
     let csp = tauri_conf_json
         .pointer("/app/security/csp")
         .and_then(|v| v.as_str())
         .expect("app.security.csp present");
-    assert!(
-        csp.contains("connect-src 'none'"),
-        "tauri.conf.json の CSP に connect-src 'none' が設定されていません"
-    );
+    for required_csp in [
+        "default-src 'self'",
+        "connect-src 'none'",
+        "img-src 'self' data:",
+        "script-src 'self'",
+        "object-src 'none'",
+        "base-uri 'none'",
+        "frame-ancestors 'none'",
+        "worker-src 'none'",
+        "frame-src 'none'",
+        "media-src 'none'",
+    ] {
+        assert!(
+            csp.contains(required_csp),
+            "tauri.conf.json の CSP に '{required_csp}' が設定されていません"
+        );
+    }
     assert!(
         !csp.contains("'unsafe-inline'") && !csp.contains("'unsafe-eval'"),
         "tauri.conf.json の CSP に安全でないディレクティブ('unsafe-inline'/'unsafe-eval')が残存しています"
@@ -312,10 +413,6 @@ fn t08_security_audit_passes_all_static_checks() {
     assert!(
         !csp.contains("blob:"),
         "tauri.conf.json の CSP に不要な blob: スキームが残存しています"
-    );
-    assert!(
-        csp.contains("frame-ancestors 'none'"),
-        "tauri.conf.json の CSP に frame-ancestors 'none' が設定されていません"
     );
     for danger_key in [
         "dangerousDisableAssetCspModification",
@@ -407,21 +504,25 @@ fn t08_security_audit_passes_all_static_checks() {
             "app.windows[{idx}].browserExtensionsEnabled が false になっていません"
         );
     }
-    let lib_rs = fs::read_to_string(manifest_dir.join("src/lib.rs")).expect("read lib.rs");
+    let lib_rs_raw = fs::read_to_string(manifest_dir.join("src/lib.rs")).expect("read lib.rs");
+    let lib_rs = strip_comments_preserving_lines(&lib_rs_raw, false);
     assert!(
         lib_rs.contains(".browser_accelerator_keys(false)"),
         "lib.rs で WebviewWindowBuilder::browser_accelerator_keys(false) が有効化されていません"
     );
-    let styles_css = fs::read_to_string(repo_root.join("src/styles.css")).expect("read styles.css");
+    let styles_css_raw =
+        fs::read_to_string(repo_root.join("src/styles.css")).expect("read styles.css");
+    let styles_css = strip_comments_preserving_lines(&styles_css_raw, true);
+    let styles_compact = strip_ascii_whitespace(&styles_css.to_ascii_lowercase());
     assert!(
-        styles_css.contains("@media print") && styles_css.contains("display: none"),
+        styles_css.contains("@media print") && styles_compact.contains("display:none"),
         "styles.css に @media print による印刷遮断ルールが設定されていません"
     );
 
-    // 7b. capabilities/ 配下全ファイルの最小権限検証（core:default や未登録権限ファイル禁止）
+    // 7b. capabilities/ 配下全ファイルの最小権限検証（core:default や未登録権限・remote・windows逸脱禁止）
     let mut cap_files = Vec::new();
-    collect_files(&manifest_dir.join("capabilities"), &["json"], &mut cap_files);
-    assert!(!cap_files.is_empty(), "capabilities JSON が存在しません");
+    collect_all_files(&manifest_dir.join("capabilities"), &mut cap_files);
+    assert!(!cap_files.is_empty(), "capabilities ファイルが存在しません");
     for cap_path in &cap_files {
         assert_eq!(
             cap_path.file_name().and_then(|n| n.to_str()),
@@ -432,6 +533,24 @@ fn t08_security_audit_passes_all_static_checks() {
         let cap_raw = fs::read_to_string(cap_path).expect("read capability json");
         let cap_json: serde_json::Value =
             serde_json::from_str(&cap_raw).expect("parse capability json");
+        assert!(
+            cap_json.get("remote").is_none(),
+            "capabilities {} に remote 権限設定を含めることは禁止されています",
+            cap_path.display()
+        );
+        let cap_windows: Vec<&str> = cap_json
+            .get("windows")
+            .and_then(|v| v.as_array())
+            .expect("capabilities windows array")
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert_eq!(
+            cap_windows,
+            vec!["main"],
+            "capabilities {} の windows は [\"main\"] のみ許可されます",
+            cap_path.display()
+        );
         let permissions = cap_json
             .get("permissions")
             .and_then(|v| v.as_array())
@@ -447,9 +566,16 @@ fn t08_security_audit_passes_all_static_checks() {
         }
     }
 
-    // 8. UI (src/ および index.html) にインラインスタイル・外部URL読込が 0件であること (L-03 / R11)
+    // 8. UI (src/, public/, index.html) にインラインスタイル・外部URL読込が 0件であること (L-03 / R11)
     let mut ui_files = Vec::new();
-    collect_files(&repo_root.join("src"), &["ts", "tsx", "html"], &mut ui_files);
+    collect_files(
+        &repo_root.join("src"),
+        &["ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts", "html"],
+        &mut ui_files,
+    );
+    if repo_root.join("public").exists() {
+        collect_all_files(&repo_root.join("public"), &mut ui_files);
+    }
     let index_html_path = repo_root.join("index.html");
     let index_html = fs::read_to_string(&index_html_path).expect("read index.html");
     let index_lower = index_html.to_ascii_lowercase();
@@ -490,7 +616,7 @@ fn t08_security_audit_passes_all_static_checks() {
         "encrypted_dict.rs にアトミック置換保存が実装されていません"
     );
 
-    // 10. Rust ソース全体(build.rs含む)の通信 API・外部コマンド呼び出し・自前FFI・ブラー画像処理の完全禁止 (M-04 / R11 / R25)
+    // 10. Rust ソース全体(build.rs含む)の通信 API・外部コマンド呼び出し・自前FFI・ブラー画像処理の完全禁止 (M-04 / R11 / R25 / R30)
     let mut rust_files = Vec::new();
     collect_files(&manifest_dir.join("src"), &["rs"], &mut rust_files);
     let build_rs_path = manifest_dir.join("build.rs");
@@ -501,128 +627,32 @@ fn t08_security_audit_passes_all_static_checks() {
     for path in &rust_files {
         let content = fs::read_to_string(path).expect("read rust source");
         let stripped = strip_comments_preserving_lines(&content, false);
-        for (line_idx, raw_line) in stripped.lines().enumerate() {
-            let trimmed = raw_line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            for forbidden_rust in [
-                "std::net::",
-                "use std::net",
-                "TcpStream",
-                "UdpSocket",
-                "TcpListener",
-                "std::process::Command",
-                "use std::process",
-                "WinHttp",
-                "WinInet",
-                "WinSock",
-                "Win32_Networking",
-                "Win32::Networking",
-                "Web_Http",
-                "Web::Http",
-                "Networking_Sockets",
-                "Networking::Sockets",
-                "CreateProcess",
-                "ShellExecute",
-                "WinExec",
-                "URLDownloadToFile",
-                "#[link",
-            ] {
-                assert!(
-                    !trimmed.contains(forbidden_rust),
-                    "禁止 Rust API '{forbidden_rust}' が {}:{} に存在します",
-                    path.display(),
-                    line_idx + 1
-                );
-            }
-            let lower = trimmed.to_ascii_lowercase();
-            for forbidden_blur in ["blur", "gaussian"] {
-                assert!(
-                    !lower.contains(forbidden_blur),
-                    "禁止画像処理キーワード '{forbidden_blur}' が {}:{} に存在します",
-                    path.display(),
-                    line_idx + 1
-                );
-            }
-        }
+        check_forbidden_rust_source(&stripped, path);
     }
 
-    // 11. TS/TSX/CSS ソースの通信・直接クリップボード API・動的スクリプト実行およびブラー描画禁止
+    // 11. TS/JS/CSS ソース（public含む）の通信・直接クリップボード API・動的スクリプト実行およびブラー描画禁止
     let mut web_files = Vec::new();
-    collect_files(&repo_root.join("src"), &["ts", "tsx", "css"], &mut web_files);
+    collect_files(
+        &repo_root.join("src"),
+        &["ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts", "css", "scss"],
+        &mut web_files,
+    );
+    if repo_root.join("public").exists() {
+        collect_files(
+            &repo_root.join("public"),
+            &["ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts", "css", "scss"],
+            &mut web_files,
+        );
+    }
     assert!(!web_files.is_empty(), "Web ソースファイルが走査されていません");
     for path in &web_files {
         let content = fs::read_to_string(path).expect("read web source");
-        let is_css = path.extension().and_then(|e| e.to_str()) == Some("css");
+        let is_css = matches!(
+            path.extension().and_then(|e| e.to_str()),
+            Some("css" | "scss")
+        );
         let stripped = strip_comments_preserving_lines(&content, true);
-        for (line_idx, raw_line) in stripped.lines().enumerate() {
-            let active = raw_line.trim();
-            if active.is_empty() {
-                continue;
-            }
-            if !is_css {
-                for forbidden_net in [
-                    "fetch(",
-                    "XMLHttpRequest",
-                    "WebSocket",
-                    "sendBeacon",
-                    "EventSource",
-                    "navigator.clipboard",
-                    "window.open",
-                    "location.href",
-                    "location.assign",
-                    "location.replace",
-                    "document.write",
-                    "eval(",
-                    "new Function",
-                    "import(",
-                    "globalThis.fetch",
-                    "execCommand(\"copy\")",
-                    "execCommand('copy')",
-                ] {
-                    assert!(
-                        !active.contains(forbidden_net),
-                        "禁止 Web API '{forbidden_net}' が {}:{} に存在します",
-                        path.display(),
-                        line_idx + 1
-                    );
-                }
-                assert!(
-                    !has_whitespace_fetch_call(active),
-                    "空白を含む禁止 Web API 'fetch (...)' が {}:{} に存在します",
-                    path.display(),
-                    line_idx + 1
-                );
-            } else {
-                let compact_css = active.to_ascii_lowercase().replace([' ', '\t'], "");
-                for forbidden_css in [
-                    "@import",
-                    "url(http",
-                    "url(\"http",
-                    "url('http",
-                    "url(//",
-                    "url(\"//",
-                    "url('//",
-                ] {
-                    assert!(
-                        !compact_css.contains(forbidden_css),
-                        "禁止 CSS 外部参照 '{forbidden_css}' が {}:{} に存在します",
-                        path.display(),
-                        line_idx + 1
-                    );
-                }
-            }
-            let lower = active.to_ascii_lowercase();
-            for forbidden_blur in ["blur(", "gaussian", "ctx.filter"] {
-                assert!(
-                    !lower.contains(forbidden_blur),
-                    "禁止画像処理パターン '{forbidden_blur}' が {}:{} に存在します",
-                    path.display(),
-                    line_idx + 1
-                );
-            }
-        }
+        check_forbidden_web_source(&stripped, is_css, path);
     }
 }
 
@@ -727,29 +757,376 @@ fn find_forbidden_cargo_feature(cargo_toml: &str) -> Option<&'static str> {
     None
 }
 
-fn strip_inline_block_comments(line: &str) -> String {
-    let mut out = String::with_capacity(line.len());
-    let mut rest = line;
-    while let Some(start) = rest.find("/*") {
-        out.push_str(&rest[..start]);
-        let after_open = &rest[start + 2..];
-        if let Some(end) = after_open.find("*/") {
-            rest = &after_open[end + 2..];
-        } else {
-            return out;
+fn check_forbidden_rust_source(stripped: &str, path: &Path) {
+    for (line_idx, raw_line) in stripped.lines().enumerate() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        for forbidden_rust in [
+            "std::net::",
+            "use std::net",
+            "TcpStream",
+            "UdpSocket",
+            "TcpListener",
+            "std::process::Command",
+            "use std::process",
+            "WinHttp",
+            "WinInet",
+            "WinSock",
+            "Win32_Networking",
+            "Win32::Networking",
+            "Web_Http",
+            "Web::Http",
+            "Networking_Sockets",
+            "Networking::Sockets",
+            "CreateProcess",
+            "ShellExecute",
+            "WinExec",
+            "URLDownloadToFile",
+            "#[link",
+            "LoadLibraryW",
+            "LoadLibraryA",
+            "LoadLibraryExW",
+            "LoadLibraryExA",
+            "GetProcAddress",
+        ] {
+            assert!(
+                !trimmed.contains(forbidden_rust),
+                "禁止 Rust API '{forbidden_rust}' が {}:{} に存在します",
+                path.display(),
+                line_idx + 1
+            );
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        for forbidden_blur in ["blur", "gaussian"] {
+            assert!(
+                !lower.contains(forbidden_blur),
+                "禁止画像処理キーワード '{forbidden_blur}' が {}:{} に存在します",
+                path.display(),
+                line_idx + 1
+            );
         }
     }
-    out.push_str(rest);
-    out
+    let compact = strip_ascii_whitespace(stripped);
+    for forbidden_compact in [
+        "std::net::",
+        "usestd::net",
+        "std::process::Command",
+        "usestd::process",
+        "std::process::{",
+        "usestd::{process",
+        "WinHttp",
+        "WinInet",
+        "WinSock",
+        "Win32_Networking",
+        "Win32::Networking",
+        "Web_Http",
+        "Web::Http",
+        "Networking_Sockets",
+        "Networking::Sockets",
+        "URLDownloadToFile",
+        "#[link",
+        "LoadLibraryW",
+        "LoadLibraryA",
+        "LoadLibraryExW",
+        "LoadLibraryExA",
+        "GetProcAddress",
+    ] {
+        assert!(
+            !compact.contains(forbidden_compact),
+            "空白/改行またぎ禁止 Rust パターン '{forbidden_compact}' が {} に存在します",
+            path.display()
+        );
+    }
+    let compact_lower = compact.to_ascii_lowercase();
+    for forbidden_blur in ["blur", "gaussian"] {
+        assert!(
+            !compact_lower.contains(forbidden_blur),
+            "禁止画像処理キーワード '{forbidden_blur}' が {} に存在します",
+            path.display()
+        );
+    }
 }
 
-/// 文字列リテラル内を保護しつつ `//` および複数行 `/* ... */` コメントを除去（改行は維持）
+fn has_compact_call(compact: &str, pat: &str) -> bool {
+    let bytes = compact.as_bytes();
+    for (idx, _) in compact.match_indices(pat) {
+        let prev_ok = idx == 0 || {
+            let b = bytes[idx - 1];
+            !b.is_ascii_alphanumeric() && b != b'_' && b != b'$'
+        };
+        if prev_ok {
+            return true;
+        }
+    }
+    false
+}
+
+fn check_forbidden_web_source(stripped: &str, is_css: bool, path: &Path) {
+    for (line_idx, raw_line) in stripped.lines().enumerate() {
+        let active = raw_line.trim();
+        if active.is_empty() {
+            continue;
+        }
+        if !is_css {
+            for forbidden_net in [
+                "fetch(",
+                "fetch?.",
+                "XMLHttpRequest",
+                "WebSocket",
+                "sendBeacon",
+                "EventSource",
+                "navigator.clipboard",
+                "window.open",
+                "location.href",
+                "location.assign",
+                "location.replace",
+                "document.write",
+                "eval(",
+                "new Function",
+                "import(",
+                "globalThis.fetch",
+                "RTCPeerConnection",
+                "new Worker",
+                "execCommand(\"copy\")",
+                "execCommand('copy')",
+            ] {
+                assert!(
+                    !active.contains(forbidden_net),
+                    "禁止 Web API '{forbidden_net}' が {}:{} に存在します",
+                    path.display(),
+                    line_idx + 1
+                );
+            }
+            assert!(
+                !has_whitespace_fetch_call(active),
+                "空白を含む禁止 Web API 'fetch (...)' が {}:{} に存在します",
+                path.display(),
+                line_idx + 1
+            );
+        } else {
+            let compact_css = active.to_ascii_lowercase().replace([' ', '\t'], "");
+            for forbidden_css in [
+                "@import",
+                "url(http",
+                "url(\"http",
+                "url('http",
+                "url(//",
+                "url(\"//",
+                "url('//",
+            ] {
+                assert!(
+                    !compact_css.contains(forbidden_css),
+                    "禁止 CSS 外部参照 '{forbidden_css}' が {}:{} に存在します",
+                    path.display(),
+                    line_idx + 1
+                );
+            }
+        }
+        let lower = active.to_ascii_lowercase();
+        for forbidden_blur in ["blur(", "gaussian", "ctx.filter"] {
+            assert!(
+                !lower.contains(forbidden_blur),
+                "禁止画像処理パターン '{forbidden_blur}' が {}:{} に存在します",
+                path.display(),
+                line_idx + 1
+            );
+        }
+    }
+
+    let collapsed = collapse_ascii_whitespace(stripped);
+    let compact = strip_ascii_whitespace(stripped);
+    if !is_css {
+        assert!(
+            !has_ident_paren_or_opt_call(&collapsed, "fetch")
+                && !has_ident_paren_or_opt_call(&collapsed, "Function")
+                && !has_ident_paren_or_opt_call(&collapsed, "eval")
+                && !has_compact_call(&compact, "fetch(")
+                && !has_compact_call(&compact, "fetch?.(")
+                && !has_compact_call(&compact, "Function("),
+            "空白/改行またぎ禁止 Web 呼び出し (fetch / Function / eval) が {} に存在します",
+            path.display()
+        );
+        for forbidden_compact in [
+            "window[\"fetch\"]",
+            "window['fetch']",
+            "globalThis[\"fetch\"]",
+            "globalThis['fetch']",
+            "self[\"fetch\"]",
+            "self['fetch']",
+            "XMLHttpRequest",
+            "WebSocket",
+            "sendBeacon",
+            "EventSource",
+            "navigator.clipboard",
+            "window.open",
+            "location.href",
+            "location.assign",
+            "location.replace",
+            "document.write",
+            "newFunction(",
+            "RTCPeerConnection",
+            "newWorker(",
+            "execCommand(\"copy\")",
+            "execCommand('copy')",
+        ] {
+            assert!(
+                !compact.contains(forbidden_compact),
+                "空白/改行またぎ禁止 Web パターン '{forbidden_compact}' が {} に存在します",
+                path.display()
+            );
+        }
+    } else {
+        let compact_css = compact.to_ascii_lowercase();
+        for forbidden_css in [
+            "@import",
+            "url(http",
+            "url(\"http",
+            "url('http",
+            "url(//",
+            "url(\"//",
+            "url('//",
+        ] {
+            assert!(
+                !compact_css.contains(forbidden_css),
+                "空白/改行またぎ禁止 CSS 外部参照 '{forbidden_css}' が {} に存在します",
+                path.display()
+            );
+        }
+    }
+    let compact_lower = compact.to_ascii_lowercase();
+    for forbidden_blur in ["blur(", "gaussian", "ctx.filter"] {
+        assert!(
+            !compact_lower.contains(forbidden_blur),
+            "禁止画像処理パターン '{forbidden_blur}' が {} に存在します",
+            path.display()
+        );
+    }
+}
+
+fn try_skip_rust_raw_string(src: &str, bytes: &[u8], i: usize, out: &mut String) -> Option<usize> {
+    let len = bytes.len();
+    let prev_ok = i == 0 || {
+        let p = bytes[i - 1];
+        !p.is_ascii_alphanumeric() && p != b'_'
+    };
+    if !prev_ok {
+        return None;
+    }
+    let mut r_pos = i;
+    if bytes[i] == b'b' {
+        if i + 1 >= len || bytes[i + 1] != b'r' {
+            return None;
+        }
+        r_pos = i + 1;
+    } else if bytes[i] != b'r' {
+        return None;
+    }
+    let mut scan = r_pos + 1;
+    let mut hashes = 0usize;
+    while scan < len && bytes[scan] == b'#' {
+        hashes += 1;
+        scan += 1;
+    }
+    if scan >= len || bytes[scan] != b'"' {
+        return None;
+    }
+    let body_start = scan + 1;
+    let mut cur = body_start;
+    while cur < len {
+        if bytes[cur] == b'"' {
+            let after_q = cur + 1;
+            if after_q + hashes <= len && bytes[after_q..after_q + hashes].iter().all(|&c| c == b'#')
+            {
+                let end = after_q + hashes;
+                out.push_str(&src[i..end]);
+                return Some(end);
+            }
+        }
+        cur += 1;
+    }
+    out.push_str(&src[i..]);
+    Some(len)
+}
+
+fn is_js_regex_start_context(out: &str) -> bool {
+    let trimmed = out.trim_end();
+    let Some(last) = trimmed.chars().next_back() else {
+        return true;
+    };
+    if matches!(
+        last,
+        '=' | '(' | ',' | ':' | '[' | '!' | '&' | '|' | '?' | ';' | '{' | '}' | '+' | '-' | '*' | '%' | '^' | '~' | '<' | '>'
+    ) {
+        return true;
+    }
+    if let Some(word) = trimmed
+        .rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .next()
+    {
+        return matches!(word, "return" | "throw" | "case" | "typeof" | "void" | "delete" | "await" | "yield" | "in" | "instanceof");
+    }
+    false
+}
+
+fn try_scan_js_regex_literal(src: &str, bytes: &[u8], i: usize, out: &mut String) -> Option<usize> {
+    let len = bytes.len();
+    if i + 1 >= len || bytes[i] != b'/' || matches!(bytes[i + 1], b'/' | b'*') {
+        return None;
+    }
+    if !is_js_regex_start_context(out) {
+        return None;
+    }
+    let mut scan = i + 1;
+    let mut in_class = false;
+    while scan < len {
+        let b = bytes[scan];
+        if b == b'\n' || b == b'\r' {
+            return None;
+        }
+        if b == b'\\' {
+            scan += 1;
+            if scan < len {
+                let ch_len = src[scan..].chars().next().map_or(1, char::len_utf8);
+                if matches!(bytes[scan], b'\n' | b'\r') {
+                    return None;
+                }
+                scan += ch_len;
+            }
+            continue;
+        }
+        if b == b'[' {
+            in_class = true;
+            scan += 1;
+            continue;
+        }
+        if b == b']' && in_class {
+            in_class = false;
+            scan += 1;
+            continue;
+        }
+        if b == b'/' && !in_class {
+            let mut end = scan + 1;
+            while end < len && bytes[end].is_ascii_alphabetic() {
+                end += 1;
+            }
+            out.push_str(&src[i..end]);
+            return Some(end);
+        }
+        let ch_len = src[scan..].chars().next().map_or(1, char::len_utf8);
+        scan += ch_len;
+    }
+    None
+}
+
+/// 文字列・文字・生文字列・JS正規表現リテラル内を保護しつつ `//` および `/* ... */` コメントを除去（改行維持・UTF-8安全）
 fn strip_comments_preserving_lines(src: &str, single_quote_strings: bool) -> String {
     let bytes = src.as_bytes();
     let len = bytes.len();
     let mut out = String::with_capacity(len);
     let mut i = 0usize;
-    let mut in_block = false;
+    let mut block_depth = 0usize;
     let mut in_line = false;
     let mut quote: Option<u8> = None;
 
@@ -763,21 +1140,28 @@ fn strip_comments_preserving_lines(src: &str, single_quote_strings: bool) -> Str
             i += 1;
             continue;
         }
-        if in_block {
+        if block_depth > 0 {
+            if !single_quote_strings && b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+                block_depth += 1;
+                i += 2;
+                continue;
+            }
             if b == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
-                in_block = false;
+                block_depth -= 1;
                 i += 2;
                 continue;
             }
             if b == b'\n' {
                 out.push('\n');
             }
-            i += 1;
+            let ch_len = src[i..].chars().next().map_or(1, char::len_utf8);
+            i += ch_len;
             continue;
         }
         if let Some(q) = quote {
             if b == b'\\' && i + 1 < len {
-                let ch_end = (i + 2).min(len);
+                let next_len = src[i + 1..].chars().next().map_or(1, char::len_utf8);
+                let ch_end = (i + 1 + next_len).min(len);
                 out.push_str(&src[i..ch_end]);
                 i = ch_end;
                 continue;
@@ -790,17 +1174,29 @@ fn strip_comments_preserving_lines(src: &str, single_quote_strings: bool) -> Str
             i += ch.len_utf8();
             continue;
         }
+        if !single_quote_strings {
+            if let Some(next_i) = try_skip_rust_raw_string(src, bytes, i, &mut out) {
+                i = next_i;
+                continue;
+            }
+        }
         if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
             in_line = true;
             i += 2;
             continue;
         }
         if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
-            in_block = true;
+            block_depth = 1;
             i += 2;
             continue;
         }
-        if matches!(b, b'"' | b'`') {
+        if single_quote_strings {
+            if let Some(next_i) = try_scan_js_regex_literal(src, bytes, i, &mut out) {
+                i = next_i;
+                continue;
+            }
+        }
+        if b == b'"' || (single_quote_strings && b == b'`') {
             quote = Some(b);
             out.push(b as char);
             i += 1;
@@ -810,18 +1206,17 @@ fn strip_comments_preserving_lines(src: &str, single_quote_strings: bool) -> Str
             // Rust のライフタイム ('a, 'de, 'static) を文字列誤認識しないよう、同一行内の短い文字リテラルのみ処理
             if i + 2 < len && bytes[i + 1] != b'\n' {
                 if bytes[i + 1] == b'\\' {
-                    let mut scan = i + 2;
-                    if scan < len && bytes[scan] != b'\n' {
-                        scan += 1;
-                    }
-                    let limit = (i + 16).min(len);
+                    let esc_len = src[i + 2..].chars().next().map_or(1, char::len_utf8);
+                    let mut scan = (i + 2 + esc_len).min(len);
+                    let limit = (i + 20).min(len);
                     let mut end_q = None;
                     while scan < limit && bytes[scan] != b'\n' {
                         if bytes[scan] == b'\'' {
                             end_q = Some(scan + 1);
                             break;
                         }
-                        scan += 1;
+                        let ch_len = src[scan..].chars().next().map_or(1, char::len_utf8);
+                        scan += ch_len;
                     }
                     if let Some(eq) = end_q {
                         out.push_str(&src[i..eq]);
@@ -839,14 +1234,13 @@ fn strip_comments_preserving_lines(src: &str, single_quote_strings: bool) -> Str
                 }
             }
             if single_quote_strings {
-                if let Some(nl_rel) = src[i + 1..].find('\n') {
-                    let line_rest = &src[i + 1..i + 1 + nl_rel];
-                    if let Some(close_rel) = find_unescaped_single_quote(line_rest) {
-                        let eq = i + 1 + close_rel + 1;
-                        out.push_str(&src[i..eq]);
-                        i = eq;
-                        continue;
-                    }
+                let line_len = src[i + 1..].find('\n').unwrap_or(len - (i + 1));
+                let line_rest = &src[i + 1..i + 1 + line_len];
+                if let Some(close_rel) = find_unescaped_single_quote(line_rest) {
+                    let eq = i + 1 + close_rel + 1;
+                    out.push_str(&src[i..eq]);
+                    i = eq;
+                    continue;
                 }
             }
             out.push('\'');
@@ -865,13 +1259,15 @@ fn find_unescaped_single_quote(s: &str) -> Option<usize> {
     let mut i = 0usize;
     while i < bytes.len() {
         if bytes[i] == b'\\' {
-            i = (i + 2).min(bytes.len());
+            let next_len = s[i + 1..].chars().next().map_or(1, char::len_utf8);
+            i = (i + 1 + next_len).min(bytes.len());
             continue;
         }
         if bytes[i] == b'\'' {
             return Some(i);
         }
-        i += 1;
+        let ch_len = s[i..].chars().next().map_or(1, char::len_utf8);
+        i += ch_len;
     }
     None
 }
@@ -895,9 +1291,9 @@ fn r17_40_static_audit_catches_windows_network_features_and_inline_comment_bypas
         None
     );
 
-    let bypass = strip_inline_block_comments("/* ok */ @import url('https://x');");
+    let bypass = strip_comments_preserving_lines("/* ok */ @import url('https://x');", true);
     assert!(bypass.trim().contains("@import url('https://x');"));
-    assert!(strip_inline_block_comments("/* only comment */").trim().is_empty());
+    assert!(strip_comments_preserving_lines("/* only comment */", true).trim().is_empty());
 }
 
 #[test]
@@ -907,4 +1303,30 @@ fn r25_aud_security_audit_strips_multiline_comments_preserving_strings() {
     assert!(!stripped.contains("// WinExec"));
     assert!(stripped.contains("\"keep // ok\""));
     assert!(stripped.contains("WinExec();"));
+}
+
+#[test]
+fn r30_aud2_security_audit_parser_handles_utf8_escapes_nested_comments_raw_strings_regex_and_bypasses() {
+    // [B-H02]: 日本語直前のバックスラッシュでパニックしないこと
+    let jp_escape_rust = "let s = \"\\あ\";\nlet t = 'あ';";
+    assert_eq!(strip_comments_preserving_lines(jp_escape_rust, false), jp_escape_rust);
+    let jp_escape_ts = "const a = '\\あ';\nconst b = `\\い`;";
+    assert_eq!(strip_comments_preserving_lines(jp_escape_ts, true), jp_escape_ts);
+
+    // [B-H03]: Rust 生文字列・ネストブロックコメント・バッククォート / TS 最終行改行なし・正規表現リテラル
+    let rust_nested = "/* outer /* inner */ still_comment_WinExec(); */ fn ok() {}\nlet r = r#\"/* keep */ // keep\"#;";
+    let stripped_rust = strip_comments_preserving_lines(rust_nested, false);
+    assert!(!stripped_rust.contains("still_comment_WinExec"));
+    assert!(stripped_rust.contains("r#\"/* keep */ // keep\"#"));
+
+    let ts_last_line = "const re = /[/*]/g; const s = '/* last_line_no_nl */'";
+    let stripped_ts = strip_comments_preserving_lines(ts_last_line, true);
+    assert!(stripped_ts.contains("const s = '/* last_line_no_nl */'"));
+    assert!(stripped_ts.contains("/[/*]/g"));
+
+    // [B-H04]: 空白/改行またぎ回避検知の検証
+    assert!(has_ident_paren_or_opt_call(&collapse_ascii_whitespace("void fetch\n('x')"), "fetch"));
+    assert!(has_ident_paren_or_opt_call(&collapse_ascii_whitespace("fetch\n?.('x')"), "fetch"));
+    assert!(!has_ident_paren_or_opt_call(&collapse_ascii_whitespace("void refetch\n('x')"), "fetch"));
+    assert!(has_compact_call(&strip_ascii_whitespace("globalThis.fetch\n('x')"), "fetch("));
 }

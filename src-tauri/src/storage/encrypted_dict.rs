@@ -92,6 +92,11 @@ where
             let cap = seq.size_hint().unwrap_or(0).min(MAX_DICT_ENTRIES);
             let mut terms = Vec::with_capacity(cap);
             while let Some(item) = seq.next_element::<SecretTerm>()? {
+                if item.0.len() > MAX_RAW_DICT_TERM_BYTES {
+                    return Err(serde::de::Error::custom(format!(
+                        "辞書語句が上限 ({MAX_RAW_DICT_TERM_BYTES} バイト) を超えているため拒否しました"
+                    )));
+                }
                 if terms.len() >= MAX_DICT_ENTRIES {
                     return Err(serde::de::Error::custom(format!(
                         "辞書登録数が上限 ({MAX_DICT_ENTRIES} 件) を超えているため拒否しました"
@@ -439,7 +444,7 @@ impl EncryptedDictionary {
                         category: "encrypted_dict",
                     });
                     if let Some(last) = term_ranges.last_mut() {
-                        if start <= last.1 {
+                        if start < last.1 {
                             last.1 = last.1.max(end);
                         } else {
                             term_ranges.push((start, end));
@@ -525,10 +530,12 @@ impl EncryptedDictionary {
                 .open(&tmp_path)
                 .map_err(|e| format!("一時辞書ファイルの作成に失敗しました: {e}"))?;
             if let Err(e) = f.write_all(&cipher) {
+                drop(f);
                 let _ = fs::remove_file(&tmp_path);
                 return Err(format!("一時辞書ファイルの書き込みに失敗しました: {e}"));
             }
             if let Err(e) = f.sync_all() {
+                drop(f);
                 let _ = fs::remove_file(&tmp_path);
                 return Err(format!("一時辞書ファイルの同期に失敗しました: {e}"));
             }
@@ -625,7 +632,7 @@ impl EncryptedDictionary {
         if cipher.is_empty() {
             return Err("暗号化辞書ファイルが 0 バイトに破損しています（フェイルクローズ）".to_string());
         }
-        let mut plain = dpapi_unprotect(&cipher)?;
+        let (mut plain, was_legacy) = dpapi_unprotect_with_mode(&cipher)?;
         let plain_vec = std::mem::take(&mut *plain);
         let text = Zeroizing::new(String::from_utf8(plain_vec).map_err(|e| {
             let mut bad = e.into_bytes();
@@ -646,6 +653,12 @@ impl EncryptedDictionary {
         if payload.version != 1 {
             return Err(format!("未対応の辞書フォーマットバージョン: {}", payload.version));
         }
+        if was_legacy && payload.terms.is_empty() {
+            return Err(
+                "レガシー（エントロピー未保護）形式の空辞書はダウングレード消去防止のため拒否されました"
+                    .to_string(),
+            );
+        }
         let mut dict = Self::new();
         let mut load_err: Option<String> = None;
         for term in payload.terms.drain(..) {
@@ -659,6 +672,9 @@ impl EncryptedDictionary {
             return Err(err);
         }
         dict.sort_terms();
+        if was_legacy {
+            dict.save_encrypted(path)?;
+        }
         Ok(dict)
     }
 }
@@ -781,16 +797,28 @@ fn dpapi_unprotect_with_entropy(
 }
 
 #[cfg(windows)]
-fn dpapi_unprotect(cipher: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> {
+fn dpapi_unprotect_with_mode(cipher: &[u8]) -> Result<(Zeroizing<Vec<u8>>, bool), String> {
     match dpapi_unprotect_with_entropy(cipher, Some(KURONURI_DICT_DPAPI_ENTROPY)) {
-        Ok(plain) => Ok(plain),
+        Ok(plain) => Ok((plain, false)),
         Err(primary_err) => {
-            // レガシー（エントロピー未設定）DPAPI へのフォールバック（復号後は厳格 JSON のみ許容）
-            dpapi_unprotect_with_entropy(cipher, None).map_err(|legacy_err| {
-                format!("{primary_err} / レガシー互換復号も失敗: {legacy_err}")
-            })
+            // レガシー（エントロピー未設定）DPAPI へのフォールバック（非空・厳格 JSON のみ許容し自動アップグレード）
+            dpapi_unprotect_with_entropy(cipher, None)
+                .map(|plain| (plain, true))
+                .map_err(|legacy_err| {
+                    format!("{primary_err} / レガシー互換復号も失敗: {legacy_err}")
+                })
         }
     }
+}
+
+#[cfg(not(windows))]
+fn dpapi_protect(_plain: &[u8]) -> Result<Vec<u8>, String> {
+    Err("暗号化辞書の DPAPI 保護は Windows 専用です".to_string())
+}
+
+#[cfg(not(windows))]
+fn dpapi_unprotect_with_mode(_cipher: &[u8]) -> Result<(Zeroizing<Vec<u8>>, bool), String> {
+    Err("暗号化辞書の DPAPI 復号は Windows 専用です".to_string())
 }
 
 fn merge_covered_intervals(intervals: &mut Vec<(usize, usize)>) {
@@ -1183,6 +1211,71 @@ mod tests {
             }
             let loaded = EncryptedDictionary::load_encrypted(&path).expect("load legacy bom json");
             assert_eq!(loaded.list_terms(), vec!["LegacyBomSecret".to_string()]);
+
+            // [B-H01]: ロード後に専用エントロピー形式へ自動移行済みであること
+            let disk_after = fs::read(&path).expect("read migrated dict");
+            let (_, was_legacy_after) =
+                dpapi_unprotect_with_mode(&disk_after).expect("unprotect migrated");
+            assert!(!was_legacy_after, "legacy dict must auto-migrate to entropy-protected DPAPI");
+
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn r30_aud2_dict_adjacent_range_and_legacy_downgrade_guard() {
+        // [B-M01]: 隣接一致 "ABC" + "ABC" が誤融合せず、重複跨ぎの "CA" を隠さないこと
+        let mut dict = EncryptedDictionary::new();
+        dict.try_add_term("ABC").expect("add ABC");
+        dict.try_add_term("CA").expect("add CA");
+        let spans = dict
+            .find_matches_checked("ABCABC", Duration::from_secs(2))
+            .expect("find adjacent + overlap");
+        assert!(
+            spans.iter().any(|s| s.start == 2 && s.end == 4),
+            "Overlapping 'CA' after adjacent 'ABC' was suppressed: {spans:?}"
+        );
+
+        // [B-H01]: レガシー無エントロピー DPAPI の空辞書消去攻撃を拒否すること
+        #[cfg(windows)]
+        {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let dir = std::env::temp_dir().join(format!(
+                "kuronuri_dict_r30_{}_{}",
+                std::process::id(),
+                nanos
+            ));
+            let _ = fs::create_dir_all(&dir);
+            let path = dir.join("dictionary.enc");
+
+            let empty_json = b"{\"version\":1,\"terms\":[]}";
+            let in_blob = CRYPT_INTEGER_BLOB {
+                cbData: empty_json.len() as u32,
+                pbData: empty_json.as_ptr() as *mut u8,
+            };
+            let mut out_blob = CRYPT_INTEGER_BLOB::default();
+            unsafe {
+                CryptProtectData(
+                    &in_blob,
+                    None,
+                    None,
+                    None,
+                    None,
+                    CRYPTPROTECT_UI_FORBIDDEN,
+                    &mut out_blob,
+                )
+                .expect("legacy empty protect");
+                let slice = std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize);
+                fs::write(&path, slice).expect("write legacy empty");
+                let _ = LocalFree(HLOCAL(out_blob.pbData as *mut core::ffi::c_void));
+            }
+            let err = EncryptedDictionary::load_encrypted(&path)
+                .err()
+                .expect("legacy empty downgrade must be rejected");
+            assert!(err.contains("ダウングレード"), "err={err}");
 
             let _ = fs::remove_dir_all(&dir);
         }
