@@ -2,6 +2,7 @@
 
 fn main() {
     if std::env::args().any(|arg| arg == "--self-check-hardening") {
+        kuronuri_lib::attach_parent_console_if_needed();
         if let Err(err) = kuronuri_lib::run_self_check_hardening() {
             eprintln!("{err}");
             std::process::exit(1);

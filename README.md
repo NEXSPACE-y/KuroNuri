@@ -47,12 +47,13 @@
 | **Phase R23** | 3層OCR拡張 総合検証・単一リリースビルド・自己診断確定 | 完了 | 禁止パターン新規混入0件、`cargo test` 計91件 PASS（警告0）、`npm.cmd run build` 成功、`tauri build --no-bundle`（`11,808,256 bytes`）、`--self-check-hardening` 終了コード `0`・残存プロセス `0` |
 | **Phase R24** | 全コード監査改修第1段：コア検知・OCR・画像マスキング | 完了 | `text_masker.rs` / `detector_ai.rs` / `ocr_detector.rs` / `image_redactor.rs` の33件是正（単体91件＋統合4件＝計95件 PASS・警告0） |
 | **Phase R25** | 全コード監査改修第2段：Vault・辞書・設定・T-08監査 | 完了 | `unmask_vault.rs` / `encrypted_dict.rs` / `config.rs` / `tauri.conf.json` / `security_audit.rs` の19件是正（単体94件＋統合5件＝計99件 PASS・警告0） |
+| **Phase R26** | 全コード監査改修第3段：OS要塞化・クリップボード・IPC | 完了 | `Cargo.toml` / `hardening.rs` / `clipboard.rs` / `capture.rs` / `hotkey.rs` / `lib.rs` / `main.rs` の20件是正（単体97件＋統合5件＝計102件 PASS・警告0） |
 
 ---
 
 ## 検収テスト実測結果（T-01〜T-08）
 
-`cargo test --manifest-path src-tauri\Cargo.toml -- --nocapture` 実行結果：**99 passed / 0 failed / 0 ignored**（ライブラリ単体 94件 ＋ 統合監査 5件・警告 0 件）
+`cargo test --manifest-path src-tauri\Cargo.toml -- --nocapture` 実行結果：**102 passed / 0 failed / 0 ignored**（ライブラリ単体 97件 ＋ 統合監査 5件・警告 0 件）
 
 | テストID | 対象 | 検証内容と実測結果 |
 | :--- | :--- | :--- |

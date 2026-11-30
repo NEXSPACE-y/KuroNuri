@@ -46,6 +46,7 @@ struct AutoClearState {
 struct AutoClearInner {
     state: Mutex<AutoClearState>,
     cv: Condvar,
+    failure_notifier: Mutex<Option<Arc<dyn Fn(String) + Send + Sync>>>,
 }
 
 /// 自アプリ書き込み時の WM_CLIPBOARDUPDATE 無限ループを完全に遮断するガード
@@ -80,9 +81,27 @@ impl ClipboardLoopGuard {
             auto_clear: Arc::new(AutoClearInner {
                 state: Mutex::new(AutoClearState::default()),
                 cv: Condvar::new(),
+                failure_notifier: Mutex::new(None),
             }),
             auto_clear_worker: Mutex::new(None),
         }
+    }
+
+    pub fn set_auto_clear_failure_handler<F>(&self, handler: F)
+    where
+        F: Fn(String) + Send + Sync + 'static,
+    {
+        if let Ok(mut slot) = self.auto_clear.failure_notifier.lock() {
+            *slot = Some(Arc::new(handler));
+        }
+    }
+
+    pub fn is_shutdown(&self) -> bool {
+        self.auto_clear
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .shutdown
     }
 
     pub fn stop_auto_clear_worker(&self) {
@@ -256,9 +275,78 @@ impl ClipboardLoopGuard {
 }
 
 #[cfg(windows)]
-unsafe fn open_clipboard_with_retry() -> Result<(), String> {
+static CLIP_OWNER_CLASS_READY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+#[cfg(windows)]
+struct ClipboardOwnerWindow(HWND);
+
+#[cfg(windows)]
+unsafe extern "system" fn clip_owner_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+#[cfg(windows)]
+impl ClipboardOwnerWindow {
+    unsafe fn create() -> Result<Self, String> {
+        let class_name: PCWSTR = w!("KuroNuriClipOwnerWindow");
+        let registered = *CLIP_OWNER_CLASS_READY.get_or_init(|| {
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(clip_owner_wnd_proc),
+                lpszClassName: class_name,
+                ..Default::default()
+            };
+            RegisterClassW(&wc) != 0
+        });
+        if !registered {
+            return Err("クリップボード所有者ウィンドウクラス登録に失敗しました".to_string());
+        }
+        let hwnd = CreateWindowExW(
+            Default::default(),
+            class_name,
+            w!("KuroNuriClipOwner"),
+            Default::default(),
+            0,
+            0,
+            0,
+            0,
+            HWND_MESSAGE,
+            None,
+            None,
+            None,
+        )
+        .map_err(|e| format!("クリップボード所有者ウィンドウ生成に失敗しました: {e}"))?;
+        if hwnd.0.is_null() {
+            return Err("クリップボード所有者ウィンドウハンドルが空です".to_string());
+        }
+        Ok(Self(hwnd))
+    }
+
+    fn hwnd(&self) -> HWND {
+        self.0
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ClipboardOwnerWindow {
+    fn drop(&mut self) {
+        if !self.0.0.is_null() {
+            unsafe {
+                let _ = DestroyWindow(self.0);
+            }
+            self.0 = HWND::default();
+        }
+    }
+}
+
+#[cfg(windows)]
+unsafe fn open_clipboard_with_retry(owner: HWND) -> Result<(), String> {
     for _ in 0..10 {
-        if OpenClipboard(HWND::default()).is_ok() {
+        if OpenClipboard(owner).is_ok() {
             return Ok(());
         }
         std::thread::sleep(Duration::from_millis(15));
@@ -302,18 +390,31 @@ unsafe fn alloc_and_set_clipboard(format: u32, bytes: &[u8]) -> Result<(), Strin
 #[cfg(windows)]
 unsafe fn set_clipboard_privacy_flags() -> Result<(), String> {
     let exclude_fmt = RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing"));
-    if exclude_fmt != 0 {
-        alloc_and_set_clipboard(exclude_fmt, &[0u8; 4])?;
+    if exclude_fmt == 0 {
+        return Err("ExcludeClipboardContentFromMonitorProcessing フォーマット登録に失敗しました".to_string());
     }
+    alloc_and_set_clipboard(exclude_fmt, &[0u8; 4])?;
+
     let history_fmt = RegisterClipboardFormatW(w!("CanIncludeInClipboardHistory"));
-    if history_fmt != 0 {
-        alloc_and_set_clipboard(history_fmt, &0u32.to_le_bytes())?;
+    if history_fmt == 0 {
+        return Err("CanIncludeInClipboardHistory フォーマット登録に失敗しました".to_string());
     }
+    alloc_and_set_clipboard(history_fmt, &0u32.to_le_bytes())?;
+
     let cloud_fmt = RegisterClipboardFormatW(w!("CanUploadToCloudClipboard"));
-    if cloud_fmt != 0 {
-        alloc_and_set_clipboard(cloud_fmt, &0u32.to_le_bytes())?;
+    if cloud_fmt == 0 {
+        return Err("CanUploadToCloudClipboard フォーマット登録に失敗しました".to_string());
     }
+    alloc_and_set_clipboard(cloud_fmt, &0u32.to_le_bytes())?;
     Ok(())
+}
+
+fn encode_utf16_nul_exact(text: &str) -> Zeroizing<Vec<u16>> {
+    let count = text.encode_utf16().count().saturating_add(1);
+    let mut utf16 = Zeroizing::new(Vec::with_capacity(count));
+    utf16.extend(text.encode_utf16());
+    utf16.push(0);
+    utf16
 }
 
 /// UTF-16 テキストを履歴除外フラグ付きでクリップボードへ書き込む（任意で自動消去タイマー起動）
@@ -322,18 +423,24 @@ pub fn write_protected_text(
     guard: &Arc<ClipboardLoopGuard>,
     auto_clear_secs: Option<u64>,
 ) -> Result<(), String> {
+    if guard.is_shutdown() {
+        return Err("終了処理中のためクリップボード書き込みを拒否しました".to_string());
+    }
     #[cfg(windows)]
     unsafe {
-        let _lock = guard.write_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        let lock = guard.write_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_shutdown() {
+            return Err("終了処理中のためクリップボード書き込みを拒否しました".to_string());
+        }
         guard.begin_self_write();
         let res: Result<u32, (Option<u32>, String)> = (|| {
-            open_clipboard_with_retry().map_err(|e| (None, e))?;
+            let owner = ClipboardOwnerWindow::create().map_err(|e| (None, e))?;
+            open_clipboard_with_retry(owner.hwnd()).map_err(|e| (None, e))?;
             let inner = (|| -> Result<u32, String> {
                 EmptyClipboard().map_err(|e| format!("EmptyClipboard 失敗: {e}"))?;
                 // 平文設定より先にプライバシー除外フラグを登録（部分失敗時露出防止）
                 set_clipboard_privacy_flags()?;
-                let mut utf16 = Zeroizing::new(text.encode_utf16().collect::<Vec<u16>>());
-                utf16.push(0);
+                let utf16 = encode_utf16_nul_exact(text);
                 let bytes = std::slice::from_raw_parts(
                     utf16.as_ptr() as *const u8,
                     utf16.len() * std::mem::size_of::<u16>(),
@@ -342,8 +449,11 @@ pub fn write_protected_text(
                 Ok(GetClipboardSequenceNumber())
             })();
             let rollback_seq = if inner.is_err() {
-                let _ = EmptyClipboard();
-                Some(GetClipboardSequenceNumber())
+                if EmptyClipboard().is_ok() {
+                    Some(GetClipboardSequenceNumber())
+                } else {
+                    None
+                }
             } else {
                 None
             };
@@ -351,13 +461,10 @@ pub fn write_protected_text(
             inner.map_err(|e| (rollback_seq, e))
         })();
 
-        match res {
+        let ret = match res {
             Ok(seq) => {
                 guard.end_self_write(seq);
-                if let Some(secs) = auto_clear_secs {
-                    guard.schedule_auto_clear(seq, secs);
-                }
-                Ok(())
+                Ok(seq)
             }
             Err((Some(rollback_seq), e)) => {
                 guard.end_self_write(rollback_seq);
@@ -367,11 +474,18 @@ pub fn write_protected_text(
                 guard.cancel_self_write_without_seq_update();
                 Err(e)
             }
+        };
+        // write_mutex 解放後に schedule_auto_clear（auto_clear.state / worker ロック）を呼び出し、ロック順序逆転を防止
+        drop(lock);
+        let seq = ret?;
+        if let Some(secs) = auto_clear_secs {
+            guard.schedule_auto_clear(seq, secs);
         }
+        Ok(())
     }
     #[cfg(not(windows))]
     {
-        let _ = (text, guard, auto_clear_secs);
+        let _ = (text, guard, auto_clear_secs, encode_utf16_nul_exact(""));
         Ok(())
     }
 }
@@ -381,6 +495,9 @@ pub fn write_clean_image(
     image: &RawRgbaImage,
     guard: &Arc<ClipboardLoopGuard>,
 ) -> Result<(), String> {
+    if guard.is_shutdown() {
+        return Err("終了処理中のためクリップボード画像書き込みを拒否しました".to_string());
+    }
     let clean_png = Zeroizing::new(image.encode_clean_png()?);
     let clean_dib = Zeroizing::new(image.encode_clean_dib()?);
 
@@ -389,20 +506,25 @@ pub fn write_clean_image(
         let _lock = guard.write_mutex.lock().unwrap_or_else(|e| e.into_inner());
         guard.begin_self_write();
         let res: Result<u32, (Option<u32>, String)> = (|| {
-            open_clipboard_with_retry().map_err(|e| (None, e))?;
+            let owner = ClipboardOwnerWindow::create().map_err(|e| (None, e))?;
+            open_clipboard_with_retry(owner.hwnd()).map_err(|e| (None, e))?;
             let inner = (|| -> Result<u32, String> {
                 EmptyClipboard().map_err(|e| format!("EmptyClipboard 失敗: {e}"))?;
                 set_clipboard_privacy_flags()?;
                 let png_fmt = RegisterClipboardFormatW(w!("PNG"));
-                if png_fmt != 0 {
-                    alloc_and_set_clipboard(png_fmt, &clean_png)?;
+                if png_fmt == 0 {
+                    return Err("PNG クリップボードフォーマットの登録に失敗しました".to_string());
                 }
+                alloc_and_set_clipboard(png_fmt, &clean_png)?;
                 alloc_and_set_clipboard(CF_DIB_FMT, &clean_dib)?;
                 Ok(GetClipboardSequenceNumber())
             })();
             let rollback_seq = if inner.is_err() {
-                let _ = EmptyClipboard();
-                Some(GetClipboardSequenceNumber())
+                if EmptyClipboard().is_ok() {
+                    Some(GetClipboardSequenceNumber())
+                } else {
+                    None
+                }
             } else {
                 None
             };
@@ -444,15 +566,21 @@ unsafe fn try_clear_clipboard_seq(
     if GetClipboardSequenceNumber() != expected_seq {
         return Ok(false);
     }
-    open_clipboard_with_retry()?;
+    let owner = ClipboardOwnerWindow::create()?;
+    open_clipboard_with_retry(owner.hwnd())?;
     if GetClipboardSequenceNumber() == expected_seq {
         guard.begin_self_write();
         let empty_res = EmptyClipboard();
-        let seq = GetClipboardSequenceNumber();
+        let post_seq = GetClipboardSequenceNumber();
         let _ = CloseClipboard();
-        guard.end_self_write(seq);
-        empty_res.map_err(|e| format!("クリップボード自動消去(EmptyClipboard) 失敗: {e}"))?;
-        Ok(true)
+        if empty_res.is_ok() {
+            guard.end_self_write(post_seq);
+            Ok(true)
+        } else {
+            guard.cancel_self_write_without_seq_update();
+            empty_res.map_err(|e| format!("クリップボード自動消去(EmptyClipboard) 失敗: {e}"))?;
+            Ok(false)
+        }
     } else {
         let _ = CloseClipboard();
         Ok(false)
@@ -523,8 +651,14 @@ fn run_auto_clear_worker(inner: Arc<AutoClearInner>, guard_weak: Weak<ClipboardL
                         break;
                     }
                     if attempt + 1 >= MAX_CLEAR_RETRIES {
-                        st.last_error = Some(err);
+                        st.last_error = Some(err.clone());
                         st.pending = None;
+                        drop(st);
+                        if let Ok(cb_guard) = inner.failure_notifier.lock() {
+                            if let Some(cb) = cb_guard.as_ref() {
+                                cb(err);
+                            }
+                        }
                         break;
                     }
                     let _ = inner
@@ -568,7 +702,8 @@ fn validate_clipboard_text_size(size: usize) -> Result<(), String> {
 pub fn read_clipboard_text() -> Result<Zeroizing<String>, String> {
     #[cfg(windows)]
     unsafe {
-        open_clipboard_with_retry()?;
+        let owner = ClipboardOwnerWindow::create()?;
+        open_clipboard_with_retry(owner.hwnd())?;
         let raw_copy = (|| -> Result<Zeroizing<Vec<u16>>, String> {
             if IsClipboardFormatAvailable(CF_UNICODETEXT_FMT).is_err() {
                 return Err("クリップボードにテキストデータがありません".to_string());
@@ -655,7 +790,8 @@ fn read_clipboard_image_inner(
 ) -> Result<Option<RawRgbaImage>, String> {
     #[cfg(windows)]
     unsafe {
-        open_clipboard_with_retry()?;
+        let owner = ClipboardOwnerWindow::create()?;
+        open_clipboard_with_retry(owner.hwnd())?;
         let raw_copy = (|| -> Result<Option<RawClipboardImageBuffers>, String> {
             if let Some(g) = guard {
                 let locked_seq = GetClipboardSequenceNumber();
@@ -730,6 +866,12 @@ pub struct ClipboardWatchHandle {
     join_handle: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
+impl Drop for ClipboardWatchHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 impl ClipboardWatchHandle {
     pub fn set_enabled(&self, enabled: bool) {
         self.watch_enabled.store(enabled, Ordering::SeqCst);
@@ -786,32 +928,39 @@ unsafe extern "system" fn clipboard_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if msg == WM_CLIPBOARDUPDATE {
-        let seq = GetClipboardSequenceNumber();
-        // M-03是正: Mutexロックを解放した上で OpenClipboard 内再検証・画像デコード・コールバック通知を実行する
-        let target_opt = {
-            if let Ok(guard_opt) = WATCH_CONTEXT.lock() {
-                if let Some(ctx) = guard_opt.as_ref() {
-                    if ctx.watch_enabled.load(Ordering::SeqCst)
-                        && ctx.loop_guard.should_process_update(seq)
-                    {
-                        Some((ctx.loop_guard.clone(), ctx.on_external_image.clone()))
+    let handled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if msg == WM_CLIPBOARDUPDATE {
+            let seq = GetClipboardSequenceNumber();
+            // M-03是正: Mutexロックを解放した上で OpenClipboard 内再検証・画像デコード・コールバック通知を実行する
+            let target_opt = {
+                if let Ok(guard_opt) = WATCH_CONTEXT.lock() {
+                    if let Some(ctx) = guard_opt.as_ref() {
+                        if ctx.watch_enabled.load(Ordering::SeqCst)
+                            && ctx.loop_guard.should_process_update(seq)
+                        {
+                            Some((ctx.loop_guard.clone(), ctx.on_external_image.clone()))
+                        } else {
+                            None
+                        }
                     } else {
                         None
                     }
                 } else {
                     None
                 }
-            } else {
-                None
-            }
-        };
+            };
 
-        if let Some((loop_guard, callback)) = target_opt {
-            if let Ok(Some(img)) = read_clipboard_image_if_external(&loop_guard) {
-                callback(img);
+            if let Some((loop_guard, callback)) = target_opt {
+                if let Ok(Some(img)) = read_clipboard_image_if_external(&loop_guard) {
+                    callback(img);
+                }
             }
+            true
+        } else {
+            false
         }
+    }));
+    if matches!(handled, Ok(true)) {
         return LRESULT(0);
     }
     DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -1096,5 +1245,19 @@ mod tests {
         done_rx
             .recv_timeout(Duration::from_secs(2))
             .expect("ClipboardLoopGuard::drop on worker thread must not deadlock");
+    }
+
+    #[test]
+    fn r26_aud_clipboard_shutdown_rejects_write_and_two_pass_utf16_exact_cap() {
+        let utf16 = encode_utf16_nul_exact("A🎉B");
+        assert_eq!(utf16.capacity(), utf16.len());
+        assert_eq!(*utf16.last().unwrap(), 0);
+
+        let guard = Arc::new(ClipboardLoopGuard::new());
+        guard.stop_auto_clear_worker();
+        assert!(guard.is_shutdown());
+        let err = write_protected_text("hello", &guard, None)
+            .expect_err("write after shutdown must fail closed");
+        assert!(err.contains("終了処理"), "err={err}");
     }
 }

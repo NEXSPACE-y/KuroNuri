@@ -382,24 +382,30 @@ fn bring_main_window_to_front(app: &AppHandle, route: &str) {
 
 fn store_new_image_session(app: &AppHandle, image: RawRgbaImage, source: &str) {
     let state = app.state::<AppState>();
+    let mut slot = match state.active_image.lock() {
+        Ok(guard) => guard,
+        Err(_) => {
+            emit_operation_alert(
+                app,
+                true,
+                "画像セッションロックの取得に失敗したため取得画像を破棄しました".to_string(),
+                true,
+            );
+            return;
+        }
+    };
     let gen = state
         .image_generation
         .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
         + 1;
-    let stored = if let Ok(mut slot) = state.active_image.lock() {
-        *slot = Some(ActiveImageSession {
-            image,
-            source: source.to_string(),
-            generation: gen,
-        });
-        true
-    } else {
-        false
-    };
-    if stored {
-        bring_main_window_to_front(app, "editor");
-        let _ = app.emit("kuronuri://image-session-ready", gen);
-    }
+    *slot = Some(ActiveImageSession {
+        image,
+        source: source.to_string(),
+        generation: gen,
+    });
+    drop(slot);
+    bring_main_window_to_front(app, "editor");
+    let _ = app.emit("kuronuri://image-session-ready", gen);
 }
 
 fn mask_clipboard_text_internal(app: &AppHandle) -> Result<TextMaskResponse, String> {
@@ -437,16 +443,7 @@ fn refresh_tray_menu(app: &AppHandle, lang: Language, snipping_enabled: bool) {
 
 fn cleanup_on_exit(app_handle: &AppHandle) {
     let st = app_handle.state::<AppState>();
-    {
-        let mut v = st.vault.lock().unwrap_or_else(|e| e.into_inner());
-        v.clear();
-    }
-    {
-        let mut img = st.active_image.lock().unwrap_or_else(|e| e.into_inner());
-        *img = None;
-    }
-    st.loop_guard.clear_pending_if_still_active();
-    st.loop_guard.stop_auto_clear_worker();
+    // 先にすべての監視スレッド・ワーカー・フックを停止完了させてから Vault・画像バッファを消去する
     let act = {
         st.activation_handle
             .lock()
@@ -483,6 +480,16 @@ fn cleanup_on_exit(app_handle: &AppHandle) {
     if let Some(mon) = mon {
         mon.stop();
     }
+    st.loop_guard.clear_pending_if_still_active();
+    st.loop_guard.stop_auto_clear_worker();
+    {
+        let mut v = st.vault.lock().unwrap_or_else(|e| e.into_inner());
+        v.clear();
+    }
+    {
+        let mut img = st.active_image.lock().unwrap_or_else(|e| e.into_inner());
+        *img = None;
+    }
 }
 
 #[tauri::command]
@@ -495,12 +502,21 @@ fn get_config(state: tauri::State<'_, AppState>) -> Result<AppConfig, String> {
 }
 
 #[tauri::command]
-fn update_config(
+async fn update_config(
     app: AppHandle,
-    state: tauri::State<'_, AppState>,
+    new_config: AppConfig,
+) -> Result<AppConfig, String> {
+    tauri::async_runtime::spawn_blocking(move || update_config_inner(&app, new_config))
+        .await
+        .map_err(|e| format!("設定更新タスク実行に失敗しました: {e}"))?
+}
+
+fn update_config_inner(
+    app: &AppHandle,
     new_config: AppConfig,
 ) -> Result<AppConfig, String> {
     new_config.validate()?;
+    let state = app.state::<AppState>();
 
     {
         let mut cfg = state.config.lock().map_err(|_| "設定ロック失敗".to_string())?;
@@ -524,11 +540,11 @@ fn update_config(
             if let Some(old_hk) = hk_slot.take() {
                 old_hk.stop();
             }
-            let new_hk = register_app_hotkeys(&app, &new_config);
+            let new_hk = register_app_hotkeys(app, &new_config);
             if !new_hk.is_all_registered() {
                 let failed = new_hk.failed_specs();
                 new_hk.stop();
-                let restored_hk = register_app_hotkeys(&app, &prev_cfg);
+                let restored_hk = register_app_hotkeys(app, &prev_cfg);
                 *hk_slot = Some(restored_hk);
                 let detail = if failed.is_empty() {
                     "ホットキースレッド初期化タイムアウトまたは登録未完了".to_string()
@@ -548,7 +564,7 @@ fn update_config(
                     if let Some(cur_hk) = hk_slot.take() {
                         cur_hk.stop();
                     }
-                    *hk_slot = Some(register_app_hotkeys(&app, &prev_cfg));
+                    *hk_slot = Some(register_app_hotkeys(app, &prev_cfg));
                 }
             }
             return Err(err);
@@ -568,7 +584,7 @@ fn update_config(
         }
     }
 
-    refresh_tray_menu(&app, new_config.language, new_config.snipping_watch_enabled);
+    refresh_tray_menu(app, new_config.language, new_config.snipping_watch_enabled);
     let _ = app.emit("kuronuri://config-updated", &new_config);
     Ok(new_config)
 }
@@ -659,49 +675,126 @@ fn get_dict_status(state: tauri::State<'_, AppState>) -> Result<DictStatusInfo, 
     })
 }
 
-#[tauri::command]
-fn reset_corrupted_dict(state: tauri::State<'_, AppState>) -> Result<Vec<String>, String> {
-    let mut corrupt_guard = state
-        .dict_corrupted
-        .lock()
-        .map_err(|_| "辞書状態ロック失敗".to_string())?;
-    if corrupt_guard.is_none() {
-        return Err("暗号化辞書は破損状態ではないため初期化を拒否しました".to_string());
-    }
-    let mut dict_guard = state.dict.lock().map_err(|_| "辞書ロック失敗".to_string())?;
+const MAX_CORRUPT_DICT_BACKUP_BYTES: u64 = 4 * 1024 * 1024;
+static DICT_BACKUP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-    let mut backup_path_opt = None;
-    if state.dict_path.exists() {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let backup_name = format!(
-            "dictionary.enc.corrupt.{}.{}.bak",
-            nanos,
-            std::process::id()
-        );
-        let backup_path = state.dict_path.with_file_name(backup_name);
-        std::fs::rename(&state.dict_path, &backup_path)
-            .map_err(|e| format!("破損辞書の退避リネームに失敗しました: {e}"))?;
-        backup_path_opt = Some(backup_path);
-    }
+fn backup_corrupted_dict_safely(dict_path: &std::path::Path) -> Result<Option<std::path::PathBuf>, String> {
+    use std::io::Read;
 
-    let fresh = EncryptedDictionary::new();
-    if let Err(err) = fresh.save_encrypted(&state.dict_path) {
-        if let Some(bp) = backup_path_opt {
-            let _ = std::fs::rename(&bp, &state.dict_path);
+    match std::fs::symlink_metadata(dict_path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err("dictionary.enc がシンボリックリンクのため退避を拒否しました".to_string());
         }
-        return Err(err);
+        Ok(meta) if !meta.is_file() => {
+            return Err("dictionary.enc パスが通常ファイルではありません".to_string());
+        }
+        Ok(meta) if meta.len() > MAX_CORRUPT_DICT_BACKUP_BYTES => {
+            return Err(format!(
+                "破損 dictionary.enc がサイズ上限 ({MAX_CORRUPT_DICT_BACKUP_BYTES} バイト) を超えています"
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("dictionary.enc のメタデータ確認に失敗しました: {e}")),
     }
 
-    *dict_guard = fresh;
-    *corrupt_guard = None;
-    if let Ok(mut warnings) = state.startup_warnings.lock() {
-        warnings.retain(|w| !w.contains("dictionary.enc"));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0);
+    }
+    let src = match opts.open(dict_path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("破損 dictionary.enc のオープンに失敗しました: {e}")),
+    };
+    let meta = src
+        .metadata()
+        .map_err(|e| format!("破損 dictionary.enc の属性確認に失敗しました: {e}"))?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
+            return Err("dictionary.enc がリパースポイントのため退避を拒否しました".to_string());
+        }
+    }
+    if !meta.is_file() {
+        return Err("dictionary.enc が通常ファイルではありません".to_string());
     }
 
-    Ok(Vec::new())
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = DICT_BACKUP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let backup_name = format!(
+        "dictionary.enc.corrupt.{}.{}.{}.bak",
+        nanos,
+        std::process::id(),
+        seq
+    );
+    let backup_path = dict_path.with_file_name(backup_name);
+    let mut dst = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&backup_path)
+        .map_err(|e| format!("破損辞書退避ファイル作成に失敗しました: {e}"))?;
+
+    let copied = match std::io::copy(&mut src.take(MAX_CORRUPT_DICT_BACKUP_BYTES + 1), &mut dst) {
+        Ok(n) => n,
+        Err(e) => {
+            drop(dst);
+            let _ = std::fs::remove_file(&backup_path);
+            return Err(format!("破損辞書の退避コピーに失敗しました: {e}"));
+        }
+    };
+    if copied > MAX_CORRUPT_DICT_BACKUP_BYTES {
+        drop(dst);
+        let _ = std::fs::remove_file(&backup_path);
+        return Err(format!(
+            "破損辞書の退避コピーサイズが上限 ({MAX_CORRUPT_DICT_BACKUP_BYTES} バイト) を超えました"
+        ));
+    }
+    if let Err(e) = dst.sync_all() {
+        drop(dst);
+        let _ = std::fs::remove_file(&backup_path);
+        return Err(format!("破損辞書バックアップの sync_all に失敗しました: {e}"));
+    }
+    Ok(Some(backup_path))
+}
+
+#[tauri::command]
+async fn reset_corrupted_dict(app: AppHandle) -> Result<Vec<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let mut corrupt_guard = state
+            .dict_corrupted
+            .lock()
+            .map_err(|_| "辞書状態ロック失敗".to_string())?;
+        if corrupt_guard.is_none() {
+            return Err("暗号化辞書は破損状態ではないため初期化を拒否しました".to_string());
+        }
+        let mut dict_guard = state.dict.lock().map_err(|_| "辞書ロック失敗".to_string())?;
+
+        let _backup_path = backup_corrupted_dict_safely(&state.dict_path)?;
+
+        let fresh = EncryptedDictionary::new();
+        fresh.save_encrypted(&state.dict_path)?;
+
+        *dict_guard = fresh;
+        *corrupt_guard = None;
+        if let Ok(mut warnings) = state.startup_warnings.lock() {
+            warnings.retain(|w| !w.contains("dictionary.enc"));
+        }
+
+        Ok(Vec::new())
+    })
+    .await
+    .map_err(|e| format!("辞書初期化タスク実行に失敗しました: {e}"))?
 }
 
 #[tauri::command]
@@ -711,96 +804,113 @@ fn list_dict_entries(state: tauri::State<'_, AppState>) -> Result<Vec<String>, S
 }
 
 #[tauri::command]
-fn add_dict_entry(
-    state: tauri::State<'_, AppState>,
+async fn add_dict_entry(
+    app: AppHandle,
     term: String,
 ) -> Result<Vec<String>, String> {
-    let term = Zeroizing::new(term);
-    if let Some(err) = state
-        .dict_corrupted
-        .lock()
-        .map_err(|_| "辞書状態ロック失敗".to_string())?
-        .as_ref()
-    {
-        return Err(format!(
-            "暗号化辞書が破損状態のため追加を拒否しました（先に初期化リセットを実行してください）: {err}"
-        ));
-    }
-    let mut dict = state.dict.lock().map_err(|_| "辞書ロック失敗".to_string())?;
-    let snapshot = dict.clone_protected();
-    let added = dict.try_add_term(&term)?;
-    if added {
-        if let Err(err) = dict.save_encrypted(&state.dict_path) {
-            *dict = snapshot;
-            return Err(err);
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let term = Zeroizing::new(term);
+        if let Some(err) = state
+            .dict_corrupted
+            .lock()
+            .map_err(|_| "辞書状態ロック失敗".to_string())?
+            .as_ref()
+        {
+            return Err(format!(
+                "暗号化辞書が破損状態のため追加を拒否しました（先に初期化リセットを実行してください）: {err}"
+            ));
         }
-    }
-    Ok(dict.list_terms())
+        let mut dict = state.dict.lock().map_err(|_| "辞書ロック失敗".to_string())?;
+        let snapshot = dict.clone_protected();
+        let added = dict.try_add_term(&term)?;
+        if added {
+            if let Err(err) = dict.save_encrypted(&state.dict_path) {
+                *dict = snapshot;
+                return Err(err);
+            }
+        }
+        Ok(dict.list_terms())
+    })
+    .await
+    .map_err(|e| format!("辞書追加タスク実行に失敗しました: {e}"))?
 }
 
 #[tauri::command]
-fn remove_dict_entry(
-    state: tauri::State<'_, AppState>,
+async fn remove_dict_entry(
+    app: AppHandle,
     term: String,
 ) -> Result<Vec<String>, String> {
-    let term = Zeroizing::new(term);
-    if let Some(err) = state
-        .dict_corrupted
-        .lock()
-        .map_err(|_| "辞書状態ロック失敗".to_string())?
-        .as_ref()
-    {
-        return Err(format!(
-            "暗号化辞書が破損状態のため削除を拒否しました（先に初期化リセットを実行してください）: {err}"
-        ));
-    }
-    let mut dict = state.dict.lock().map_err(|_| "辞書ロック失敗".to_string())?;
-    let snapshot = dict.clone_protected();
-    let removed = dict.remove_term(&term);
-    if removed {
-        if let Err(err) = dict.save_encrypted(&state.dict_path) {
-            *dict = snapshot;
-            return Err(err);
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let term = Zeroizing::new(term);
+        if let Some(err) = state
+            .dict_corrupted
+            .lock()
+            .map_err(|_| "辞書状態ロック失敗".to_string())?
+            .as_ref()
+        {
+            return Err(format!(
+                "暗号化辞書が破損状態のため削除を拒否しました（先に初期化リセットを実行してください）: {err}"
+            ));
         }
-    }
-    Ok(dict.list_terms())
+        let mut dict = state.dict.lock().map_err(|_| "辞書ロック失敗".to_string())?;
+        let snapshot = dict.clone_protected();
+        let removed = dict.remove_term(&term);
+        if removed {
+            if let Err(err) = dict.save_encrypted(&state.dict_path) {
+                *dict = snapshot;
+                return Err(err);
+            }
+        }
+        Ok(dict.list_terms())
+    })
+    .await
+    .map_err(|e| format!("辞書削除タスク実行に失敗しました: {e}"))?
 }
 
 #[tauri::command]
-fn mask_text_direct(
-    state: tauri::State<'_, AppState>,
+async fn mask_text_direct(
+    app: AppHandle,
     raw_text: String,
     copy_to_clipboard: bool,
 ) -> Result<TextMaskResponse, String> {
-    let raw_wrapped = Zeroizing::new(raw_text);
-    ensure_dict_not_corrupted(&state)?;
-    let cfg = state
-        .config
-        .lock()
-        .map_err(|_| "設定ロック失敗".to_string())?
-        .clone();
-    let d_cfg = detector_cfg_from(&cfg);
-    let result = {
-        let dict = state.dict.lock().map_err(|_| "辞書ロック失敗".to_string())?;
-        let mut vault = state.vault.lock().map_err(|_| "Vaultロック失敗".to_string())?;
-        mask_text(&raw_wrapped, &dict, &d_cfg, &mut vault).map_err(|e| e.to_string())?
-    };
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let raw_wrapped = Zeroizing::new(raw_text);
+        ensure_dict_not_corrupted(&state)?;
+        let cfg = state
+            .config
+            .lock()
+            .map_err(|_| "設定ロック失敗".to_string())?
+            .clone();
+        let d_cfg = detector_cfg_from(&cfg);
+        let result = {
+            let dict = state.dict.lock().map_err(|_| "辞書ロック失敗".to_string())?;
+            let mut vault = state.vault.lock().map_err(|_| "Vaultロック失敗".to_string())?;
+            mask_text(&raw_wrapped, &dict, &d_cfg, &mut vault).map_err(|e| e.to_string())?
+        };
 
-    if copy_to_clipboard {
-        write_protected_text(&result.masked_text, &state.loop_guard, None)?;
-    }
+        if copy_to_clipboard {
+            write_protected_text(&result.masked_text, &state.loop_guard, None)?;
+        }
 
-    Ok(TextMaskResponse {
-        masked_text: result.masked_text,
-        masked_count: result.masked_count,
-        categories: result.categories,
-        copied_to_clipboard: copy_to_clipboard,
+        Ok(TextMaskResponse {
+            masked_text: result.masked_text,
+            masked_count: result.masked_count,
+            categories: result.categories,
+            copied_to_clipboard: copy_to_clipboard,
+        })
     })
+    .await
+    .map_err(|e| format!("テキストマスクタスク実行に失敗しました: {e}"))?
 }
 
 #[tauri::command]
-fn mask_clipboard_text_now(app: AppHandle) -> Result<TextMaskResponse, String> {
-    mask_clipboard_text_internal(&app)
+async fn mask_clipboard_text_now(app: AppHandle) -> Result<TextMaskResponse, String> {
+    tauri::async_runtime::spawn_blocking(move || mask_clipboard_text_internal(&app))
+        .await
+        .map_err(|e| format!("クリップボードマスクタスク実行に失敗しました: {e}"))?
 }
 
 fn verify_protected_unmask_request(
@@ -859,7 +969,7 @@ fn verify_protected_unmask_request(
 }
 
 #[tauri::command]
-fn unmask_text_in_viewer(
+async fn unmask_text_in_viewer(
     app: AppHandle,
     state: tauri::State<'_, AppState>,
     masked_text: String,
@@ -868,13 +978,18 @@ fn unmask_text_in_viewer(
 ) -> Result<String, String> {
     verify_protected_unmask_request(&app, &state, one_time_confirmed, button_rect, "表示")?;
 
-    let mut vault = state.vault.lock().map_err(|_| "Vaultロック失敗".to_string())?;
-    let restored = vault.unmask_text(&masked_text)?;
-    Ok(restored.as_str().to_string())
+    tauri::async_runtime::spawn_blocking(move || {
+        let st = app.state::<AppState>();
+        let mut vault = st.vault.lock().map_err(|_| "Vaultロック失敗".to_string())?;
+        let restored = vault.unmask_text(&masked_text)?;
+        Ok(restored.as_str().to_string())
+    })
+    .await
+    .map_err(|e| format!("アンマスク表示タスク実行に失敗しました: {e}"))?
 }
 
 #[tauri::command]
-fn copy_unmasked_with_auto_clear(
+async fn copy_unmasked_with_auto_clear(
     app: AppHandle,
     state: tauri::State<'_, AppState>,
     masked_text: String,
@@ -883,19 +998,24 @@ fn copy_unmasked_with_auto_clear(
 ) -> Result<u64, String> {
     verify_protected_unmask_request(&app, &state, one_time_confirmed, button_rect, "コピー")?;
 
-    let auto_clear_secs = state
-        .config
-        .lock()
-        .map_err(|_| "設定ロック失敗".to_string())?
-        .clipboard_auto_clear_secs;
+    tauri::async_runtime::spawn_blocking(move || {
+        let st = app.state::<AppState>();
+        let auto_clear_secs = st
+            .config
+            .lock()
+            .map_err(|_| "設定ロック失敗".to_string())?
+            .clipboard_auto_clear_secs;
 
-    let restored = {
-        let mut vault = state.vault.lock().map_err(|_| "Vaultロック失敗".to_string())?;
-        vault.unmask_text(&masked_text)?
-    };
+        let restored = {
+            let mut vault = st.vault.lock().map_err(|_| "Vaultロック失敗".to_string())?;
+            vault.unmask_text(&masked_text)?
+        };
 
-    write_protected_text(&restored, &state.loop_guard, Some(auto_clear_secs))?;
-    Ok(auto_clear_secs)
+        write_protected_text(&restored, &st.loop_guard, Some(auto_clear_secs))?;
+        Ok(auto_clear_secs)
+    })
+    .await
+    .map_err(|e| format!("アンマスクコピータスク実行に失敗しました: {e}"))?
 }
 
 #[tauri::command]
@@ -1116,11 +1236,20 @@ fn validate_snipping_watch_enable(enabled: bool, listener_active: bool) -> Resul
 }
 
 #[tauri::command]
-fn toggle_snipping_watch(
+async fn toggle_snipping_watch(
     app: AppHandle,
-    state: tauri::State<'_, AppState>,
     enabled: bool,
 ) -> Result<ToggleSnippingResponse, String> {
+    tauri::async_runtime::spawn_blocking(move || toggle_snipping_watch_inner(&app, enabled))
+        .await
+        .map_err(|e| format!("Snipping 監視切替タスク実行に失敗しました: {e}"))?
+}
+
+fn toggle_snipping_watch_inner(
+    app: &AppHandle,
+    enabled: bool,
+) -> Result<ToggleSnippingResponse, String> {
+    let state = app.state::<AppState>();
     let listener_active = match state.watch_handle.lock() {
         Ok(g) => g.as_ref().is_some_and(|w| w.is_listener_active()),
         Err(_) => return Err("クリップボード監視ロック失敗".to_string()),
@@ -1140,7 +1269,7 @@ fn toggle_snipping_watch(
             w.set_enabled(enabled);
         }
     }
-    refresh_tray_menu(&app, updated_cfg.language, enabled);
+    refresh_tray_menu(app, updated_cfg.language, enabled);
     let _ = app.emit("kuronuri://config-updated", &updated_cfg);
     Ok(ToggleSnippingResponse {
         enabled,
@@ -1149,20 +1278,65 @@ fn toggle_snipping_watch(
 }
 
 #[tauri::command]
-fn acknowledge_snipping_warning(
-    app: AppHandle,
-    state: tauri::State<'_, AppState>,
-) -> Result<(), String> {
-    let updated_cfg = {
-        let mut cfg = state.config.lock().map_err(|_| "設定ロック失敗".to_string())?;
-        let mut next_cfg = cfg.clone();
-        next_cfg.snipping_autosave_warned = true;
-        save_config_with_corrupt_backup(&state, &next_cfg)?;
-        *cfg = next_cfg.clone();
-        next_cfg
-    };
-    let _ = app.emit("kuronuri://config-updated", &updated_cfg);
-    Ok(())
+async fn acknowledge_snipping_warning(app: AppHandle) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let updated_cfg = {
+            let mut cfg = state.config.lock().map_err(|_| "設定ロック失敗".to_string())?;
+            let mut next_cfg = cfg.clone();
+            next_cfg.snipping_autosave_warned = true;
+            save_config_with_corrupt_backup(&state, &next_cfg)?;
+            *cfg = next_cfg.clone();
+            next_cfg
+        };
+        let _ = app.emit("kuronuri://config-updated", &updated_cfg);
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("Snipping 警告確認タスク実行に失敗しました: {e}"))?
+}
+
+pub fn attach_parent_console_if_needed() {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::System::Console::{
+            ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_OUTPUT_HANDLE,
+        };
+        let need_attach = match GetStdHandle(STD_OUTPUT_HANDLE) {
+            Ok(h) => h.is_invalid() || h.0.is_null(),
+            Err(_) => true,
+        };
+        if need_attach {
+            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+}
+
+fn validate_self_check_report(report: &SelfCheckReport) -> Result<(), String> {
+    let mut failed_items = Vec::new();
+    if !report.hardening.cpu_affinity_applied {
+        failed_items.push("cpu_affinity_applied");
+    }
+    if !report.hardening.process_dacl_hardened {
+        failed_items.push("process_dacl_hardened");
+    }
+    if !report.capture_after_hardening_ok {
+        failed_items.push("capture_after_hardening_ok");
+    }
+    if !report.ocr_after_hardening_ok {
+        failed_items.push("ocr_after_hardening_ok");
+    }
+    if !report.vault_lock_after_hardening_ok {
+        failed_items.push("vault_lock_after_hardening_ok");
+    }
+    if failed_items.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "自己診断チェックで不合格項目があります: {}",
+            failed_items.join(", ")
+        ))
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -1243,7 +1417,7 @@ pub fn run_self_check_hardening() -> Result<(), String> {
     let json = serde_json::to_string_pretty(&report)
         .map_err(|e| format!("SelfCheckReport の JSON シリアライズに失敗しました: {e}"))?;
     println!("{json}");
-    Ok(())
+    validate_self_check_report(&report)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -1357,6 +1531,17 @@ pub fn run() {
                 *rep = full_report;
             }
 
+            // クリップボード自動消去失敗時アラート通知を接続
+            let handle_clear_alert = handle.clone();
+            loop_guard.set_auto_clear_failure_handler(move |err| {
+                emit_operation_alert(
+                    &handle_clear_alert,
+                    true,
+                    format!("保護クリップボードの自動消去に失敗しました: {err}"),
+                    true,
+                );
+            });
+
             // Snipping Tool 連携クリップボード監視起動（AB-BA デッドロック防止のため非同期タスクへ即オフロード）
             let handle_clip = handle.clone();
             let watch = start_clipboard_watcher(
@@ -1369,10 +1554,18 @@ pub fn run() {
                     });
                 },
             );
+            let mut effective_snipping_enabled = config.snipping_watch_enabled;
             if !watch.is_listener_active() {
+                effective_snipping_enabled = false;
+                if config.snipping_watch_enabled {
+                    watch.set_enabled(false);
+                    if let Ok(mut cfg_guard) = handle.state::<AppState>().config.lock() {
+                        cfg_guard.snipping_watch_enabled = false;
+                    }
+                }
                 if let Ok(mut warnings) = handle.state::<AppState>().startup_warnings.lock() {
                     warnings.push(
-                        "クリップボード監視リスナー(AddClipboardFormatListener)の登録に失敗しました（Snipping Tool 連携が動作しません）"
+                        "クリップボード監視リスナー(AddClipboardFormatListener)の登録に失敗しました（Snipping Tool 連携を停止状態で起動しました）"
                             .to_string(),
                     );
                 }
@@ -1416,16 +1609,15 @@ pub fn run() {
             let _tray = setup_tray(
                 &handle,
                 config.language,
-                config.snipping_watch_enabled,
+                effective_snipping_enabled,
                 move |app_h, menu_id| match menu_id {
                     MENU_TOGGLE_SNIPPING => {
                         let st = app_h.state::<AppState>();
                         let next_enabled = st
                             .config
                             .lock()
-                            .map(|c| !c.snipping_watch_enabled)
-                            .unwrap_or(false);
-                        match toggle_snipping_watch(app_h.clone(), st, next_enabled) {
+                            .is_ok_and(|c| !c.snipping_watch_enabled);
+                        match toggle_snipping_watch_inner(app_h, next_enabled) {
                             Ok(res) => {
                                 if res.show_autosave_warning {
                                     bring_main_window_to_front(app_h, "settings");
@@ -1626,5 +1818,65 @@ mod tests {
         assert!(should_emit_window_shown_on_resize(true, false, &was_hidden));
         assert!(!was_hidden.load(Ordering::SeqCst));
         assert!(!should_emit_window_shown_on_resize(true, false, &was_hidden));
+    }
+
+    #[test]
+    fn r26_aud_backup_corrupted_dict_safely_and_validate_self_check_report() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "kuronuri_lib_r26_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let dict_path = dir.join("dictionary.enc");
+
+        // 存在しない場合は None
+        assert_eq!(backup_corrupted_dict_safely(&dict_path).expect("missing"), None);
+
+        // 過大サイズは拒否
+        let oversized = vec![0x55u8; (MAX_CORRUPT_DICT_BACKUP_BYTES as usize) + 1];
+        std::fs::write(&dict_path, &oversized).expect("write oversized");
+        assert!(backup_corrupted_dict_safely(&dict_path).is_err());
+
+        // 正常サイズは原子的 .bak コピーが作成されること
+        let sample = b"corrupted-dict-bytes";
+        std::fs::write(&dict_path, sample).expect("write sample");
+        let bak = backup_corrupted_dict_safely(&dict_path)
+            .expect("backup succeeds")
+            .expect("backup path returned");
+        assert_eq!(std::fs::read(&bak).expect("read bak"), sample);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // validate_self_check_report 不合格時のエラー検証
+        let rep = SelfCheckReport {
+            hardening: HardeningReport {
+                cpu_affinity_applied: true,
+                cpu_allowed_cores: 4,
+                cpu_total_cores: 6,
+                dynamic_code_acg: false,
+                signature_policy: false,
+                extension_point_disable: false,
+                image_load_policy: false,
+                process_dacl_hardened: false,
+                window_capture_excluded: false,
+                physical_hooks_active: false,
+                notes: Vec::new(),
+            },
+            d3d11_after_hardening_ok: true,
+            d3d11_adapters_ok: 1,
+            d3d11_error: None,
+            capture_after_hardening_ok: true,
+            capture_backend: Some("DXGI".to_string()),
+            capture_error: None,
+            ocr_after_hardening_ok: true,
+            ocr_error: None,
+            vault_lock_after_hardening_ok: true,
+            vault_error: None,
+        };
+        assert!(validate_self_check_report(&rep).is_err());
     }
 }

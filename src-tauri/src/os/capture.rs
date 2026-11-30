@@ -169,6 +169,11 @@ fn capture_via_dxgi(bounds: VirtualScreenRect) -> Result<RawRgbaImage, String> {
             let current_adapter = adapter_idx;
             adapter_idx += 1;
 
+            // 出力を持たないヘッドレス/基本アダプタはエラーにせずスキップする
+            if adapter.EnumOutputs(0).is_err() {
+                continue;
+            }
+
             let mut device: Option<ID3D11Device> = None;
             let mut context: Option<ID3D11DeviceContext> = None;
             if let Err(e) = D3D11CreateDevice(
@@ -235,12 +240,11 @@ fn capture_via_dxgi(bounds: VirtualScreenRect) -> Result<RawRgbaImage, String> {
                     let mut resource: Option<IDXGIResource> = None;
                     match dupl.AcquireNextFrame(100, &mut frame_info, &mut resource) {
                         Ok(()) => {
-                            // LastPresentTime == 0 は画像フレーム未更新の空フレーム（黒画面防止のため破棄）
-                            if frame_info.LastPresentTime > 0 && resource.is_some() {
+                            // AcquireNextFrame がフレームを返却した場合は LastPresentTime == 0 でも有効デスクトップフレームとして受け入れる
+                            if resource.is_some() {
                                 acquired_resource = resource;
                                 break;
                             }
-                            drop(resource);
                             let _ = dupl.ReleaseFrame();
                             std::thread::sleep(std::time::Duration::from_millis(20));
                         }
@@ -406,6 +410,12 @@ fn capture_via_gdi(bounds: VirtualScreenRect) -> Result<RawRgbaImage, String> {
         }
 
         let old_obj = SelectObject(mem_dc, bitmap);
+        if old_obj.is_invalid() || (old_obj.0 as isize) == -1 {
+            let _ = DeleteObject(bitmap);
+            let _ = DeleteDC(mem_dc);
+            let _ = ReleaseDC(HWND::default(), screen_dc);
+            return Err("GDI SelectObject に失敗しました".to_string());
+        }
         let blt_res = BitBlt(
             mem_dc,
             0,
@@ -449,8 +459,11 @@ fn capture_via_gdi(bounds: VirtualScreenRect) -> Result<RawRgbaImage, String> {
                 &mut bmi,
                 DIB_RGB_COLORS,
             );
-            if lines == 0 {
-                return Err("GDI GetDIBits に失敗しました".to_string());
+            if lines != bounds.height as i32 {
+                return Err(format!(
+                    "GDI GetDIBits の取得スキャンライン数が一致しません (got={lines}, expected={})",
+                    bounds.height
+                ));
             }
 
             // BGRA -> RGBA 直接変換（インプレース）

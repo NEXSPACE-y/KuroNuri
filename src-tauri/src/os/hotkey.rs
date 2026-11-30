@@ -109,6 +109,12 @@ pub struct HotkeyHandle {
     join_handle: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
+impl Drop for HotkeyHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 impl HotkeyHandle {
     pub fn registered_count(&self) -> usize {
         self.registered_count.load(Ordering::SeqCst)
