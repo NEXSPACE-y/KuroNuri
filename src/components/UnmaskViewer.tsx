@@ -157,11 +157,17 @@ export default function UnmaskViewer({
 
   const extractButtonRect = (e: MouseEvent<HTMLButtonElement>) => {
     const r = e.currentTarget.getBoundingClientRect();
+    const vw = Math.max(1, window.innerWidth);
+    const vh = Math.max(1, window.innerHeight);
+    const left = Math.max(0, Math.min(vw - 1, r.left));
+    const top = Math.max(0, Math.min(vh - 1, r.top));
+    const right = Math.max(left + 1, Math.min(vw, r.right));
+    const bottom = Math.max(top + 1, Math.min(vh, r.bottom));
     return {
-      left: r.left,
-      top: r.top,
-      right: r.right,
-      bottom: r.bottom,
+      left,
+      top,
+      right,
+      bottom,
       device_pixel_ratio: window.devicePixelRatio || 1,
     };
   };
@@ -244,8 +250,14 @@ export default function UnmaskViewer({
       <textarea
         className="text-box"
         rows={6}
+        disabled={busy}
         value={maskedInput}
-        onChange={(e) => setMaskedInput(e.target.value)}
+        onChange={(e) => {
+          setMaskedInput(e.target.value);
+          if (hasUnmaskedRef.current || viewerDeadlineRef.current !== null || oneTimeConfirmed) {
+            clearViewer(false);
+          }
+        }}
         placeholder={t.unmaskPlaceholder}
         spellCheck={false}
         autoComplete="off"
@@ -256,6 +268,7 @@ export default function UnmaskViewer({
       <label className="checkbox-row">
         <input
           type="checkbox"
+          disabled={busy}
           checked={oneTimeConfirmed}
           onChange={(e) => setOneTimeConfirmed(e.target.checked)}
         />

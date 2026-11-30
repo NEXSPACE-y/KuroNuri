@@ -95,6 +95,7 @@ export interface UiMessages {
   snippingModalTitle: string;
   snippingModalBody: string;
   snippingModalAck: string;
+  snippingModalClose: string;
 }
 
 const JP: UiMessages = {
@@ -192,6 +193,7 @@ const JP: UiMessages = {
   snippingModalBody:
     "Windows 標準 Snipping Tool 側の「スクリーンショットを自動的に保存」が ON だと、マスク前の生画像がピクチャフォルダへ自動保存されてしまいます。ゼロリーク運用を徹底するため、Snipping Tool の設定で自動保存を OFF にしてください（または自前キャプチャ Ctrl+Shift+S を推奨します）。",
   snippingModalAck: "確認しました",
+  snippingModalClose: "閉じる",
 };
 
 const EN: UiMessages = {
@@ -289,6 +291,7 @@ const EN: UiMessages = {
   snippingModalBody:
     "If Windows Snipping Tool auto-save is ON, unmasked raw screenshots are written to disk automatically. Turn OFF auto-save in Snipping Tool settings, or use KuroNuri Native Capture (Ctrl+Shift+S) for zero disk exposure.",
   snippingModalAck: "Understood",
+  snippingModalClose: "Close",
 };
 
 export function getMessages(lang: Language): UiMessages {
