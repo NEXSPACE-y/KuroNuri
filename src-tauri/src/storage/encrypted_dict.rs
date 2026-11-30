@@ -1,8 +1,9 @@
 use crate::core::detector_ai::{DetectedSpan, DetectorError};
 use crate::core::text_masker::{is_combining_cluster_continuation, is_invisible_or_zero_width};
+use serde::de::{Deserializer, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -10,6 +11,8 @@ use unicode_normalization::UnicodeNormalization;
 use zeroize::{Zeroize, Zeroizing};
 
 const MAX_DICT_MATCH_SPANS: usize = 100_000;
+#[cfg(windows)]
+const KURONURI_DICT_DPAPI_ENTROPY: &[u8] = b"KuroNuri-Dict-DPAPI-v2-Local-Entropy";
 
 static DICT_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -22,7 +25,8 @@ use windows::Win32::{
         CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB, CryptProtectData, CryptUnprotectData,
     },
     Storage::FileSystem::{
-        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, MOVEFILE_REPLACE_EXISTING,
+        MOVEFILE_WRITE_THROUGH, MoveFileExW,
     },
 };
 
@@ -42,9 +46,71 @@ impl Drop for SecretTerm {
     }
 }
 
+struct ZeroizingBufWriter(Zeroizing<Vec<u8>>);
+
+impl ZeroizingBufWriter {
+    fn with_capacity(cap: usize) -> Self {
+        Self(Zeroizing::new(Vec::with_capacity(cap)))
+    }
+}
+
+impl Write for ZeroizingBufWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.0.len() + buf.len() > self.0.capacity() {
+            let new_cap = (self.0.len() + buf.len()).max(self.0.capacity().saturating_mul(2)).max(256);
+            let mut next = Vec::with_capacity(new_cap);
+            next.extend_from_slice(&self.0);
+            self.0.zeroize();
+            *self.0 = next;
+        }
+        self.0.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn deserialize_bounded_terms<'de, D>(deserializer: D) -> Result<Vec<SecretTerm>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct BoundedTermsVisitor;
+
+    impl<'de> Visitor<'de> for BoundedTermsVisitor {
+        type Value = Vec<SecretTerm>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+            write!(formatter, "最大 {MAX_DICT_ENTRIES} 件までの辞書エントリ配列")
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: SeqAccess<'de>,
+        {
+            let cap = seq.size_hint().unwrap_or(0).min(MAX_DICT_ENTRIES);
+            let mut terms = Vec::with_capacity(cap);
+            while let Some(item) = seq.next_element::<SecretTerm>()? {
+                if terms.len() >= MAX_DICT_ENTRIES {
+                    return Err(serde::de::Error::custom(format!(
+                        "辞書登録数が上限 ({MAX_DICT_ENTRIES} 件) を超えているため拒否しました"
+                    )));
+                }
+                terms.push(item);
+            }
+            Ok(terms)
+        }
+    }
+
+    deserializer.deserialize_seq(BoundedTermsVisitor)
+}
+
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct DictPayloadV1 {
     version: u32,
+    #[serde(deserialize_with = "deserialize_bounded_terms")]
     terms: Vec<SecretTerm>,
 }
 
@@ -233,6 +299,9 @@ impl EncryptedDictionary {
     }
 
     pub fn remove_term(&mut self, term: &str) -> bool {
+        if term.len() > MAX_RAW_DICT_TERM_BYTES {
+            return false;
+        }
         let trimmed = normalize_dict_term(term);
         if let Some(pos) = self.terms.iter().position(|t| {
             t.as_str() == trimmed.as_str() || t.as_str().eq_ignore_ascii_case(trimmed.as_str())
@@ -256,7 +325,8 @@ impl EncryptedDictionary {
         self.terms.is_empty()
     }
 
-    /// 正規化済みテキストから辞書エントリを大文字小文字非区別・網羅的に検知する
+    /// テスト用: 正規化済みテキストから辞書エントリを大文字小文字非区別・網羅的に検知する
+    #[cfg(test)]
     pub fn find_matches(&self, normalized_text: &str) -> Vec<DetectedSpan> {
         match self.find_matches_impl(normalized_text, None) {
             Ok(spans) => spans,
@@ -303,6 +373,15 @@ impl EncryptedDictionary {
         let mut iter_count = 0usize;
 
         for term in &self.terms {
+            if let Some(limit) = timeout {
+                let elapsed = started.elapsed();
+                if elapsed > limit {
+                    return Err(DetectorError::TimeoutFailClosed {
+                        elapsed_ms: elapsed.as_millis(),
+                        limit_ms: limit.as_millis() as u64,
+                    });
+                }
+            }
             let pat = Zeroizing::new(term.as_str().to_ascii_lowercase());
             if pat.is_empty() {
                 continue;
@@ -370,7 +449,7 @@ impl EncryptedDictionary {
                     }
                     if spans.len() >= MAX_DICT_MATCH_SPANS * 2 {
                         compact_dict_spans(&mut spans);
-                        if spans.len() >= MAX_DICT_MATCH_SPANS {
+                        if spans.len() > MAX_DICT_MATCH_SPANS {
                             return Err(DetectorError::NumericalFailClosed(
                                 "暗号化辞書の一致スパン数が上限を超過したためフェイルクローズしました",
                             ));
@@ -410,24 +489,31 @@ impl EncryptedDictionary {
                 .map(|t| SecretTerm(t.as_str().to_string()))
                 .collect(),
         };
-        let serialized = Zeroizing::new(
-            serde_json::to_vec(&payload)
-                .map_err(|e| format!("暗号化辞書のシリアライズに失敗しました: {e}"))?,
+        let mut writer = ZeroizingBufWriter::with_capacity(
+            self.terms.len().saturating_mul(32).max(256),
         );
+        serde_json::to_writer(&mut writer, &payload)
+            .map_err(|e| format!("暗号化辞書のシリアライズに失敗しました: {e}"))?;
         drop(payload);
-        let cipher = dpapi_protect(&serialized)?;
+        let cipher = dpapi_protect(&writer.0)?;
+        drop(writer);
 
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent)
                 .map_err(|e| format!("暗号化辞書ディレクトリの作成に失敗しました: {e}"))?;
         }
 
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
         let seq = DICT_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let tmp_name = format!(
-            "{}.tmp.{}.{}",
+            "{}.tmp.{}.{}.{}",
             path.file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("dictionary.enc"),
+            nanos,
             std::process::id(),
             seq
         );
@@ -455,7 +541,7 @@ impl EncryptedDictionary {
         Ok(())
     }
 
-    /// DPAPI (`CryptUnprotectData`) で `dictionary.enc` を復号ロードする
+    /// DPAPI (`CryptUnprotectData`) で `dictionary.enc` を復号ロードする（TOCTOU 対策・厳格 JSON のみ許容）
     pub fn load_encrypted(path: &Path) -> Result<Self, String> {
         match fs::symlink_metadata(path) {
             Ok(meta) if meta.file_type().is_symlink() => {
@@ -483,8 +569,59 @@ impl EncryptedDictionary {
                 ));
             }
         }
-        let cipher = fs::read(path)
+
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0);
+        }
+        let file = match opts.open(path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::new()),
+            Err(e) => {
+                return Err(format!(
+                    "暗号化辞書ファイルのオープンに失敗しました（フェイルクローズ）: {e}"
+                ));
+            }
+        };
+
+        let meta = file.metadata().map_err(|e| {
+            format!("暗号化辞書のハンドル属性確認に失敗しました（フェイルクローズ）: {e}")
+        })?;
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
+                return Err(
+                    "暗号化辞書ファイルがリパースポイント（シンボリックリンク）のため読み込みを拒否しました（フェイルクローズ）"
+                        .to_string(),
+                );
+            }
+        }
+        if !meta.is_file() {
+            return Err(
+                "暗号化辞書パスが通常ファイルではありません（フェイルクローズ）".to_string(),
+            );
+        }
+        if meta.len() > MAX_DICT_FILE_BYTES {
+            return Err(format!(
+                "暗号化辞書ファイルがサイズ上限 ({} MB) を超えています（フェイルクローズ）",
+                MAX_DICT_FILE_BYTES / (1024 * 1024)
+            ));
+        }
+
+        let mut cipher = Vec::with_capacity((meta.len() as usize).min(MAX_DICT_FILE_BYTES as usize));
+        file.take(MAX_DICT_FILE_BYTES + 1)
+            .read_to_end(&mut cipher)
             .map_err(|e| format!("暗号化辞書ファイルの読み込みに失敗しました: {e}"))?;
+        if (cipher.len() as u64) > MAX_DICT_FILE_BYTES {
+            return Err(format!(
+                "暗号化辞書ファイルの読み込みサイズが上限 ({} MB) を超えました（フェイルクローズ）",
+                MAX_DICT_FILE_BYTES / (1024 * 1024)
+            ));
+        }
         if cipher.is_empty() {
             return Err("暗号化辞書ファイルが 0 バイトに破損しています（フェイルクローズ）".to_string());
         }
@@ -496,29 +633,30 @@ impl EncryptedDictionary {
             "暗号化辞書のUTF-8デコードに失敗しました".to_string()
         })?);
 
+        let body = text.strip_prefix('\u{FEFF}').unwrap_or(text.as_str()).trim_start();
+        if !body.starts_with('{') {
+            return Err(
+                "暗号化辞書のフォーマットが不正です（厳格 JSON 以外のレガシー形式は拒否されます）"
+                    .to_string(),
+            );
+        }
+
+        let mut payload = serde_json::from_str::<DictPayloadV1>(body)
+            .map_err(|e| format!("暗号化辞書 JSON が破損しています（フェイルクローズ）: {e}"))?;
+        if payload.version != 1 {
+            return Err(format!("未対応の辞書フォーマットバージョン: {}", payload.version));
+        }
         let mut dict = Self::new();
-        if text.trim_start().starts_with('{') {
-            let mut payload = serde_json::from_str::<DictPayloadV1>(&text)
-                .map_err(|e| format!("暗号化辞書 JSON が破損しています（フェイルクローズ）: {e}"))?;
-            if payload.version != 1 {
-                return Err(format!("未対応の辞書フォーマットバージョン: {}", payload.version));
-            }
-            let mut load_err: Option<String> = None;
-            for term in payload.terms.drain(..) {
-                if load_err.is_none() {
-                    if let Err(err) = dict.try_insert_unsorted(&term.0) {
-                        load_err = Some(err);
-                    }
+        let mut load_err: Option<String> = None;
+        for term in payload.terms.drain(..) {
+            if load_err.is_none() {
+                if let Err(err) = dict.try_insert_unsorted(&term.0) {
+                    load_err = Some(err);
                 }
             }
-            if let Some(err) = load_err {
-                return Err(err);
-            }
-        } else {
-            // 旧改行フォーマットへの後方互換フォールバック
-            for line in text.lines() {
-                dict.try_insert_unsorted(line)?;
-            }
+        }
+        if let Some(err) = load_err {
+            return Err(err);
         }
         dict.sort_terms();
         Ok(dict)
@@ -556,12 +694,16 @@ fn dpapi_protect(plain: &[u8]) -> Result<Vec<u8>, String> {
         cbData: u32::try_from(plain.len()).map_err(|_| "辞書データが大きすぎます".to_string())?,
         pbData: plain.as_ptr() as *mut u8,
     };
+    let entropy_blob = CRYPT_INTEGER_BLOB {
+        cbData: KURONURI_DICT_DPAPI_ENTROPY.len() as u32,
+        pbData: KURONURI_DICT_DPAPI_ENTROPY.as_ptr() as *mut u8,
+    };
     let mut out_blob = CRYPT_INTEGER_BLOB::default();
     unsafe {
         CryptProtectData(
             &in_blob,
             None,
-            None,
+            Some(&entropy_blob),
             None,
             None,
             CRYPTPROTECT_UI_FORBIDDEN,
@@ -587,7 +729,10 @@ fn dpapi_protect(plain: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 #[cfg(windows)]
-fn dpapi_unprotect(cipher: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> {
+fn dpapi_unprotect_with_entropy(
+    cipher: &[u8],
+    entropy: Option<&[u8]>,
+) -> Result<Zeroizing<Vec<u8>>, String> {
     if cipher.is_empty() {
         return Ok(Zeroizing::new(Vec::new()));
     }
@@ -595,12 +740,16 @@ fn dpapi_unprotect(cipher: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> {
         cbData: u32::try_from(cipher.len()).map_err(|_| "暗号化データが大きすぎます".to_string())?,
         pbData: cipher.as_ptr() as *mut u8,
     };
+    let entropy_blob = entropy.map(|e| CRYPT_INTEGER_BLOB {
+        cbData: e.len() as u32,
+        pbData: e.as_ptr() as *mut u8,
+    });
     let mut out_blob = CRYPT_INTEGER_BLOB::default();
     unsafe {
         CryptUnprotectData(
             &in_blob,
             None,
-            None,
+            entropy_blob.as_ref().map(|b| b as *const CRYPT_INTEGER_BLOB),
             None,
             None,
             CRYPTPROTECT_UI_FORBIDDEN,
@@ -631,6 +780,19 @@ fn dpapi_unprotect(cipher: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> {
     }
 }
 
+#[cfg(windows)]
+fn dpapi_unprotect(cipher: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> {
+    match dpapi_unprotect_with_entropy(cipher, Some(KURONURI_DICT_DPAPI_ENTROPY)) {
+        Ok(plain) => Ok(plain),
+        Err(primary_err) => {
+            // レガシー（エントロピー未設定）DPAPI へのフォールバック（復号後は厳格 JSON のみ許容）
+            dpapi_unprotect_with_entropy(cipher, None).map_err(|legacy_err| {
+                format!("{primary_err} / レガシー互換復号も失敗: {legacy_err}")
+            })
+        }
+    }
+}
+
 fn merge_covered_intervals(intervals: &mut Vec<(usize, usize)>) {
     if intervals.len() <= 1 {
         return;
@@ -639,7 +801,7 @@ fn merge_covered_intervals(intervals: &mut Vec<(usize, usize)>) {
     let mut write_idx = 0usize;
     for read_idx in 1..intervals.len() {
         let (ns, ne) = intervals[read_idx];
-        if ns <= intervals[write_idx].1 {
+        if ns < intervals[write_idx].1 {
             if ne > intervals[write_idx].1 {
                 intervals[write_idx].1 = ne;
             }
@@ -940,5 +1102,89 @@ mod tests {
             "spans exceeded MAX_DICT_MATCH_SPANS: {}",
             spans.len()
         );
+    }
+
+    #[test]
+    fn r25_aud_dict_strict_json_legacy_entropy_adj_merge_and_remove_guard() {
+        // merge_covered_intervals は隣接 [0..3], [3..6] を結合せず、重複のみ結合すること
+        let mut intervals = vec![(0usize, 3usize), (3, 6), (5, 9)];
+        merge_covered_intervals(&mut intervals);
+        assert_eq!(intervals, vec![(0, 3), (3, 9)]);
+
+        // remove_term の過大入力拒否
+        let mut dict = EncryptedDictionary::new();
+        dict.try_add_term("AlphaSecret").expect("add");
+        let huge = "X".repeat(MAX_RAW_DICT_TERM_BYTES + 1);
+        assert!(!dict.remove_term(&huge));
+
+        // レガシー非エントロピー DPAPI の厳格 JSON（BOMあり）は許容し、非 JSON 行テキストは拒否すること
+        #[cfg(windows)]
+        {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let dir = std::env::temp_dir().join(format!(
+                "kuronuri_dict_r25_{}_{}",
+                std::process::id(),
+                nanos
+            ));
+            let _ = fs::create_dir_all(&dir);
+            let path = dir.join("dictionary.enc");
+
+            // 無エントロピーで平文行テキスト -> 拒否
+            let in_bytes = b"plain-line-secret\nsecond-line";
+            let in_blob = CRYPT_INTEGER_BLOB {
+                cbData: in_bytes.len() as u32,
+                pbData: in_bytes.as_ptr() as *mut u8,
+            };
+            let mut out_blob = CRYPT_INTEGER_BLOB::default();
+            unsafe {
+                CryptProtectData(
+                    &in_blob,
+                    None,
+                    None,
+                    None,
+                    None,
+                    CRYPTPROTECT_UI_FORBIDDEN,
+                    &mut out_blob,
+                )
+                .expect("legacy protect");
+                let slice = std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize);
+                fs::write(&path, slice).expect("write legacy non-json");
+                let _ = LocalFree(HLOCAL(out_blob.pbData as *mut core::ffi::c_void));
+            }
+            assert!(
+                EncryptedDictionary::load_encrypted(&path).is_err(),
+                "plaintext line format fallback must be rejected"
+            );
+
+            // 無エントロピー + UTF-8 BOM JSON -> 許容
+            let json_bom = "\u{FEFF}{\"version\":1,\"terms\":[\"LegacyBomSecret\"]}".as_bytes();
+            let in_blob2 = CRYPT_INTEGER_BLOB {
+                cbData: json_bom.len() as u32,
+                pbData: json_bom.as_ptr() as *mut u8,
+            };
+            let mut out_blob2 = CRYPT_INTEGER_BLOB::default();
+            unsafe {
+                CryptProtectData(
+                    &in_blob2,
+                    None,
+                    None,
+                    None,
+                    None,
+                    CRYPTPROTECT_UI_FORBIDDEN,
+                    &mut out_blob2,
+                )
+                .expect("legacy json protect");
+                let slice = std::slice::from_raw_parts(out_blob2.pbData, out_blob2.cbData as usize);
+                fs::write(&path, slice).expect("write legacy json");
+                let _ = LocalFree(HLOCAL(out_blob2.pbData as *mut core::ffi::c_void));
+            }
+            let loaded = EncryptedDictionary::load_encrypted(&path).expect("load legacy bom json");
+            assert_eq!(loaded.list_terms(), vec!["LegacyBomSecret".to_string()]);
+
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 }
