@@ -392,6 +392,11 @@ fn t08_security_audit_passes_all_static_checks() {
                 "WinInet",
                 "WinSock",
                 "Win32_Networking",
+                "Web_Http",
+                "Networking_Sockets",
+                "CreateProcess",
+                "ShellExecute",
+                "URLDownloadToFile",
             ] {
                 assert!(
                     !trimmed.contains(forbidden_rust),
@@ -432,10 +437,39 @@ fn t08_security_audit_passes_all_static_checks() {
                     "sendBeacon",
                     "EventSource",
                     "navigator.clipboard",
+                    "window.open",
+                    "location.href",
+                    "globalThis.fetch",
+                    "execCommand(\"copy\")",
+                    "execCommand('copy')",
                 ] {
                     assert!(
                         !trimmed.contains(forbidden_net),
                         "禁止 Web API '{forbidden_net}' が {}:{} に存在します",
+                        path.display(),
+                        line_idx + 1
+                    );
+                }
+                assert!(
+                    !has_whitespace_fetch_call(trimmed),
+                    "空白を含む禁止 Web API 'fetch (...)' が {}:{} に存在します",
+                    path.display(),
+                    line_idx + 1
+                );
+            } else {
+                let compact_css = trimmed.to_ascii_lowercase().replace([' ', '\t'], "");
+                for forbidden_css in [
+                    "@import",
+                    "url(http",
+                    "url(\"http",
+                    "url('http",
+                    "url(//",
+                    "url(\"//",
+                    "url('//",
+                ] {
+                    assert!(
+                        !compact_css.contains(forbidden_css),
+                        "禁止 CSS 外部参照 '{forbidden_css}' が {}:{} に存在します",
                         path.display(),
                         line_idx + 1
                     );
@@ -508,4 +542,29 @@ fn t08_ext_runtime_dict_and_vault_integrity() {
     assert!(vault.unmask_text(&token).is_err());
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+fn has_whitespace_fetch_call(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    for (idx, _) in line.match_indices("fetch") {
+        let prev_ok = idx == 0 || {
+            let b = bytes[idx - 1];
+            !b.is_ascii_alphanumeric() && b != b'_' && b != b'$'
+        };
+        if !prev_ok {
+            continue;
+        }
+        if line[idx + 5..].trim_start().starts_with('(') {
+            return true;
+        }
+    }
+    false
+}
+
+#[test]
+fn r17_40_static_audit_detects_spaced_fetch_and_preserves_refetch() {
+    assert!(has_whitespace_fetch_call("void fetch ('https://example.com')"));
+    assert!(has_whitespace_fetch_call("globalThis.fetch\t(url)"));
+    assert!(!has_whitespace_fetch_call("void refetch(x)"));
+    assert!(!has_whitespace_fetch_call("const prefetch_ok = true;"));
 }
