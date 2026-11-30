@@ -175,9 +175,10 @@ $env:UV_THREADPOOL_SIZE = "4"
 npx.cmd tauri build --no-bundle
 ```
 
-* 生成バイナリ実測：`src-tauri\target\release\kuronuri.exe`（`12,205,056 bytes`）
-* 要塞化自己診断（`--self-check-hardening`）：`cpu_affinity_applied: true`（`4/6 cores`）、`dynamic_code_acg: true`、`signature_policy: true`、`extension_point_disable: true`、`image_load_policy: true`、`process_dacl_hardened: true`、`d3d11_after_hardening_ok: true`（`2` アダプタ）、`ocr_after_hardening_ok: true`、`vault_lock_after_hardening_ok: true`、`notes: []`（残存プロセス `0` 件）
-  * ※ 非対話シェル環境ではデスクトップセッション権限制約により `capture_after_hardening_ok: false`（DXGI `DuplicateOutput` / GDI `BitBlt` ともに `0x80070005`）となり、`AUD-89` で厳格化した自己診断の終了コード判定により期待通り終了コード `1` を返却しました（通常デスクトップセッションでの起動・キャプチャ・UI 操作・自己診断再実行は対話 E2E 確認対象です）。
+* 生成バイナリ実測：`src-tauri\target\release\kuronuri.exe`（`12,368,896 bytes`）
+* 自動テスト実測：Rust 単体・統合 `108` 件 PASS（警告 `0` 件）＋ 静的セキュリティ監査 `6` 件 PASS、`npm.cmd run build` 0 エラー、`INLINE_STYLE_COUNT=0`
+* 要塞化自己診断（`--self-check-hardening`）：`cpu_affinity_applied: true`（`4/6 cores`）、`dynamic_code_acg: true`、`signature_policy: true`、`extension_point_disable: true`、`image_load_policy: true`、`process_dacl_hardened: true`、`d3d11_after_hardening_ok: true`（`2` アダプタ）、`ocr_after_hardening_ok: true`、`vault_lock_after_hardening_ok: true`、`notes: []`（実行前後とも残存 `kuronuri` プロセス `0` 件）
+  * ※ 非対話シェル環境ではデスクトップセッション権限制約により `capture_after_hardening_ok: false`（DXGI `DuplicateOutput` / GDI `BitBlt` ともに `0x80070005`）となり、`AUD-89` で厳格化した自己診断の終了コード判定により期待通り終了コード `1` を返却しました（通常デスクトップセッションでの起動・キャプチャ・UI 操作・自己診断再実行等の対話 GUI E2E は未検証です）。
 
 ---
 
@@ -197,11 +198,12 @@ npx.cmd tauri build --no-bundle
 
 ## 第2次全コード不具合監査 65 件是正サマリ（Phase R29〜R33）
 
-第 2 次敵対的監査で検出した 65 件の是正を順次実施しています。
+第 2 次敵対的監査で検出した 65 件の是正を 5 フェーズで完了しています。
 
 | Phase | ブランチ | 統合コミット | 対象ファイル・是正件数 |
 | :--- | :--- | :--- | :--- |
 | **Phase R29** | `feature/r29-audit2-core-detection-ocr-image` | `d026e78` | `text_masker.rs`, `detector_ai.rs`, `ocr_detector.rs`, `image_redactor.rs`（14 件 / Rust テスト 101 + 5 件 PASS） |
 | **Phase R30** | `feature/r30-audit2-vault-dict-config-t08` | `39c8dc5` | `unmask_vault.rs`, `encrypted_dict.rs`, `config.rs`, `Cargo.toml`, `tauri.conf.json`, `security_audit.rs`（17 件 / Rust テスト 104 + 6 件 PASS） |
 | **Phase R31** | `feature/r31-audit2-os-clipboard-capture-ipc` | `1129afa` | `clipboard.rs`, `capture.rs`, `hardening.rs`, `lib.rs`（17 件 + B-M06 / Rust テスト 108 + 6 件 PASS） |
-| **Phase R32** | `feature/r32-audit2-frontend-ui` | 本コミット | `App.tsx`, `ImageEditor.tsx`, `SettingsPanel.tsx`, `SecureInput.tsx`, `UnmaskViewer.tsx`, `messages.ts`, `styles.css`, `tauri.conf.json`（16 件 / `npm run build` + `INLINE_STYLE_COUNT=0` + `security_audit` 6 件 PASS） |
+| **Phase R32** | `feature/r32-audit2-frontend-ui` | `0399067` | `App.tsx`, `ImageEditor.tsx`, `SettingsPanel.tsx`, `SecureInput.tsx`, `UnmaskViewer.tsx`, `messages.ts`, `styles.css`, `tauri.conf.json`（16 件 / `npm run build` + `INLINE_STYLE_COUNT=0` + `security_audit` 6 件 PASS） |
+| **Phase R33** | `feature/r33-audit2-65-release-evidence` | 本コミット | 禁止パターン新規 `0` 件・Rust 全テスト `108 + 6` 件 PASS・`npm run build` 0 エラー・リリースビルド `12,368,896 bytes`・`--self-check-hardening` 実測（証跡記録） |
