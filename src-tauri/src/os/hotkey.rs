@@ -88,6 +88,16 @@ fn parse_vk(key: &str) -> Result<u32, String> {
     }
 }
 
+#[cfg(windows)]
+struct ThreadIdClearGuard(Arc<std::sync::atomic::AtomicU32>);
+
+#[cfg(windows)]
+impl Drop for ThreadIdClearGuard {
+    fn drop(&mut self) {
+        self.0.store(0, Ordering::SeqCst);
+    }
+}
+
 pub struct HotkeyHandle {
     stop_flag: Arc<AtomicBool>,
     ready: Arc<AtomicBool>,
@@ -121,7 +131,7 @@ impl HotkeyHandle {
         self.stop_flag.store(true, Ordering::SeqCst);
         #[cfg(windows)]
         {
-            let tid = self.thread_id.load(Ordering::SeqCst);
+            let tid = self.thread_id.swap(0, Ordering::SeqCst);
             if tid != 0 {
                 for _ in 0..10 {
                     let posted = unsafe { PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0)) };
@@ -179,6 +189,7 @@ where
                 let mut msg = MSG::default();
                 let _ = PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_NOREMOVE);
                 tid_slot.store(tid, Ordering::SeqCst);
+                let _tid_guard = ThreadIdClearGuard(tid_slot);
 
                 let register = |id: i32, p: Option<ParsedHotkey>| -> bool {
                     if let Some(hk) = p {
@@ -317,5 +328,22 @@ mod tests {
         assert!(h2.is_all_registered());
         assert_eq!(h2.registered_count(), 3);
         h2.stop();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn r17_36_hotkey_stop_clears_thread_id_and_allows_idempotent_stop() {
+        let h = start_global_hotkeys(
+            "Ctrl+Alt+Shift+F22",
+            "Ctrl+Alt+Shift+F23",
+            "Ctrl+Alt+Shift+F24",
+            |_| {},
+        );
+        assert!(h.is_all_registered());
+        assert_ne!(h.thread_id.load(Ordering::SeqCst), 0);
+        h.stop();
+        assert_eq!(h.thread_id.load(Ordering::SeqCst), 0);
+        h.stop();
+        assert_eq!(h.thread_id.load(Ordering::SeqCst), 0);
     }
 }

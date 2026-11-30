@@ -445,6 +445,16 @@ fn is_point_in_window_rect(
     }
 }
 
+#[cfg(windows)]
+struct ThreadIdClearGuard(Arc<std::sync::atomic::AtomicU32>);
+
+#[cfg(windows)]
+impl Drop for ThreadIdClearGuard {
+    fn drop(&mut self) {
+        self.0.store(0, Ordering::SeqCst);
+    }
+}
+
 pub struct PhysicalInputMonitorHandle {
     stop_flag: Arc<AtomicBool>,
     #[cfg(windows)]
@@ -458,7 +468,7 @@ impl PhysicalInputMonitorHandle {
         self.stop_flag.store(true, Ordering::SeqCst);
         #[cfg(windows)]
         {
-            let tid = self.thread_id.load(Ordering::SeqCst);
+            let tid = self.thread_id.swap(0, Ordering::SeqCst);
             if tid != 0 {
                 for _ in 0..10 {
                     let posted = unsafe { PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0)) };
@@ -496,6 +506,7 @@ pub fn start_physical_input_monitor() -> PhysicalInputMonitorHandle {
                     let mut msg = MSG::default();
                     let _ = PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_NOREMOVE);
                     tid_slot.store(GetCurrentThreadId(), Ordering::SeqCst);
+                    let _tid_guard = ThreadIdClearGuard(tid_slot);
                     let kb_hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), None, 0);
                     let ms_hook = SetWindowsHookExW(WH_MOUSE_LL, Some(ll_mouse_proc), None, 0);
                     let active = kb_hook.is_ok() && ms_hook.is_ok();
@@ -919,7 +930,7 @@ impl ActivationListenerHandle {
         self.stop_flag.store(true, Ordering::SeqCst);
         #[cfg(windows)]
         {
-            let tid = self.thread_id.load(Ordering::SeqCst);
+            let tid = self.thread_id.swap(0, Ordering::SeqCst);
             if tid != 0 {
                 for _ in 0..10 {
                     let posted = unsafe { PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0)) };
@@ -964,6 +975,7 @@ where
                 let mut msg = MSG::default();
                 let _ = PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_NOREMOVE);
                 tid_slot.store(GetCurrentThreadId(), Ordering::SeqCst);
+                let _tid_guard = ThreadIdClearGuard(tid_slot);
 
                 let class_pcwstr = PCWSTR(activation_window_class_wide().as_ptr());
                 let wc = WNDCLASSW {

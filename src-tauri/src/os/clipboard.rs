@@ -665,6 +665,16 @@ fn read_clipboard_image_inner(
     }
 }
 
+#[cfg(windows)]
+struct ThreadIdClearGuard(Arc<AtomicU32>);
+
+#[cfg(windows)]
+impl Drop for ThreadIdClearGuard {
+    fn drop(&mut self) {
+        self.0.store(0, Ordering::SeqCst);
+    }
+}
+
 /// Snipping Tool 連携用クリップボード画像監視リスナー
 pub struct ClipboardWatchHandle {
     watch_enabled: Arc<AtomicBool>,
@@ -688,7 +698,7 @@ impl ClipboardWatchHandle {
         self.stop_requested.store(true, Ordering::SeqCst);
         #[cfg(windows)]
         {
-            let tid = self.thread_id.load(Ordering::SeqCst);
+            let tid = self.thread_id.swap(0, Ordering::SeqCst);
             if tid != 0 {
                 for _ in 0..10 {
                     let posted = unsafe { PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0)) };
@@ -790,6 +800,7 @@ where
                 let _ = PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_NOREMOVE);
                 let tid = GetCurrentThreadId();
                 tid_slot.store(tid, Ordering::SeqCst);
+                let _tid_guard = ThreadIdClearGuard(tid_slot);
 
                 let class_name: PCWSTR = w!("KuroNuriClipboardWatcher");
                 let wc = WNDCLASSW {
