@@ -681,25 +681,22 @@ fn list_dict_entries(state: tauri::State<'_, AppState>) -> Result<Vec<String>, S
 #[tauri::command]
 fn add_dict_entry(
     state: tauri::State<'_, AppState>,
-    mut term: String,
+    term: String,
 ) -> Result<Vec<String>, String> {
-    use zeroize::Zeroize;
+    let term = Zeroizing::new(term);
     if let Some(err) = state
         .dict_corrupted
         .lock()
         .map_err(|_| "辞書状態ロック失敗".to_string())?
         .as_ref()
     {
-        term.zeroize();
         return Err(format!(
             "暗号化辞書が破損状態のため追加を拒否しました（先に初期化リセットを実行してください）: {err}"
         ));
     }
     let mut dict = state.dict.lock().map_err(|_| "辞書ロック失敗".to_string())?;
     let snapshot = dict.clone_protected();
-    let added_res = dict.try_add_term(&term);
-    term.zeroize();
-    let added = added_res?;
+    let added = dict.try_add_term(&term)?;
     if added {
         if let Err(err) = dict.save_encrypted(&state.dict_path) {
             *dict = snapshot;
@@ -712,16 +709,15 @@ fn add_dict_entry(
 #[tauri::command]
 fn remove_dict_entry(
     state: tauri::State<'_, AppState>,
-    mut term: String,
+    term: String,
 ) -> Result<Vec<String>, String> {
-    use zeroize::Zeroize;
+    let term = Zeroizing::new(term);
     if let Some(err) = state
         .dict_corrupted
         .lock()
         .map_err(|_| "辞書状態ロック失敗".to_string())?
         .as_ref()
     {
-        term.zeroize();
         return Err(format!(
             "暗号化辞書が破損状態のため削除を拒否しました（先に初期化リセットを実行してください）: {err}"
         ));
@@ -729,7 +725,6 @@ fn remove_dict_entry(
     let mut dict = state.dict.lock().map_err(|_| "辞書ロック失敗".to_string())?;
     let snapshot = dict.clone_protected();
     let removed = dict.remove_term(&term);
-    term.zeroize();
     if removed {
         if let Err(err) = dict.save_encrypted(&state.dict_path) {
             *dict = snapshot;
@@ -745,8 +740,8 @@ fn mask_text_direct(
     raw_text: String,
     copy_to_clipboard: bool,
 ) -> Result<TextMaskResponse, String> {
-    ensure_dict_not_corrupted(&state)?;
     let raw_wrapped = Zeroizing::new(raw_text);
+    ensure_dict_not_corrupted(&state)?;
     let cfg = state
         .config
         .lock()
