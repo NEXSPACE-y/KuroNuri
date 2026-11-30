@@ -12,7 +12,7 @@
 
 ---
 
-## 進捗状況（Phase 0〜Phase 5 ＋ 外部監査改修 Phase R1〜R19 ＋ 機能拡張 Phase R20〜R21 完了）
+## 進捗状況（Phase 0〜Phase 5 ＋ 外部監査改修 Phase R1〜R19 ＋ 機能拡張 Phase R20〜R22 完了）
 
 | Phase | 内容 | 状態 | 主な成果物・実測検証 |
 | :--- | :--- | :--- | :--- |
@@ -43,6 +43,7 @@
 | **Phase R19** | 最終リリースビルド・自己診断・53件エビデンス記録 | 完了 | `cargo test` 計88件 PASS・`npm.cmd run build` 成功・`tauri build --no-bundle`（`11,762,688 bytes`）・`--self-check-hardening` 終了コード `0`・53件エビデンス確定 |
 | **Phase R20** | 画像OCR 3層候補データモデル＆第2層（番号・金額系）線形検出 | 完了 | `OcrSuggestion.tier` 追加・第2層線形検出（金額/カンマ数値/ハイフン番号/4桁以上連続数字・時刻/日付除外）・上位層優先重複排除（`cargo test` 単体85件＋統合4件＝計89件 PASS・警告0） |
 | **Phase R21** | 画像OCR 第3層（表見出し直下セル＋日付表記）検出エンジン | 完了 | 2次元視覚行グルーピング・見出し列境界算出・直下文字セル抽出（フッター打切り）・日付表記抽出・タイムアウトフェイルクローズ（`cargo test` 単体87件＋統合4件＝計91件 PASS・警告0） |
+| **Phase R22** | フロントエンドUI 3層色分け描画＆層別ON/OFF・一括/個別選択 | 完了 | `types.ts`, `messages.ts`(JP/EN), `ImageEditor.tsx`, `styles.css` 更新（赤/橙/青枠描画・層別トグル/一括適用・表示中一括適用・0件通知、`npm.cmd run build` 成功・`INLINE_STYLE_COUNT=0`・T-08 4件 PASS） |
 
 ---
 

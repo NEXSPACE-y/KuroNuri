@@ -144,6 +144,58 @@ body {
   align-items: center;
 }
 
+.ocr-tier-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  padding: 8px 10px;
+  background: #0f172a;
+  border: 1px solid #334155;
+  border-radius: 6px;
+}
+
+.ocr-tier-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  background: #1e293b;
+  border: 1px solid #475569;
+  border-radius: 6px;
+  font-size: 0.84rem;
+}
+
+.ocr-tier-chip-inactive {
+  opacity: 0.55;
+}
+
+.ocr-tier-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+}
+
+.ocr-tier-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 999px;
+  display: inline-block;
+}
+
+.ocr-tier-dot-1 {
+  background-color: #ef4444;
+}
+
+.ocr-tier-dot-2 {
+  background-color: #f59e0b;
+}
+
+.ocr-tier-dot-3 {
+  background-color: #38bdf8;
+}
+
 .btn {
   padding: 7px 14px;
   border-radius: 6px;

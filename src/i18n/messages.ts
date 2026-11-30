@@ -22,7 +22,12 @@ export interface UiMessages {
   editorToolCrop: string;
   editorResetCrop: string;
   editorRunOcr: string;
-  editorApplyAllOcr: string;
+  editorOcrTier1Label: string;
+  editorOcrTier2Label: string;
+  editorOcrTier3Label: string;
+  editorApplyTierBtn: string;
+  editorApplyVisibleOcr: string;
+  editorOcrNoHitsMsg: string;
   editorUndo: string;
   editorCommit: string;
   editorDiscard: string;
@@ -113,12 +118,17 @@ const JP: UiMessages = {
   editorToolRedact: "黒塗り矩形を追加",
   editorToolCrop: "範囲切り抜き (Crop)",
   editorResetCrop: "切り抜き解除",
-  editorRunOcr: "ローカルOCR候補抽出 (赤枠提案)",
-  editorApplyAllOcr: "OCR候補を一括適用",
+  editorRunOcr: "ローカルOCR候補抽出 (3層提案)",
+  editorOcrTier1Label: "第1層: 高確度機密",
+  editorOcrTier2Label: "第2層: 番号・金額",
+  editorOcrTier3Label: "第3層: 表セル・日付",
+  editorApplyTierBtn: "一括適用",
+  editorApplyVisibleOcr: "表示中の候補を一括適用",
+  editorOcrNoHitsMsg: "ローカルOCRでマスク候補は検出されませんでした。必要に応じて手動ドラッグで指定してください。",
   editorUndo: "1つ取消 (Ctrl+Z)",
   editorCommit: "破壊確定＆コピー (Enter)",
   editorDiscard: "破棄 (Esc)",
-  editorShortcuts: "操作: ドラッグで矩形指定 / 赤枠クリックで個別採用 / Enter 確定 / Ctrl+Z 取消 / Esc 破棄",
+  editorShortcuts: "操作: ドラッグで矩形指定 / 候補枠クリックで個別採用 / Enter 確定 / Ctrl+Z 取消 / Esc 破棄",
   editorOcrHint: "OCR提案は読み落とし防止のため自動確定されません。必ず目視確認の上クリックしてください。",
   editorCommittedMsg: "不可逆マスキングとメタデータ剥離を完了し、履歴除外フラグ付きでクリップボードへ書き込みました。",
   editorPreviewDecodeFailed: "画像プレビューのデコードに失敗しました",
@@ -205,12 +215,17 @@ const EN: UiMessages = {
   editorToolRedact: "Draw Redaction Rect",
   editorToolCrop: "Crop Region",
   editorResetCrop: "Reset Crop",
-  editorRunOcr: "Local OCR Suggestions (Red Boxes)",
-  editorApplyAllOcr: "Apply All OCR Suggestions",
+  editorRunOcr: "Local OCR Suggestions (3-Tier)",
+  editorOcrTier1Label: "Tier 1: High-Confidence",
+  editorOcrTier2Label: "Tier 2: Numbers & Amounts",
+  editorOcrTier3Label: "Tier 3: Table & Dates",
+  editorApplyTierBtn: "Apply",
+  editorApplyVisibleOcr: "Apply Visible Suggestions",
+  editorOcrNoHitsMsg: "No OCR mask suggestions were found. Draw redaction boxes manually if needed.",
   editorUndo: "Undo (Ctrl+Z)",
   editorCommit: "Commit & Copy (Enter)",
   editorDiscard: "Discard (Esc)",
-  editorShortcuts: "Drag to draw / Click red box to adopt / Enter commit / Ctrl+Z undo / Esc discard",
+  editorShortcuts: "Drag to draw / Click suggestion box to adopt / Enter commit / Ctrl+Z undo / Esc discard",
   editorOcrHint: "OCR suggestions are never auto-committed. Inspect and click manually.",
   editorCommittedMsg: "Irreversible redaction and metadata stripping completed. Written to clipboard with history exclusion.",
   editorPreviewDecodeFailed: "Failed to decode image preview",
