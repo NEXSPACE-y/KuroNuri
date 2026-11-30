@@ -368,7 +368,9 @@ impl RawRgbaImage {
                     let r_mask = u32::from_le_bytes([dib[40], dib[41], dib[42], dib[43]]);
                     let g_mask = u32::from_le_bytes([dib[44], dib[45], dib[46], dib[47]]);
                     let b_mask = u32::from_le_bytes([dib[48], dib[49], dib[50], dib[51]]);
-                    let a_mask = if (compression == 6 || header_size >= 56) && dib.len() >= 56 {
+                    let a_mask = if ((header_size == 40 && compression == 6) || header_size >= 56)
+                        && dib.len() >= 56
+                    {
                         u32::from_le_bytes([dib[52], dib[53], dib[54], dib[55]])
                     } else {
                         0
@@ -487,8 +489,13 @@ impl ZeroizingPngBuf {
 
 impl std::io::Write for ZeroizingPngBuf {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        if self.0.len() + buf.len() > self.0.capacity() {
-            let new_cap = (self.0.len() + buf.len()).max(self.0.capacity() * 2);
+        let needed = self
+            .0
+            .len()
+            .checked_add(buf.len())
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "PNG buffer size overflow"))?;
+        if needed > self.0.capacity() {
+            let new_cap = needed.max(self.0.capacity().saturating_mul(2));
             let mut next = Vec::with_capacity(new_cap);
             next.extend_from_slice(&self.0);
             self.0.zeroize();
@@ -894,5 +901,25 @@ mod tests {
         bad_hdr[12..14].copy_from_slice(&1u16.to_le_bytes());
         bad_hdr[14..16].copy_from_slice(&32u16.to_le_bytes());
         assert!(RawRgbaImage::decode_from_dib(&bad_hdr).is_err());
+    }
+
+    #[test]
+    fn r29_aud2_bitmapv2infoheader_52b_does_not_read_pixel_as_alpha_mask() {
+        // [A-M13]: BITMAPV2INFOHEADER (52B, compression=6) で先頭ピクセル(offset 52..56)を a_mask と誤読しないこと
+        let mut dib = vec![0u8; 52 + 4];
+        dib[0..4].copy_from_slice(&52u32.to_le_bytes());
+        dib[4..8].copy_from_slice(&1i32.to_le_bytes());
+        dib[8..12].copy_from_slice(&(-1i32).to_le_bytes());
+        dib[12..14].copy_from_slice(&1u16.to_le_bytes());
+        dib[14..16].copy_from_slice(&32u16.to_le_bytes());
+        dib[16..20].copy_from_slice(&6u32.to_le_bytes());
+        dib[40..44].copy_from_slice(&0x0000_00FFu32.to_le_bytes());
+        dib[44..48].copy_from_slice(&0x0000_FF00u32.to_le_bytes());
+        dib[48..52].copy_from_slice(&0x00FF_0000u32.to_le_bytes());
+        // 非連続ビットに見えるピクセルデータ（RGBA: R=0x78, G=0x56, B=0x34, A=0x12）
+        dib[52..56].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+
+        let decoded = RawRgbaImage::decode_from_dib(&dib).expect("52-byte BITMAPV2INFOHEADER decode");
+        assert_eq!(&*decoded.pixels, &[0x78, 0x56, 0x34, 255]);
     }
 }

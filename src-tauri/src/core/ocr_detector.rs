@@ -1,6 +1,6 @@
 use crate::core::detector_ai::{AdditiveSpanDetector, BuiltinAiDetector, DetectedSpan, DetectorConfig};
 use crate::core::image_redactor::RawRgbaImage;
-use crate::core::text_masker::{NormalizedMapping, detect_regex_spans};
+use crate::core::text_masker::{detect_regex_spans_checked, NormalizedMapping};
 use crate::storage::encrypted_dict::EncryptedDictionary;
 use serde::Serialize;
 use std::time::{Duration, Instant};
@@ -127,6 +127,7 @@ fn deduplicate_suggestions_checked(
             .then_with(|| a.x.cmp(&b.x))
     });
     let mut out: Vec<OcrSuggestion> = Vec::with_capacity(list.len());
+    let mut cmp_steps = 0usize;
     for (idx, item) in list.into_iter().enumerate() {
         if idx & 1023 == 0 {
             check_ocr_timeout(start_time, timeout)?;
@@ -136,24 +137,32 @@ fn deduplicate_suggestions_checked(
         let ix1 = item.x.saturating_add(item.width);
         let iy1 = item.y.saturating_add(item.height);
         let item_area = u64::from(item.width).saturating_mul(u64::from(item.height));
-        let covered = out.iter().any(|existing| {
+        let mut covered = false;
+        for existing in &out {
+            cmp_steps += 1;
+            if cmp_steps & 4095 == 0 {
+                check_ocr_timeout(start_time, timeout)?;
+            }
             let ex0 = existing.x;
             let ey0 = existing.y;
             let ex1 = existing.x.saturating_add(existing.width);
             let ey1 = existing.y.saturating_add(existing.height);
             if ix0 >= ex0 && iy0 >= ey0 && ix1 <= ex1 && iy1 <= ey1 {
-                return true;
+                covered = true;
+                break;
             }
             let ox0 = ix0.max(ex0);
             let oy0 = iy0.max(ey0);
             let ox1 = ix1.min(ex1);
             let oy1 = iy1.min(ey1);
-            if ox1 <= ox0 || oy1 <= oy0 {
-                return false;
+            if ox1 > ox0 && oy1 > oy0 {
+                let inter_area = u64::from(ox1 - ox0).saturating_mul(u64::from(oy1 - oy0));
+                if item_area > 0 && inter_area.saturating_mul(5) >= item_area.saturating_mul(4) {
+                    covered = true;
+                    break;
+                }
             }
-            let inter_area = u64::from(ox1 - ox0).saturating_mul(u64::from(oy1 - oy0));
-            item_area > 0 && inter_area.saturating_mul(5) >= item_area.saturating_mul(4)
-        });
+        }
         if !covered {
             out.push(item);
         }
@@ -239,6 +248,14 @@ fn is_date_trailing_ok(text: &str, end: usize) -> bool {
     };
     if ch == '.' {
         return !next_char_after(text, end + 1).is_some_and(|c| c.is_ascii_digit());
+    }
+    if ch == 'T' {
+        // ISO-8601 の `YYYY-MM-DDThh:mm...` の 'T' のみ日付終端として許容
+        let after_t = &text[end + 1..];
+        let b = after_t.as_bytes();
+        if b.len() >= 3 && b[0].is_ascii_digit() && b[1].is_ascii_digit() && b[2] == b':' {
+            return true;
+        }
     }
     !is_date_separator_or_alnum(ch)
 }
@@ -421,7 +438,7 @@ fn detect_date_spans(
             }
         }
 
-        // 4) M/D または MM/DD
+        // 4) M/D/YYYY または MM/DD/YYYY (米国式日付)、および M/D または MM/DD
         if (1..=2).contains(&d_len)
             && !prev_ch.is_some_and(|c| is_date_separator_or_alnum(c) || c == ':')
         {
@@ -429,17 +446,34 @@ fn detect_date_spans(
                 let d_start = pos + d_len + 1;
                 let day_len = count_ascii_digits(bytes, d_start);
                 if (1..=2).contains(&day_len) {
-                    let end = d_start + day_len;
+                    let mid_end = d_start + day_len;
                     let month = parse_ascii_u32(&normalized_text[pos..pos + d_len]);
-                    let day = parse_ascii_u32(&normalized_text[d_start..end]);
+                    let day = parse_ascii_u32(&normalized_text[d_start..mid_end]);
                     if month.is_some_and(|m| (1..=12).contains(&m))
                         && day.is_some_and(|d| (1..=31).contains(&d))
-                        && is_date_trailing_ok(normalized_text, end)
-                        && !next_char_after(normalized_text, end).is_some_and(|c| c == ':')
                     {
-                        spans.push((pos, end));
-                        pos = end;
-                        continue;
+                        if mid_end < len && bytes[mid_end] == b'/' {
+                            let y_start = mid_end + 1;
+                            let y_len = count_ascii_digits(bytes, y_start);
+                            if y_len == 4 {
+                                let end = y_start + 4;
+                                if parse_ascii_u32(&normalized_text[y_start..end])
+                                    .is_some_and(|y| (1900..=2199).contains(&y))
+                                    && is_date_trailing_ok(normalized_text, end)
+                                    && !next_char_after(normalized_text, end).is_some_and(|c| c == ':')
+                                {
+                                    spans.push((pos, end));
+                                    pos = end;
+                                    continue;
+                                }
+                            }
+                        } else if is_date_trailing_ok(normalized_text, mid_end)
+                            && !next_char_after(normalized_text, mid_end).is_some_and(|c| c == ':')
+                        {
+                            spans.push((pos, mid_end));
+                            pos = mid_end;
+                            continue;
+                        }
                     }
                 }
             }
@@ -747,12 +781,33 @@ fn try_hyphen_number(text: &str, pos: usize) -> Option<usize> {
     Some(cur)
 }
 
+fn is_url_or_host_port_prefix(text: &str, colon_end: usize) -> bool {
+    let prefix = &text[..colon_end.saturating_sub(1)];
+    let token_start = prefix
+        .rfind(|c: char| c.is_whitespace())
+        .map_or(0, |idx| idx + text[idx..].chars().next().map_or(1, char::len_utf8));
+    let host_part = &prefix[token_start..];
+    if host_part.contains("://") || host_part.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    // ドメインや IPv4 らしいドット区切りホスト直後の `:port`（例: `api.example.com:8080`, `127.0.0.1:8080`）
+    !host_part.is_empty()
+        && host_part.contains('.')
+        && host_part
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'[' | b']'))
+}
+
 fn try_plain_digits(text: &str, pos: usize) -> Option<usize> {
     let bytes = text.as_bytes();
     if !bytes[pos].is_ascii_digit() {
         return None;
     }
-    if prev_char_before(text, pos).is_some_and(|c| c.is_ascii_alphanumeric() || c == '.') {
+    let prev = prev_char_before(text, pos);
+    if prev.is_some_and(|c| c.is_ascii_alphanumeric() || c == '.') {
+        return None;
+    }
+    if prev == Some(':') && is_url_or_host_port_prefix(text, pos) {
         return None;
     }
     let d_len = count_ascii_digits(bytes, pos);
@@ -765,7 +820,7 @@ fn try_plain_digits(text: &str, pos: usize) -> Option<usize> {
             if next_char_after(text, end + 1).is_some_and(|c| c.is_ascii_digit()) {
                 return None;
             }
-        } else if after.is_ascii_alphanumeric() || matches!(after, ':' | '/') {
+        } else if after.is_ascii_alphanumeric() || matches!(after, '-' | ':' | '/') {
             return None;
         }
     }
@@ -927,9 +982,10 @@ fn match_line_words_to_suggestions_with_deadline(
     let ai = BuiltinAiDetector::new();
 
     let mut rem_cfg = detector_cfg.clone();
-    rem_cfg.timeout_ms = remaining.as_millis().min(u128::from(u64::MAX)) as u64;
+    rem_cfg.timeout_ms = remaining.as_millis().max(1).min(u128::from(u64::MAX)) as u64;
 
-    let regex_spans = detect_regex_spans(norm);
+    let regex_spans = detect_regex_spans_checked(norm, rem_cfg.timeout_ms)
+        .map_err(|e| format!("OCR 正規表現フェイルクローズ: {e}"))?;
     let dict_spans = dict
         .find_matches_checked(norm, remaining)
         .map_err(|e| format!("OCR 辞書検索フェイルクローズ: {e}"))?;
@@ -1268,21 +1324,83 @@ fn group_clusters_into_visual_rows(
     Ok(rows)
 }
 
+fn row_looks_like_data_instead_of_header(row: &VisualRow) -> bool {
+    row.clusters.iter().any(|c| {
+        let t = c.text.trim();
+        let ascii_digits = t.bytes().filter(|b| b.is_ascii_digit()).count();
+        ascii_digits >= 4
+            || t.contains('/')
+            || t.chars().any(|ch| matches!(ch, '¥' | '￥' | '$' | '€' | '円'))
+            || (t.chars().count() >= 12 && !is_sensitive_table_header(t))
+    })
+}
+
+fn starts_new_sensitive_table(
+    prev_header_row: &VisualRow,
+    prev_cols: &[TableColumnBound],
+    candidate_row: &VisualRow,
+) -> bool {
+    let next_sensitive_count = count_sensitive_table_headers(candidate_row);
+    if next_sensitive_count >= 2 || (prev_header_row.clusters.len() < 2 && next_sensitive_count >= 1) {
+        return true;
+    }
+    if next_sensitive_count != 1 || row_looks_like_data_instead_of_header(candidate_row) {
+        return false;
+    }
+    // 先行テーブルが複数列で、候補行に 1 つだけ機密見出し（「出金」「入金」以外）がある場合、
+    // 同じ列位置の同名見出し再掲でなければ新しい別テーブル（1列機密見出し表）の開始とみなす
+    let Some(sens_cell) = candidate_row
+        .clusters
+        .iter()
+        .find(|c| is_sensitive_table_header(c.text.as_str()))
+    else {
+        return false;
+    };
+    let norm = normalize_table_header_text(sens_cell.text.as_str());
+    if matches!(norm.as_str(), "出金" | "入金") {
+        return false;
+    }
+    let cx = sens_cell.center_x();
+    let same_prev_sensitive_header = prev_header_row
+        .clusters
+        .iter()
+        .zip(prev_cols.iter())
+        .any(|(ph, pcol)| {
+            pcol.sensitive
+                && cx >= pcol.left_x
+                && cx <= pcol.right_x
+                && normalize_table_header_text(ph.text.as_str()).as_str() == norm.as_str()
+        });
+    !same_prev_sensitive_header
+}
+
 fn build_table_columns(row: &VisualRow, image_width: u32) -> Vec<TableColumnBound> {
     let n = row.clusters.len();
     let mut cols = Vec::with_capacity(n);
     let img_max_x = image_width.max(1);
+    let row_h = row.height.max(12);
 
     for i in 0..n {
         let c = &row.clusters[i];
+        let c_w = c.max_x.saturating_sub(c.min_x).max(row_h);
         let left_x = if i == 0 {
-            0
+            let left_margin = c_w.saturating_mul(2).max(row_h.saturating_mul(10));
+            c.min_x.saturating_sub(left_margin)
         } else {
             let mid = row.clusters[i - 1].max_x.saturating_add(c.min_x) / 2;
             mid.min(c.max_x)
         };
         let right_x = if i + 1 == n {
-            img_max_x
+            let prev_gap = if i > 0 {
+                c.min_x.saturating_sub(row.clusters[i - 1].min_x)
+            } else {
+                0
+            };
+            let right_margin = c_w
+                .saturating_mul(4)
+                .max(row_h.saturating_mul(12))
+                .max(prev_gap);
+            c.max_x.saturating_add(right_margin).min(img_max_x).max(left_x)
         } else {
             let mid = c.max_x.saturating_add(row.clusters[i + 1].min_x) / 2;
             mid.max(left_x)
@@ -1322,7 +1440,6 @@ fn detect_tier3_table_cell_suggestions(
         }
 
         let cols = build_table_columns(header_row, image_width);
-        let is_multi_col = header_row.clusters.len() >= 2;
         let max_row_gap = (header_row.height * 9 / 2).max(48);
         let mut prev_max_y = header_row.max_y;
 
@@ -1332,8 +1449,7 @@ fn detect_tier3_table_cell_suggestions(
             if data_row.min_y.saturating_sub(prev_max_y) > max_row_gap {
                 break;
             }
-            let next_sensitive_count = count_sensitive_table_headers(data_row);
-            if next_sensitive_count >= 2 || (!is_multi_col && next_sensitive_count >= 1) {
+            if starts_new_sensitive_table(header_row, &cols, data_row) {
                 break;
             }
             consumed_as_data[d_idx] = true;
@@ -2112,6 +2228,82 @@ mod tests {
         assert!(
             table_sug.iter().any(|s| s.tier == 3 && s.x >= 390 && s.width >= 300),
             "Rightmost wide address cell missed: {table_sug:?}"
+        );
+    }
+
+    #[test]
+    fn r29_aud2_ocr_detector_fixes_multi_tables_column_bounds_timeout_and_digits() {
+        let dict = EncryptedDictionary::new();
+        let cfg = DetectorConfig::default();
+
+        // [A-H8]: 複数列テーブル直後の 1 列機密テーブルが飲み込まれないこと
+        let multi_tbl = vec![
+            make_recognized_line(vec![
+                ("日付", 20, 100, 40, 20),
+                ("支店名", 140, 100, 60, 20),
+                ("区分", 260, 100, 40, 20),
+            ]),
+            make_recognized_line(vec![
+                ("2026/11/01", 20, 130, 80, 20),
+                ("中央支店", 140, 130, 70, 20),
+                ("通常", 260, 130, 40, 20),
+            ]),
+            make_recognized_line(vec![
+                ("氏名", 20, 165, 40, 20),
+                ("区分", 260, 165, 40, 20),
+            ]),
+            make_recognized_line(vec![
+                ("山田太郎", 20, 195, 80, 20),
+                ("会員", 260, 195, 40, 20),
+            ]),
+        ];
+        let s_tbl = extract_tiered_suggestions_from_lines(&multi_tbl, &dict, &cfg, 800, 400)
+            .expect("multi table split");
+        assert!(
+            s_tbl.iter().any(|s| s.tier == 3 && s.category == "ocr_table_cell" && s.x <= 25 && s.y >= 190 && s.y <= 210),
+            "Subsequent 1-col sensitive table cell missed: {s_tbl:?}"
+        );
+
+        // [A-H9]: 単一列見出しの横範囲が画像全幅 [0..width] に広がらないこと
+        let narrow_tbl = vec![
+            make_recognized_line(vec![("氏名", 500, 100, 50, 20)]),
+            make_recognized_line(vec![
+                ("無関係ラベル", 20, 130, 90, 20),
+                ("鈴木花子", 495, 130, 80, 20),
+                ("欄外メモ", 1300, 130, 80, 20),
+            ]),
+        ];
+        let s_narrow = extract_tiered_suggestions_from_lines(&narrow_tbl, &dict, &cfg, 1600, 400)
+            .expect("bounded col bounds");
+        assert!(
+            s_narrow.iter().any(|s| s.x >= 490 && s.x <= 505),
+            "Target cell missed: {s_narrow:?}"
+        );
+        assert!(
+            !s_narrow.iter().any(|s| s.x < 100 || s.x > 1200),
+            "Distant unrelated text falsely captured: {s_narrow:?}"
+        );
+
+        // [A-M12]: ISO-8601 / 米国式日付 / URLポートの Tier 2 誤検知除外と日本語ラベル維持
+        let safe_words = vec![
+            (Zeroizing::new("2026-11-30T12:34:56".to_string()), 10, 10, 160, 20),
+            (Zeroizing::new("11/30/2026".to_string()), 190, 10, 90, 20),
+            (Zeroizing::new("http://localhost:8080".to_string()), 300, 10, 150, 20),
+            (Zeroizing::new("https://api.example.com:8443".to_string()), 470, 10, 180, 20),
+            (Zeroizing::new("口座番号:1234567".to_string()), 670, 10, 110, 20),
+        ];
+        let (line_s, boxes_s) = join_ocr_words(safe_words);
+        let sug_s = deduplicate_suggestions(
+            match_line_words_to_suggestions(line_s.as_str(), &boxes_s, &dict, &cfg, 900, 100)
+                .expect("safe digits filter"),
+        );
+        assert!(
+            !sug_s.iter().any(|s| s.category == "ocr_number_code" && s.x < 660),
+            "ISO-8601/US-date/URL-port falsely tagged as ocr_number_code: {sug_s:?}"
+        );
+        assert!(
+            sug_s.iter().any(|s| s.x >= 665 && s.x <= 680),
+            "Japanese label account number must still be detected: {sug_s:?}"
         );
     }
 }
