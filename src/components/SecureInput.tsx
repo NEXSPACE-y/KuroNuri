@@ -103,6 +103,10 @@ export default function SecureInput({ t, vaultClearSeq, onStatusMessage, onVault
         rawText: rawInput,
         copyToClipboard,
       });
+      // バックエンド Vault は完了済みのため、フォーカス喪失による画面クリア前でも統計を更新する
+      if (mountedRef.current) {
+        onVaultUpdated();
+      }
       if (
         !mountedRef.current ||
         clearEpochRef.current !== epoch ||
@@ -114,7 +118,6 @@ export default function SecureInput({ t, vaultClearSeq, onStatusMessage, onVault
       if (copyToClipboard) {
         setRawInput("");
       }
-      onVaultUpdated();
       if (copyToClipboard) {
         onStatusMessage(`${t.secureMaskedCount}: ${res.masked_count}`);
       }

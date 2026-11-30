@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import ImageEditor from "./components/ImageEditor";
@@ -33,6 +33,7 @@ const DEFAULT_CONFIG: AppConfig = {
 
 export default function App() {
   const [config, setConfig] = useState<AppConfig>(DEFAULT_CONFIG);
+  const [configLoaded, setConfigLoaded] = useState(false);
   const [hardening, setHardening] = useState<HardeningReport | null>(null);
   const [vaultStats, setVaultStats] = useState<VaultStatsInfo | null>(null);
   const [vaultClearSeq, setVaultClearSeq] = useState(0);
@@ -40,18 +41,42 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<RouteTab>("editor");
   const [banner, setBanner] = useState<{ text: string; isError: boolean } | null>(null);
   const [showSnippingModal, setShowSnippingModal] = useState(false);
+  const [snippingModalError, setSnippingModalError] = useState<string | null>(null);
+  const [snippingModalBusy, setSnippingModalBusy] = useState(false);
   const [quickBusy, setQuickBusy] = useState(false);
 
+  const configReqSeqRef = useRef(0);
+  const vaultStatsSeqRef = useRef(0);
   const t = getMessages(config.language);
+
+  useEffect(() => {
+    document.documentElement.lang = config.language === "en" ? "en" : "ja";
+  }, [config.language]);
 
   const showStatus = useCallback((text: string, isError = false) => {
     setBanner({ text, isError });
   }, []);
 
+  const fetchLatestConfig = useCallback(async () => {
+    const seq = ++configReqSeqRef.current;
+    try {
+      const cfg = await invoke<AppConfig>("get_config");
+      if (seq === configReqSeqRef.current) {
+        setConfig(cfg);
+        setConfigLoaded(true);
+      }
+    } catch {
+      // 初期化中・取得失敗時は次回更新で同期
+    }
+  }, []);
+
   const refreshVaultStats = useCallback(async () => {
+    const seq = ++vaultStatsSeqRef.current;
     try {
       const stats = await invoke<VaultStatsInfo>("get_vault_stats");
-      setVaultStats(stats);
+      if (seq === vaultStatsSeqRef.current) {
+        setVaultStats(stats);
+      }
     } catch {
       // 初期化中の場合は次回更新で取得
     }
@@ -67,7 +92,7 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    void invoke<AppConfig>("get_config").then(setConfig).catch(() => {});
+    void fetchLatestConfig();
     void invoke<HardeningReport>("get_hardening_report").then(setHardening).catch(() => {});
     void refreshVaultStats();
     void refreshStartupWarnings();
@@ -83,6 +108,7 @@ export default function App() {
       }
     });
     const u2 = listen<boolean>("kuronuri://snipping-warning", () => {
+      setSnippingModalError(null);
       setShowSnippingModal(true);
     });
     const u3 = listen<boolean>("kuronuri://vault-cleared", () => {
@@ -97,7 +123,9 @@ export default function App() {
       }
     );
     const u5 = listen<AppConfig>("kuronuri://config-updated", (e) => {
+      configReqSeqRef.current += 1;
       setConfig(e.payload);
+      setConfigLoaded(true);
       void refreshStartupWarnings();
     });
 
@@ -113,7 +141,7 @@ export default function App() {
       void u5.then((f) => f());
       window.clearInterval(interval);
     };
-  }, [refreshVaultStats, refreshStartupWarnings, showStatus]);
+  }, [fetchLatestConfig, refreshVaultStats, refreshStartupWarnings, showStatus]);
 
   useEffect(() => {
     const onKeyDownCapture = (e: KeyboardEvent) => {
@@ -142,21 +170,36 @@ export default function App() {
 
   useEffect(() => {
     if (activeTab === "settings") {
-      void invoke<AppConfig>("get_config").then(setConfig).catch(() => {});
+      void fetchLatestConfig();
       void invoke<HardeningReport>("get_hardening_report").then(setHardening).catch(() => {});
       void refreshStartupWarnings();
     }
-  }, [activeTab, refreshStartupWarnings]);
+  }, [activeTab, fetchLatestConfig, refreshStartupWarnings]);
+
+  useEffect(() => {
+    if (!showSnippingModal) return;
+    const onModalKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !snippingModalBusy) {
+        e.preventDefault();
+        setSnippingModalError(null);
+        setShowSnippingModal(false);
+      }
+    };
+    window.addEventListener("keydown", onModalKeyDown);
+    return () => window.removeEventListener("keydown", onModalKeyDown);
+  }, [showSnippingModal, snippingModalBusy]);
 
   const handleQuickToggleLang = async () => {
-    if (quickBusy) return;
+    if (quickBusy || !configLoaded) return;
     const nextLang = config.language === "jp" ? "en" : "jp";
     setQuickBusy(true);
     try {
       const saved = await invoke<AppConfig>("update_config", {
         newConfig: { ...config, language: nextLang },
       });
+      configReqSeqRef.current += 1;
       setConfig(saved);
+      setConfigLoaded(true);
       void refreshStartupWarnings();
     } catch (e) {
       showStatus(String(e), true);
@@ -206,13 +249,21 @@ export default function App() {
   };
 
   const handleAckSnippingWarning = async () => {
+    if (snippingModalBusy) return;
+    setSnippingModalBusy(true);
+    setSnippingModalError(null);
     try {
       await invoke("acknowledge_snipping_warning");
+      configReqSeqRef.current += 1;
       setConfig((prev) => ({ ...prev, snipping_autosave_warned: true }));
       setShowSnippingModal(false);
       void refreshStartupWarnings();
     } catch (e) {
-      showStatus(String(e), true);
+      const msg = String(e);
+      setSnippingModalError(msg);
+      showStatus(msg, true);
+    } finally {
+      setSnippingModalBusy(false);
     }
   };
 
@@ -250,7 +301,7 @@ export default function App() {
           </button>
           <button
             className="btn btn-secondary btn-sm"
-            disabled={quickBusy}
+            disabled={quickBusy || !configLoaded}
             onClick={() => void handleQuickToggleLang()}
           >
             {t.langToggle}
@@ -333,7 +384,10 @@ export default function App() {
             hardening={hardening}
             onConfigUpdated={setConfig}
             onStatusMessage={showStatus}
-            onShowSnippingWarning={() => setShowSnippingModal(true)}
+            onShowSnippingWarning={() => {
+              setSnippingModalError(null);
+              setShowSnippingModal(true);
+            }}
             onWarningsUpdated={() => void refreshStartupWarnings()}
           />
         )}
@@ -343,10 +397,27 @@ export default function App() {
         <div className="modal-backdrop">
           <div className="modal-box">
             <h3>{t.snippingModalTitle}</h3>
-            <p>{t.snippingModalBody}</p>
-            <button className="btn btn-primary" onClick={() => void handleAckSnippingWarning()}>
-              {t.snippingModalAck}
-            </button>
+            <p>{t.snippingModalBody.replace("Ctrl+Shift+S", config.capture_hotkey)}</p>
+            {snippingModalError && <div className="modal-error">{snippingModalError}</div>}
+            <div className="modal-actions">
+              <button
+                className="btn btn-secondary"
+                disabled={snippingModalBusy}
+                onClick={() => {
+                  setSnippingModalError(null);
+                  setShowSnippingModal(false);
+                }}
+              >
+                {t.snippingModalClose}
+              </button>
+              <button
+                className="btn btn-primary"
+                disabled={snippingModalBusy}
+                onClick={() => void handleAckSnippingWarning()}
+              >
+                {t.snippingModalAck}
+              </button>
+            </div>
           </div>
         </div>
       )}

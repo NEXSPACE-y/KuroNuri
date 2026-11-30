@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { UiMessages } from "../i18n/messages";
+import { getMessages, UiMessages } from "../i18n/messages";
 import { AppConfig, DictStatusInfo, HardeningReport, ImageMaskMode, Language } from "../types";
 
 interface Props {
@@ -80,6 +80,7 @@ export default function SettingsPanel({
   onWarningsUpdated,
 }: Props) {
   const [draft, setDraft] = useState<AppConfig>(config);
+  const [thresholdInput, setThresholdInput] = useState<string>(String(config.ai_caution_threshold));
   const [dictTerms, setDictTerms] = useState<string[]>([]);
   const [dictStatus, setDictStatus] = useState<DictStatusInfo | null>(null);
   const [newTerm, setNewTerm] = useState("");
@@ -96,6 +97,9 @@ export default function SettingsPanel({
 
   useEffect(() => {
     setDraft((prev) => mergeExternalConfig(prev, config, dirtyKeysRef.current));
+    if (!dirtyKeysRef.current.has("ai_caution_threshold")) {
+      setThresholdInput(String(config.ai_caution_threshold));
+    }
   }, [config]);
 
   const refreshDict = useCallback(async () => {
@@ -230,13 +234,14 @@ export default function SettingsPanel({
       dirtyKeysRef.current.clear();
       if (mountedRef.current) {
         setDraft(saved);
+        setThresholdInput(String(saved.ai_caution_threshold));
       }
       onConfigUpdated(saved);
       onWarningsUpdated();
       if (saved.snipping_watch_enabled && !saved.snipping_autosave_warned) {
         onShowSnippingWarning();
       }
-      onStatusMessage(t.settingsSavedMsg);
+      onStatusMessage(getMessages(saved.language).settingsSavedMsg);
     } catch (e) {
       onStatusMessage(String(e), true);
     } finally {
@@ -394,15 +399,17 @@ export default function SettingsPanel({
           <label>
             <span>{t.settingsAiCautionThreshold}</span>
             <input
-              type="number"
-              min={0.01}
-              max={1.0}
-              step={0.01}
+              type="text"
+              inputMode="decimal"
+              className="threshold-input"
               disabled={busy}
-              value={Number.isFinite(draft.ai_caution_threshold) ? draft.ai_caution_threshold : ""}
+              value={thresholdInput}
               onChange={(e) => {
                 const raw = e.target.value;
-                patchDraft("ai_caution_threshold", raw === "" ? Number.NaN : Number(raw));
+                setThresholdInput(raw);
+                const trimmed = raw.trim();
+                const parsed = trimmed === "" ? Number.NaN : Number(trimmed);
+                patchDraft("ai_caution_threshold", Number.isFinite(parsed) ? parsed : Number.NaN);
               }}
             />
           </label>

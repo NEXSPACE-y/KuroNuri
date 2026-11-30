@@ -48,6 +48,7 @@
 | **Phase R24** | 全コード監査改修第1段：コア検知・OCR・画像マスキング | 完了 | `text_masker.rs` / `detector_ai.rs` / `ocr_detector.rs` / `image_redactor.rs` の33件是正（単体91件＋統合4件＝計95件 PASS・警告0） |
 | **Phase R25** | 全コード監査改修第2段：Vault・辞書・設定・T-08監査 | 完了 | `unmask_vault.rs` / `encrypted_dict.rs` / `config.rs` / `tauri.conf.json` / `security_audit.rs` の19件是正（単体94件＋統合5件＝計99件 PASS・警告0） |
 | **Phase R26** | 全コード監査改修第3段：OS要塞化・クリップボード・IPC | 完了 | `Cargo.toml` / `hardening.rs` / `clipboard.rs` / `capture.rs` / `hotkey.rs` / `lib.rs` / `main.rs` の20件是正（単体97件＋統合5件＝計102件 PASS・警告0） |
+| **Phase R27** | 全コード監査改修第4段：フロントエンドUI・状態同期・入力保護 | 完了 | `App.tsx` / `ImageEditor.tsx` / `SettingsPanel.tsx` / `UnmaskViewer.tsx` / `SecureInput.tsx` / `messages.ts` / `styles.css` の18件是正（`npm.cmd run build` 成功・`INLINE_STYLE_COUNT=0`・T-08 5件 PASS） |
 
 ---
 
