@@ -272,16 +272,13 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
     };
   };
 
-  const blurActiveButton = () => {
-    const active = document.activeElement;
-    if (active instanceof HTMLButtonElement || active instanceof HTMLSelectElement) {
-      active.blur();
-    }
+  const focusCanvas = () => {
+    canvasRef.current?.focus({ preventScroll: true });
   };
 
   const handleMouseDown = (e: React.MouseEvent<HTMLCanvasElement>) => {
     if (!preview || busy || e.button !== 0) return;
-    blurActiveButton();
+    focusCanvas();
     const pt = toCanvasCoordsFromClient(e.clientX, e.clientY);
     dragStartClientRef.current = { x: e.clientX, y: e.clientY };
     dragCurrentClientRef.current = { x: e.clientX, y: e.clientY };
@@ -509,7 +506,7 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
               value={mode}
               onChange={(e) => {
                 setMode(e.target.value as ImageMaskMode);
-                e.currentTarget.blur();
+                focusCanvas();
               }}
             >
               <option value="solid">{t.editorModeSolid}</option>
@@ -527,9 +524,9 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
             <button
               className={`btn ${tool === "redact" ? "btn-primary" : "btn-secondary"}`}
               disabled={busy}
-              onClick={(e) => {
+              onClick={() => {
                 setTool("redact");
-                e.currentTarget.blur();
+                focusCanvas();
               }}
             >
               {t.editorToolRedact}
@@ -537,9 +534,9 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
             <button
               className={`btn ${tool === "crop" ? "btn-primary" : "btn-secondary"}`}
               disabled={busy}
-              onClick={(e) => {
+              onClick={() => {
                 setTool("crop");
-                e.currentTarget.blur();
+                focusCanvas();
               }}
             >
               {t.editorToolCrop}
@@ -548,12 +545,12 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
               <button
                 className="btn btn-secondary"
                 disabled={busy}
-                onClick={(e) => {
+                onClick={() => {
                   cropVersionRef.current += 1;
                   setCropRect(null);
                   setRects([]);
                   setOcrSuggestions([]);
-                  e.currentTarget.blur();
+                  focusCanvas();
                 }}
               >
                 {t.editorResetCrop}
@@ -562,8 +559,8 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
             <button
               className="btn btn-secondary"
               disabled={busy}
-              onClick={(e) => {
-                e.currentTarget.blur();
+              onClick={() => {
+                focusCanvas();
                 void handleRunOcr();
               }}
             >
@@ -573,9 +570,9 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
               <button
                 className="btn btn-warning"
                 disabled={busy}
-                onClick={(e) => {
+                onClick={() => {
                   handleApplyAllOcr();
-                  e.currentTarget.blur();
+                  focusCanvas();
                 }}
               >
                 {t.editorApplyAllOcr} ({ocrSuggestions.length})
@@ -584,9 +581,9 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
             <button
               className="btn btn-secondary"
               disabled={busy || rects.length === 0}
-              onClick={(e) => {
+              onClick={() => {
                 handleUndo();
-                e.currentTarget.blur();
+                focusCanvas();
               }}
             >
               {t.editorUndo}
@@ -606,6 +603,7 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
           <div className="canvas-scroll">
             <canvas
               ref={canvasRef}
+              tabIndex={-1}
               className="redactor-canvas"
               onMouseDown={handleMouseDown}
             />

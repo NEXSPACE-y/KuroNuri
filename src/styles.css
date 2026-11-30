@@ -239,6 +239,10 @@ input[type="number"],
   cursor: crosshair;
 }
 
+.redactor-canvas:focus {
+  outline: none;
+}
+
 .hint-line {
   margin: 0;
   font-size: 0.82rem;
