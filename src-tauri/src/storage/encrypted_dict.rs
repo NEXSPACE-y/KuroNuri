@@ -584,6 +584,22 @@ impl EncryptedDictionary {
             use std::os::windows::fs::OpenOptionsExt;
             opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0);
         }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(0o400000);
+        }
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        ))]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(0x0100);
+        }
         let file = match opts.open(path) {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::new()),
@@ -672,6 +688,12 @@ impl EncryptedDictionary {
             return Err(err);
         }
         dict.sort_terms();
+        if was_legacy && dict.terms.is_empty() {
+            return Err(
+                "レガシー（エントロピー未保護）形式の実質空辞書はダウングレード消去防止のため拒否されました"
+                    .to_string(),
+            );
+        }
         if was_legacy {
             dict.save_encrypted(path)?;
         }
@@ -1276,6 +1298,37 @@ mod tests {
                 .err()
                 .expect("legacy empty downgrade must be rejected");
             assert!(err.contains("ダウングレード"), "err={err}");
+
+            // [B-H1 (Audit 3)]: 空白・不可視文字のみの要素を含むレガシー辞書も拒否し上書きしないこと
+            let whitespace_json = "{\"version\":1,\"terms\":[\"   \",\"\\u200B\"]}".as_bytes();
+            let in_ws = CRYPT_INTEGER_BLOB {
+                cbData: whitespace_json.len() as u32,
+                pbData: whitespace_json.as_ptr() as *mut u8,
+            };
+            let mut out_ws = CRYPT_INTEGER_BLOB::default();
+            let raw_before = unsafe {
+                CryptProtectData(
+                    &in_ws,
+                    None,
+                    None,
+                    None,
+                    None,
+                    CRYPTPROTECT_UI_FORBIDDEN,
+                    &mut out_ws,
+                )
+                .expect("legacy whitespace protect");
+                let slice = std::slice::from_raw_parts(out_ws.pbData, out_ws.cbData as usize);
+                let vec_copy = slice.to_vec();
+                fs::write(&path, &vec_copy).expect("write legacy whitespace");
+                let _ = LocalFree(HLOCAL(out_ws.pbData as *mut core::ffi::c_void));
+                vec_copy
+            };
+            let err_ws = EncryptedDictionary::load_encrypted(&path)
+                .err()
+                .expect("legacy whitespace-only dict must be rejected");
+            assert!(err_ws.contains("ダウングレード"), "err={err_ws}");
+            let raw_after = fs::read(&path).expect("read after rejected legacy whitespace");
+            assert_eq!(raw_after, raw_before, "rejected legacy dict must not overwrite file");
 
             let _ = fs::remove_dir_all(&dir);
         }
