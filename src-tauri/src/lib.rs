@@ -879,28 +879,44 @@ async fn start_native_capture(app: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn get_active_image_preview(
+async fn get_active_image_preview(
     state: tauri::State<'_, AppState>,
 ) -> Result<Option<ImagePreviewResponse>, String> {
-    let slot = state
-        .active_image
-        .lock()
-        .map_err(|_| "画像セッションロック失敗".to_string())?;
-    let Some(session) = slot.as_ref() else {
+    let snap = {
+        let slot = state
+            .active_image
+            .lock()
+            .map_err(|_| "画像セッションロック失敗".to_string())?;
+        slot.as_ref().map(|session| {
+            (
+                session.image.width,
+                session.image.height,
+                session.source.clone(),
+                session.generation,
+                Zeroizing::new(session.image.pixels.as_slice().to_vec()),
+            )
+        })
+    };
+    let Some((width, height, source, generation, pixels)) = snap else {
         return Ok(None);
     };
-    let clean_png = Zeroizing::new(session.image.encode_clean_png()?);
-    let b64 = Zeroizing::new(encode_base64(&clean_png));
-    let mut data_url = Zeroizing::new(String::with_capacity(22 + b64.len()));
-    data_url.push_str("data:image/png;base64,");
-    data_url.push_str(&b64);
-    Ok(Some(ImagePreviewResponse {
-        width: session.image.width,
-        height: session.image.height,
-        source: session.source.clone(),
-        generation: session.generation,
-        png_data_url: std::mem::take(&mut *data_url),
-    }))
+    tauri::async_runtime::spawn_blocking(move || {
+        let img = RawRgbaImage::from_rgba_zeroizing(width, height, pixels)?;
+        let clean_png = Zeroizing::new(img.encode_clean_png()?);
+        let b64 = Zeroizing::new(encode_base64(&clean_png));
+        let mut data_url = Zeroizing::new(String::with_capacity(22 + b64.len()));
+        data_url.push_str("data:image/png;base64,");
+        data_url.push_str(&b64);
+        Ok(Some(ImagePreviewResponse {
+            width,
+            height,
+            source,
+            generation,
+            png_data_url: std::mem::take(&mut *data_url),
+        }))
+    })
+    .await
+    .map_err(|e| format!("画像プレビュー生成タスク実行に失敗しました: {e}"))?
 }
 
 #[tauri::command]
@@ -966,7 +982,7 @@ async fn run_local_ocr_suggestions(
 }
 
 #[tauri::command]
-fn commit_image_redaction(
+async fn commit_image_redaction(
     state: tauri::State<'_, AppState>,
     payload: CommitRedactionPayload,
 ) -> Result<(), String> {
@@ -984,28 +1000,29 @@ fn commit_image_redaction(
         .map_err(|_| "設定ロック失敗".to_string())?
         .clone();
 
-    let mut slot = state
-        .active_image
-        .lock()
-        .map_err(|_| "画像セッションロック失敗".to_string())?;
-    let Some(session) = slot.as_ref() else {
-        return Err("編集中の画像セッションがありません".to_string());
-    };
-    if session.generation != payload.expected_generation {
-        return Err(format!(
-            "対象画像の世代が更新されているため確定を拒否しました (expected={}, current={})",
-            payload.expected_generation, session.generation
-        ));
-    }
-
-    let mut target_img = if let Some(crop) = payload.crop_rect {
-        session.image.crop(crop)?
-    } else {
-        RawRgbaImage::from_rgba_zeroizing(
-            session.image.width,
-            session.image.height,
-            Zeroizing::new(session.image.pixels.as_slice().to_vec()),
-        )?
+    let mut target_img = {
+        let slot = state
+            .active_image
+            .lock()
+            .map_err(|_| "画像セッションロック失敗".to_string())?;
+        let Some(session) = slot.as_ref() else {
+            return Err("編集中の画像セッションがありません".to_string());
+        };
+        if session.generation != payload.expected_generation {
+            return Err(format!(
+                "対象画像の世代が更新されているため確定を拒否しました (expected={}, current={})",
+                payload.expected_generation, session.generation
+            ));
+        }
+        if let Some(crop) = payload.crop_rect {
+            session.image.crop(crop)?
+        } else {
+            RawRgbaImage::from_rgba_zeroizing(
+                session.image.width,
+                session.image.height,
+                Zeroizing::new(session.image.pixels.as_slice().to_vec()),
+            )?
+        }
     };
 
     let method = match payload.mode {
@@ -1024,10 +1041,25 @@ fn commit_image_redaction(
         },
     };
 
-    target_img.apply_redactions(&payload.rects, method)?;
-    write_clean_image(&target_img, &state.loop_guard)?;
-    // 処理と書き込みがすべて成功した後にのみセッションを破棄・zeroize する
-    *slot = None;
+    let expected_gen = payload.expected_generation;
+    let rects = payload.rects;
+    let loop_guard = state.loop_guard.clone();
+
+    tauri::async_runtime::spawn_blocking(move || {
+        target_img.apply_redactions(&rects, method)?;
+        write_clean_image(&target_img, &loop_guard)
+    })
+    .await
+    .map_err(|e| format!("画像編集確定タスク実行に失敗しました: {e}"))??;
+
+    // 処理と書き込みがすべて成功した後にのみ、世代が一致する場合に限りセッションを破棄・zeroize する
+    let mut slot = state
+        .active_image
+        .lock()
+        .map_err(|_| "画像セッションロック失敗".to_string())?;
+    if slot.as_ref().is_some_and(|s| s.generation == expected_gen) {
+        *slot = None;
+    }
     Ok(())
 }
 
