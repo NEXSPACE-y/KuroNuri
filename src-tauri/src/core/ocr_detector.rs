@@ -1,8 +1,9 @@
-use crate::core::detector_ai::{AdditiveSpanDetector, BuiltinAiDetector, DetectorConfig};
+use crate::core::detector_ai::{AdditiveSpanDetector, BuiltinAiDetector, DetectedSpan, DetectorConfig};
 use crate::core::image_redactor::RawRgbaImage;
 use crate::core::text_masker::{NormalizedMapping, detect_regex_spans};
 use crate::storage::encrypted_dict::EncryptedDictionary;
 use serde::Serialize;
+use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
 #[cfg(windows)]
@@ -18,7 +19,7 @@ use windows::Media::Ocr::OcrEngine;
 #[cfg(windows)]
 use windows::Storage::Streams::DataWriter;
 
-/// ローカルOCRによる赤枠マスク候補（提案専用：自動確定は禁止し、必ず人間が確認・適用する）
+/// ローカルOCRによる候補枠（提案専用：自動確定は禁止し、必ず人間が確認・適用する）
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct OcrSuggestion {
     pub x: u32,
@@ -26,6 +27,8 @@ pub struct OcrSuggestion {
     pub width: u32,
     pub height: u32,
     pub category: String,
+    /// 候補層（1: 高確度機密 / 2: 番号・金額系 / 3: 表セル文脈・日付系）
+    pub tier: u8,
 }
 
 #[derive(Clone, Debug)]
@@ -109,21 +112,42 @@ fn join_ocr_words(
 
 fn deduplicate_suggestions(mut list: Vec<OcrSuggestion>) -> Vec<OcrSuggestion> {
     list.sort_by(|a, b| {
-        a.y.cmp(&b.y)
+        a.tier
+            .cmp(&b.tier)
+            .then_with(|| a.y.cmp(&b.y))
             .then_with(|| a.x.cmp(&b.x))
-            .then_with(|| b.width.cmp(&a.width))
-            .then_with(|| b.height.cmp(&a.height))
+            .then_with(|| {
+                let area_a = u64::from(a.width).saturating_mul(u64::from(a.height));
+                let area_b = u64::from(b.width).saturating_mul(u64::from(b.height));
+                area_b.cmp(&area_a)
+            })
     });
     let mut out: Vec<OcrSuggestion> = Vec::with_capacity(list.len());
     for item in list {
+        let ix0 = item.x;
+        let iy0 = item.y;
         let ix1 = item.x.saturating_add(item.width);
         let iy1 = item.y.saturating_add(item.height);
-        let contained = out.iter().any(|existing| {
+        let item_area = u64::from(item.width).saturating_mul(u64::from(item.height));
+        let covered = out.iter().any(|existing| {
+            let ex0 = existing.x;
+            let ey0 = existing.y;
             let ex1 = existing.x.saturating_add(existing.width);
             let ey1 = existing.y.saturating_add(existing.height);
-            item.x >= existing.x && item.y >= existing.y && ix1 <= ex1 && iy1 <= ey1
+            if ix0 >= ex0 && iy0 >= ey0 && ix1 <= ex1 && iy1 <= ey1 {
+                return true;
+            }
+            let ox0 = ix0.max(ex0);
+            let oy0 = iy0.max(ey0);
+            let ox1 = ix1.min(ex1);
+            let oy1 = iy1.min(ey1);
+            if ox1 <= ox0 || oy1 <= oy0 {
+                return false;
+            }
+            let inter_area = u64::from(ox1 - ox0).saturating_mul(u64::from(oy1 - oy0));
+            item_area > 0 && inter_area.saturating_mul(5) >= item_area.saturating_mul(4)
         });
-        if !contained {
+        if !covered {
             out.push(item);
         }
     }
@@ -132,7 +156,566 @@ fn deduplicate_suggestions(mut list: Vec<OcrSuggestion>) -> Vec<OcrSuggestion> {
 
 const OCR_PADDING_PX: u32 = 3;
 
-/// 1行分のOCRテキストと単語座標列から、3層検知エンジンにヒットした領域のみを抽出する
+fn check_ocr_timeout(start: Instant, timeout: Duration) -> Result<(), String> {
+    if start.elapsed() > timeout {
+        Err(format!(
+            "OCR 候補抽出処理がタイムアウト上限({}ms)を超過したためフェイルクローズしました",
+            timeout.as_millis()
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+fn prev_char_before(text: &str, byte_pos: usize) -> Option<char> {
+    text[..byte_pos].chars().next_back()
+}
+
+fn next_char_after(text: &str, byte_pos: usize) -> Option<char> {
+    text[byte_pos..].chars().next()
+}
+
+fn count_ascii_digits(bytes: &[u8], start: usize) -> usize {
+    let mut i = start;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    i - start
+}
+
+fn parse_ascii_u32(slice: &str) -> Option<u32> {
+    if slice.is_empty() || !slice.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    slice.parse::<u32>().ok()
+}
+
+fn is_date_separator_or_alnum(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || matches!(ch, '/' | '-' | '.')
+}
+
+/// 第3層日付候補および第2層誤分断除外用の線形日付検出 (`O(n)`)
+fn detect_date_spans(
+    normalized_text: &str,
+    start_time: Instant,
+    timeout: Duration,
+) -> Result<Vec<(usize, usize)>, String> {
+    let mut spans = Vec::new();
+    let bytes = normalized_text.as_bytes();
+    let len = bytes.len();
+    let mut pos = 0usize;
+    let mut steps = 0usize;
+
+    while pos < len {
+        steps += 1;
+        if steps & 1023 == 0 {
+            check_ocr_timeout(start_time, timeout)?;
+        }
+        let Some(ch) = next_char_after(normalized_text, pos) else {
+            break;
+        };
+        if !ch.is_ascii_digit() {
+            pos += ch.len_utf8();
+            continue;
+        }
+
+        let prev_ch = prev_char_before(normalized_text, pos);
+        let d_len = count_ascii_digits(bytes, pos);
+
+        // 1) YYYY/MM/DD, YYYY-MM-DD, YYYY.MM.DD
+        if d_len == 4 && !prev_ch.is_some_and(is_date_separator_or_alnum) {
+            if let Some(year) = parse_ascii_u32(&normalized_text[pos..pos + 4]) {
+                if (1900..=2199).contains(&year) && pos + 4 < len {
+                    let sep = bytes[pos + 4];
+                    if matches!(sep, b'/' | b'-' | b'.') {
+                        let m_start = pos + 5;
+                        let m_len = count_ascii_digits(bytes, m_start);
+                        if (1..=2).contains(&m_len) && m_start + m_len < len {
+                            if bytes[m_start + m_len] == sep {
+                                let d_start = m_start + m_len + 1;
+                                let day_len = count_ascii_digits(bytes, d_start);
+                                if (1..=2).contains(&day_len) {
+                                    let end = d_start + day_len;
+                                    let month = parse_ascii_u32(&normalized_text[m_start..m_start + m_len]);
+                                    let day = parse_ascii_u32(&normalized_text[d_start..end]);
+                                    if month.is_some_and(|m| (1..=12).contains(&m))
+                                        && day.is_some_and(|d| (1..=31).contains(&d))
+                                        && !next_char_after(normalized_text, end)
+                                            .is_some_and(is_date_separator_or_alnum)
+                                    {
+                                        spans.push((pos, end));
+                                        pos = end;
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2) YYYY年M月D日
+        if d_len == 4 && !prev_ch.is_some_and(|c| c.is_ascii_digit()) {
+            if let Some(year) = parse_ascii_u32(&normalized_text[pos..pos + 4]) {
+                if (1900..=2199).contains(&year) && normalized_text[pos + 4..].starts_with('年') {
+                    let m_start = pos + 4 + '年'.len_utf8();
+                    let m_len = count_ascii_digits(bytes, m_start);
+                    if (1..=2).contains(&m_len)
+                        && normalized_text[m_start + m_len..].starts_with('月')
+                    {
+                        let d_start = m_start + m_len + '月'.len_utf8();
+                        let day_len = count_ascii_digits(bytes, d_start);
+                        if (1..=2).contains(&day_len)
+                            && normalized_text[d_start + day_len..].starts_with('日')
+                        {
+                            let end = d_start + day_len + '日'.len_utf8();
+                            let month = parse_ascii_u32(&normalized_text[m_start..m_start + m_len]);
+                            let day = parse_ascii_u32(&normalized_text[d_start..d_start + day_len]);
+                            if month.is_some_and(|m| (1..=12).contains(&m))
+                                && day.is_some_and(|d| (1..=31).contains(&d))
+                                && !next_char_after(normalized_text, end)
+                                    .is_some_and(|c| c.is_ascii_digit())
+                            {
+                                spans.push((pos, end));
+                                pos = end;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3) M月D日
+        if (1..=2).contains(&d_len) && !prev_ch.is_some_and(|c| c.is_ascii_digit() || c == '年') {
+            if normalized_text[pos + d_len..].starts_with('月') {
+                let d_start = pos + d_len + '月'.len_utf8();
+                let day_len = count_ascii_digits(bytes, d_start);
+                if (1..=2).contains(&day_len)
+                    && normalized_text[d_start + day_len..].starts_with('日')
+                {
+                    let end = d_start + day_len + '日'.len_utf8();
+                    let month = parse_ascii_u32(&normalized_text[pos..pos + d_len]);
+                    let day = parse_ascii_u32(&normalized_text[d_start..d_start + day_len]);
+                    if month.is_some_and(|m| (1..=12).contains(&m))
+                        && day.is_some_and(|d| (1..=31).contains(&d))
+                    {
+                        spans.push((pos, end));
+                        pos = end;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        // 4) M/D または MM/DD
+        if (1..=2).contains(&d_len)
+            && !prev_ch.is_some_and(|c| is_date_separator_or_alnum(c) || c == ':')
+        {
+            if pos + d_len < len && bytes[pos + d_len] == b'/' {
+                let d_start = pos + d_len + 1;
+                let day_len = count_ascii_digits(bytes, d_start);
+                if (1..=2).contains(&day_len) {
+                    let end = d_start + day_len;
+                    let month = parse_ascii_u32(&normalized_text[pos..pos + d_len]);
+                    let day = parse_ascii_u32(&normalized_text[d_start..end]);
+                    if month.is_some_and(|m| (1..=12).contains(&m))
+                        && day.is_some_and(|d| (1..=31).contains(&d))
+                        && !next_char_after(normalized_text, end)
+                            .is_some_and(|c| is_date_separator_or_alnum(c) || c == ':')
+                    {
+                        spans.push((pos, end));
+                        pos = end;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        pos += d_len.max(1);
+    }
+
+    Ok(spans)
+}
+
+/// 第2層誤検出除外用の線形時刻検出 (`HH:MM` / `HH:MM:SS`)
+fn detect_time_spans(normalized_text: &str) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let bytes = normalized_text.as_bytes();
+    let len = bytes.len();
+    let mut pos = 0usize;
+
+    while pos < len {
+        let Some(ch) = next_char_after(normalized_text, pos) else {
+            break;
+        };
+        if !ch.is_ascii_digit() {
+            pos += ch.len_utf8();
+            continue;
+        }
+
+        let prev_ch = prev_char_before(normalized_text, pos);
+        let h_len = count_ascii_digits(bytes, pos);
+        if (1..=2).contains(&h_len)
+            && !prev_ch.is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '.' | '/'))
+        {
+            if pos + h_len < len && bytes[pos + h_len] == b':' {
+                let m_start = pos + h_len + 1;
+                let m_len = count_ascii_digits(bytes, m_start);
+                if m_len == 2 {
+                    let mut end = m_start + 2;
+                    let hour_ok = parse_ascii_u32(&normalized_text[pos..pos + h_len])
+                        .is_some_and(|h| h <= 23);
+                    let min_ok = parse_ascii_u32(&normalized_text[m_start..end])
+                        .is_some_and(|m| m <= 59);
+                    if hour_ok && min_ok {
+                        if end + 3 <= len
+                            && bytes[end] == b':'
+                            && count_ascii_digits(bytes, end + 1) == 2
+                        {
+                            let s_ok = parse_ascii_u32(&normalized_text[end + 1..end + 3])
+                                .is_some_and(|s| s <= 59);
+                            if s_ok {
+                                end += 3;
+                            }
+                        }
+                        if !next_char_after(normalized_text, end)
+                            .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '.'))
+                        {
+                            spans.push((pos, end));
+                            pos = end;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        pos += h_len.max(1);
+    }
+
+    spans
+}
+
+fn find_containing_range_end(pos: usize, ranges: &[(usize, usize)]) -> Option<usize> {
+    ranges
+        .iter()
+        .filter(|&&(rs, re)| pos >= rs && pos < re)
+        .map(|&(_, re)| re)
+        .max()
+}
+
+fn overlaps_any_range(start: usize, end: usize, ranges: &[(usize, usize)]) -> bool {
+    ranges.iter().any(|&(rs, re)| start < re && end > rs)
+}
+
+fn is_sign_char(ch: char) -> bool {
+    matches!(ch, '-' | '+' | '△' | '▲')
+}
+
+fn is_currency_prefix_char(ch: char) -> bool {
+    matches!(ch, '¥' | '￥' | '$' | '€' | '£')
+}
+
+/// 数値本体（カンマ区切りまたは通常桁列＋任意小数部）を消費し、(終端バイト位置, カンマを含むか) を返す
+fn consume_numeric_body(text: &str, start: usize) -> Option<(usize, bool)> {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    if start >= len || !bytes[start].is_ascii_digit() {
+        return None;
+    }
+
+    let first_digits = count_ascii_digits(bytes, start);
+    let mut end = start + first_digits;
+    let mut has_comma = false;
+
+    if first_digits <= 3 {
+        let mut cursor = end;
+        let mut comma_valid = true;
+        while cursor + 4 <= len && bytes[cursor] == b',' {
+            if count_ascii_digits(bytes, cursor + 1) == 3 {
+                let after = cursor + 4;
+                if after < len && bytes[after].is_ascii_digit() {
+                    comma_valid = false;
+                    break;
+                }
+                has_comma = true;
+                cursor = after;
+            } else {
+                comma_valid = false;
+                break;
+            }
+        }
+        if comma_valid && has_comma {
+            end = cursor;
+        }
+    }
+
+    if end < len && bytes[end] == b'.' {
+        let frac_len = count_ascii_digits(bytes, end + 1);
+        if (1..=4).contains(&frac_len) {
+            let after_frac = end + 1 + frac_len;
+            if !next_char_after(text, after_frac).is_some_and(|c| c == '.') {
+                end = after_frac;
+            }
+        }
+    }
+
+    Some((end, has_comma))
+}
+
+fn consume_currency_unit_suffix(text: &str, pos: usize) -> Option<usize> {
+    for unit in ["万円", "千円", "億円", "円"] {
+        if text[pos..].starts_with(unit) {
+            let end = pos + unit.len();
+            if !next_char_after(text, end).is_some_and(|c| c.is_ascii_alphanumeric()) {
+                return Some(end);
+            }
+        }
+    }
+    None
+}
+
+fn try_currency_prefix_amount(text: &str, pos: usize) -> Option<usize> {
+    let prev_ch = prev_char_before(text, pos);
+    if prev_ch.is_some_and(|c| c.is_ascii_alphanumeric() || is_sign_char(c)) {
+        return None;
+    }
+    let mut cur = pos;
+    let first = next_char_after(text, cur)?;
+    if is_sign_char(first) {
+        cur += first.len_utf8();
+    }
+    let curr_ch = next_char_after(text, cur)?;
+    if !is_currency_prefix_char(curr_ch) {
+        return None;
+    }
+    cur += curr_ch.len_utf8();
+    if cur < text.len() && text.as_bytes()[cur] == b' ' {
+        cur += 1;
+    }
+    if let Some(after_curr) = next_char_after(text, cur) {
+        if is_sign_char(after_curr) {
+            cur += after_curr.len_utf8();
+        }
+    }
+    let (num_end, _) = consume_numeric_body(text, cur)?;
+    if next_char_after(text, num_end).is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, ',' | '.')) {
+        return None;
+    }
+    if let Some(unit_end) = consume_currency_unit_suffix(text, num_end) {
+        return Some(unit_end);
+    }
+    Some(num_end)
+}
+
+fn try_currency_unit_amount(text: &str, pos: usize) -> Option<usize> {
+    let prev_ch = prev_char_before(text, pos);
+    if prev_ch.is_some_and(|c| c.is_ascii_alphanumeric() || is_sign_char(c) || matches!(c, ',' | '.')) {
+        return None;
+    }
+    let mut cur = pos;
+    let first = next_char_after(text, cur)?;
+    if is_sign_char(first) {
+        cur += first.len_utf8();
+    }
+    let (num_end, _) = consume_numeric_body(text, cur)?;
+    consume_currency_unit_suffix(text, num_end)
+}
+
+fn try_comma_number(text: &str, pos: usize) -> Option<usize> {
+    let prev_ch = prev_char_before(text, pos);
+    if prev_ch.is_some_and(|c| c.is_ascii_alphanumeric() || is_sign_char(c) || matches!(c, ',' | '.')) {
+        return None;
+    }
+    let mut cur = pos;
+    let first = next_char_after(text, cur)?;
+    if is_sign_char(first) {
+        cur += first.len_utf8();
+    }
+    let (num_end, has_comma) = consume_numeric_body(text, cur)?;
+    if !has_comma {
+        return None;
+    }
+    if next_char_after(text, num_end).is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, ',' | '.')) {
+        return None;
+    }
+    Some(num_end)
+}
+
+fn try_hyphen_number(text: &str, pos: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    if !bytes[pos].is_ascii_digit() {
+        return None;
+    }
+    if prev_char_before(text, pos)
+        .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | ':' | '/'))
+    {
+        return None;
+    }
+    let first_len = count_ascii_digits(bytes, pos);
+    if !(1..=8).contains(&first_len) {
+        return None;
+    }
+    let mut cur = pos + first_len;
+    let mut groups = 1usize;
+    let mut total_digits = first_len;
+
+    while cur < bytes.len() && bytes[cur] == b'-' {
+        let g_len = count_ascii_digits(bytes, cur + 1);
+        if !(1..=8).contains(&g_len) {
+            return None;
+        }
+        groups += 1;
+        total_digits += g_len;
+        cur += 1 + g_len;
+    }
+
+    if groups < 2 || total_digits < 5 {
+        return None;
+    }
+    if next_char_after(text, cur)
+        .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | ':' | '/'))
+    {
+        return None;
+    }
+    Some(cur)
+}
+
+fn try_plain_digits(text: &str, pos: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    if !bytes[pos].is_ascii_digit() {
+        return None;
+    }
+    if prev_char_before(text, pos)
+        .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | ':' | '/'))
+    {
+        return None;
+    }
+    let d_len = count_ascii_digits(bytes, pos);
+    if d_len < 4 {
+        return None;
+    }
+    let end = pos + d_len;
+    if next_char_after(text, end)
+        .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | ':' | '/'))
+    {
+        return None;
+    }
+    Some(end)
+}
+
+/// 第2層（番号・金額系）の線形時間 `O(n)` 検出（タイムアウト時フェイルクローズ）
+fn detect_tier2_numeric_spans(
+    normalized_text: &str,
+    excluded_date_spans: &[(usize, usize)],
+    start_time: Instant,
+    timeout: Duration,
+) -> Result<Vec<DetectedSpan>, String> {
+    let time_spans = detect_time_spans(normalized_text);
+    let mut spans = Vec::new();
+    let len = normalized_text.len();
+    let mut pos = 0usize;
+    let mut steps = 0usize;
+
+    while pos < len {
+        steps += 1;
+        if steps & 1023 == 0 {
+            check_ocr_timeout(start_time, timeout)?;
+        }
+
+        if let Some(skip_end) = find_containing_range_end(pos, excluded_date_spans)
+            .into_iter()
+            .chain(find_containing_range_end(pos, &time_spans))
+            .max()
+        {
+            if skip_end > pos {
+                pos = skip_end;
+                continue;
+            }
+        }
+
+        let candidate = try_currency_prefix_amount(normalized_text, pos)
+            .map(|end| (end, "ocr_amount"))
+            .or_else(|| try_currency_unit_amount(normalized_text, pos).map(|end| (end, "ocr_amount")))
+            .or_else(|| try_comma_number(normalized_text, pos).map(|end| (end, "ocr_amount")))
+            .or_else(|| try_hyphen_number(normalized_text, pos).map(|end| (end, "ocr_number_code")))
+            .or_else(|| try_plain_digits(normalized_text, pos).map(|end| (end, "ocr_number_code")));
+
+        if let Some((end, category)) = candidate {
+            if !overlaps_any_range(pos, end, excluded_date_spans)
+                && !overlaps_any_range(pos, end, &time_spans)
+            {
+                spans.push(DetectedSpan {
+                    start: pos,
+                    end,
+                    category,
+                });
+                pos = end;
+                continue;
+            }
+        }
+
+        let step = next_char_after(normalized_text, pos).map_or(1, char::len_utf8);
+        pos += step;
+    }
+
+    Ok(spans)
+}
+
+fn span_to_suggestion(
+    line_text: &str,
+    mapping: &NormalizedMapping,
+    words: &[WordBox],
+    start: usize,
+    end: usize,
+    category: &str,
+    tier: u8,
+    image_width: u32,
+    image_height: u32,
+) -> Option<OcrSuggestion> {
+    let (orig_start, orig_end) = mapping.to_original_span(line_text, start, end)?;
+    let mut min_x = u32::MAX;
+    let mut min_y = u32::MAX;
+    let mut max_x = 0u32;
+    let mut max_y = 0u32;
+    let mut hit = false;
+
+    for w in words {
+        if w.byte_end > orig_start && w.byte_start < orig_end {
+            hit = true;
+            min_x = min_x.min(w.x);
+            min_y = min_y.min(w.y);
+            max_x = max_x.max(w.x.saturating_add(w.width));
+            max_y = max_y.max(w.y.saturating_add(w.height));
+        }
+    }
+
+    if !hit || max_x <= min_x || max_y <= min_y {
+        return None;
+    }
+
+    let pad_x0 = min_x.saturating_sub(OCR_PADDING_PX);
+    let pad_y0 = min_y.saturating_sub(OCR_PADDING_PX);
+    let pad_x1 = max_x.saturating_add(OCR_PADDING_PX).min(image_width.max(1));
+    let pad_y1 = max_y.saturating_add(OCR_PADDING_PX).min(image_height.max(1));
+    let w = pad_x1.saturating_sub(pad_x0);
+    let h = pad_y1.saturating_sub(pad_y0);
+    if w == 0 || h == 0 {
+        return None;
+    }
+
+    Some(OcrSuggestion {
+        x: pad_x0,
+        y: pad_y0,
+        width: w,
+        height: h,
+        category: category.to_string(),
+        tier,
+    })
+}
+
+/// 1行分のOCRテキストと単語座標列から、第1層（高確度機密）および第2層（番号・金額系）の候補を抽出する
 fn match_line_words_to_suggestions(
     line_text: &str,
     words: &[WordBox],
@@ -145,6 +728,8 @@ fn match_line_words_to_suggestions(
         return Ok(Vec::new());
     }
 
+    let start_time = Instant::now();
+    let timeout = Duration::from_millis(detector_cfg.timeout_ms);
     let mapping = NormalizedMapping::build_limited(line_text, detector_cfg.max_input_bytes)
         .map_err(|e| format!("OCR 入力前処理フェイルクローズ: {e}"))?;
     let norm = mapping.normalized.as_str();
@@ -152,14 +737,14 @@ fn match_line_words_to_suggestions(
 
     let regex_spans = detect_regex_spans(norm);
     let dict_spans = dict
-        .find_matches_checked(
-            norm,
-            std::time::Duration::from_millis(detector_cfg.timeout_ms),
-        )
+        .find_matches_checked(norm, timeout)
         .map_err(|e| format!("OCR 辞書検索フェイルクローズ: {e}"))?;
     let ai_spans = ai
         .detect_spans(norm, detector_cfg)
         .map_err(|e| format!("OCR 判定AIフェイルクローズ: {e}"))?;
+
+    let date_spans = detect_date_spans(norm, start_time, timeout)?;
+    let tier2_spans = detect_tier2_numeric_spans(norm, &date_spans, start_time, timeout)?;
 
     let mut suggestions = Vec::new();
     for span in regex_spans
@@ -167,43 +752,34 @@ fn match_line_words_to_suggestions(
         .chain(dict_spans.into_iter())
         .chain(ai_spans.into_iter())
     {
-        let Some((orig_start, orig_end)) = mapping.to_original_span(line_text, span.start, span.end)
-        else {
-            continue;
-        };
-
-        let mut min_x = u32::MAX;
-        let mut min_y = u32::MAX;
-        let mut max_x = 0u32;
-        let mut max_y = 0u32;
-        let mut hit = false;
-
-        for w in words {
-            if w.byte_end > orig_start && w.byte_start < orig_end {
-                hit = true;
-                min_x = min_x.min(w.x);
-                min_y = min_y.min(w.y);
-                max_x = max_x.max(w.x.saturating_add(w.width));
-                max_y = max_y.max(w.y.saturating_add(w.height));
-            }
+        if let Some(sug) = span_to_suggestion(
+            line_text,
+            &mapping,
+            words,
+            span.start,
+            span.end,
+            span.category,
+            1,
+            image_width,
+            image_height,
+        ) {
+            suggestions.push(sug);
         }
+    }
 
-        if hit && max_x > min_x && max_y > min_y {
-            let pad_x0 = min_x.saturating_sub(OCR_PADDING_PX);
-            let pad_y0 = min_y.saturating_sub(OCR_PADDING_PX);
-            let pad_x1 = max_x.saturating_add(OCR_PADDING_PX).min(image_width.max(1));
-            let pad_y1 = max_y.saturating_add(OCR_PADDING_PX).min(image_height.max(1));
-            let w = pad_x1.saturating_sub(pad_x0);
-            let h = pad_y1.saturating_sub(pad_y0);
-            if w > 0 && h > 0 {
-                suggestions.push(OcrSuggestion {
-                    x: pad_x0,
-                    y: pad_y0,
-                    width: w,
-                    height: h,
-                    category: span.category.to_string(),
-                });
-            }
+    for span in tier2_spans {
+        if let Some(sug) = span_to_suggestion(
+            line_text,
+            &mapping,
+            words,
+            span.start,
+            span.end,
+            span.category,
+            2,
+            image_width,
+            image_height,
+        ) {
+            suggestions.push(sug);
         }
     }
 
@@ -491,6 +1067,7 @@ mod tests {
         .expect("match");
         let deduped = deduplicate_suggestions(matched);
         assert_eq!(deduped.len(), 3, "deduped={deduped:?}");
+        assert!(deduped.iter().all(|s| s.tier == 1));
         // OCR_PADDING_PX (3px) が付与され境界内へクランプされること
         assert_eq!(deduped[0].x, 47);
         assert_eq!(deduped[0].width, 102);
@@ -525,7 +1102,7 @@ mod tests {
                 .expect("match");
         let deduped = deduplicate_suggestions(matched);
         assert_eq!(deduped.len(), 2, "expected phone + email only: {deduped:?}");
-        assert!(deduped.iter().all(|s| s.width > 0 && s.height > 0));
+        assert!(deduped.iter().all(|s| s.tier == 1 && s.width > 0 && s.height > 0));
     }
 
     #[cfg(windows)]
@@ -607,5 +1184,81 @@ mod tests {
             "山田太郎 missed: line={:?}, sug={sug_name:?}",
             line_name.as_str()
         );
+    }
+
+    #[test]
+    fn r20_tier2_detects_bank_account_amounts_and_codes_with_tier1_priority() {
+        let dict = EncryptedDictionary::new();
+        let cfg = DetectorConfig::default();
+
+        // 1) 口座番号(7桁)・全角数字・4桁数字・カンマ残高・通貨金額・ハイフン番号が tier == 2 で抽出されること
+        let words_fin = vec![
+            (Zeroizing::new("1234567".to_string()), 10, 10, 70, 20),
+            (Zeroizing::new("１２３４５６７".to_string()), 100, 10, 70, 20),
+            (Zeroizing::new("2026".to_string()), 190, 10, 40, 20),
+            (Zeroizing::new("123,456".to_string()), 250, 10, 70, 20),
+            (Zeroizing::new("¥500".to_string()), 340, 10, 40, 20),
+            (Zeroizing::new("12,000円".to_string()), 400, 10, 70, 20),
+            (Zeroizing::new("123-4567".to_string()), 490, 10, 80, 20),
+        ];
+        let (line_fin, boxes_fin) = join_ocr_words(words_fin);
+        let matched_fin = match_line_words_to_suggestions(
+            line_fin.as_str(),
+            &boxes_fin,
+            &dict,
+            &cfg,
+            700,
+            100,
+        )
+        .expect("tier2 fin match");
+        let deduped_fin = deduplicate_suggestions(matched_fin);
+        assert_eq!(deduped_fin.len(), 7, "deduped_fin={deduped_fin:?}");
+        assert!(deduped_fin.iter().all(|s| s.tier == 2));
+        assert_eq!(deduped_fin[0].category, "ocr_number_code");
+        assert_eq!(deduped_fin[3].category, "ocr_amount");
+        assert_eq!(deduped_fin[4].category, "ocr_amount");
+        assert_eq!(deduped_fin[5].category, "ocr_amount");
+        assert_eq!(deduped_fin[6].category, "ocr_number_code");
+
+        // 2) 第1層対象(電話・メール・マイナンバー)は tier == 1 のみ残り、tier == 2 の重複枠が出ないこと
+        let words_t1 = vec![
+            (Zeroizing::new("090-1234-5678".to_string()), 10, 40, 120, 20),
+            (Zeroizing::new("user2026@example.com".to_string()), 150, 40, 180, 20),
+            (Zeroizing::new("123456789012".to_string()), 350, 40, 110, 20),
+        ];
+        let (line_t1, boxes_t1) = join_ocr_words(words_t1);
+        let matched_t1 = match_line_words_to_suggestions(
+            line_t1.as_str(),
+            &boxes_t1,
+            &dict,
+            &cfg,
+            700,
+            100,
+        )
+        .expect("tier1 priority match");
+        let deduped_t1 = deduplicate_suggestions(matched_t1);
+        assert_eq!(deduped_t1.len(), 3, "deduped_t1={deduped_t1:?}");
+        assert!(deduped_t1.iter().all(|s| s.tier == 1), "deduped_t1={deduped_t1:?}");
+
+        // 3) 時刻および日付は第2層へ誤検出・誤分断されないこと
+        let words_dt = vec![
+            (Zeroizing::new("10:11".to_string()), 10, 70, 50, 20),
+            (Zeroizing::new("23:59:59".to_string()), 80, 70, 70, 20),
+            (Zeroizing::new("2026/11/30".to_string()), 170, 70, 90, 20),
+            (Zeroizing::new("2026-11-30".to_string()), 280, 70, 90, 20),
+            (Zeroizing::new("2026年11月30日".to_string()), 390, 70, 120, 20),
+        ];
+        let (line_dt, boxes_dt) = join_ocr_words(words_dt);
+        let matched_dt = match_line_words_to_suggestions(
+            line_dt.as_str(),
+            &boxes_dt,
+            &dict,
+            &cfg,
+            700,
+            120,
+        )
+        .expect("date/time exclusion match");
+        let deduped_dt = deduplicate_suggestions(matched_dt);
+        assert!(deduped_dt.is_empty(), "expected empty tier2 for date/time: {deduped_dt:?}");
     }
 }
