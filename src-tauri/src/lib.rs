@@ -422,6 +422,7 @@ fn cleanup_on_exit(app_handle: &AppHandle) {
         *img = None;
     }
     st.loop_guard.clear_pending_if_still_active();
+    st.loop_guard.stop_auto_clear_worker();
     let act = {
         st.activation_handle
             .lock()

@@ -66,21 +66,7 @@ impl Default for ClipboardLoopGuard {
 
 impl Drop for ClipboardLoopGuard {
     fn drop(&mut self) {
-        {
-            let mut st = self
-                .auto_clear
-                .state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            st.shutdown = true;
-            st.pending = None;
-        }
-        self.auto_clear.cv.notify_all();
-        if let Ok(mut slot) = self.auto_clear_worker.lock() {
-            if let Some(jh) = slot.take() {
-                let _ = jh.join();
-            }
-        }
+        self.stop_auto_clear_worker();
     }
 }
 
@@ -96,6 +82,26 @@ impl ClipboardLoopGuard {
                 cv: Condvar::new(),
             }),
             auto_clear_worker: Mutex::new(None),
+        }
+    }
+
+    pub fn stop_auto_clear_worker(&self) {
+        {
+            let mut st = self
+                .auto_clear
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            st.shutdown = true;
+            st.pending = None;
+        }
+        self.auto_clear.cv.notify_all();
+        if let Ok(mut slot) = self.auto_clear_worker.lock() {
+            if let Some(jh) = slot.take() {
+                if jh.thread().id() != std::thread::current().id() {
+                    let _ = jh.join();
+                }
+            }
         }
     }
 
@@ -152,6 +158,9 @@ impl ClipboardLoopGuard {
                 .state
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
+            if st.shutdown {
+                return;
+            }
             st.generation = st.generation.saturating_add(1);
             let generation = st.generation;
             st.pending = Some(PendingAutoClear {
@@ -160,8 +169,8 @@ impl ClipboardLoopGuard {
                 generation,
             });
             st.last_error = None;
+            self.set_pending_auto_clear_seq(expected_seq);
         }
-        self.set_pending_auto_clear_seq(expected_seq);
         self.auto_clear.cv.notify_all();
 
         #[cfg(windows)]
@@ -1054,5 +1063,30 @@ mod tests {
 
         assert!(decode_clipboard_image_bytes(Some(corrupt_png), None).is_err());
         assert!(decode_clipboard_image_bytes(None, None).is_err());
+    }
+
+    #[test]
+    fn r17_28_drop_on_worker_thread_does_not_deadlock() {
+        let guard = Arc::new(ClipboardLoopGuard::new());
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+
+        let guard_in_worker = Arc::clone(&guard);
+        let jh = std::thread::spawn(move || {
+            let _ = started_rx.recv();
+            drop(guard_in_worker);
+            let _ = done_tx.send(());
+        });
+
+        {
+            let mut slot = guard.auto_clear_worker.lock().expect("worker lock");
+            *slot = Some(jh);
+        }
+        drop(guard);
+        started_tx.send(()).expect("start worker drop");
+
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("ClipboardLoopGuard::drop on worker thread must not deadlock");
     }
 }
