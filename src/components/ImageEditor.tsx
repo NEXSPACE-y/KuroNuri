@@ -166,8 +166,12 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
     const ox = cropRect ? cropRect.x : 0;
     const oy = cropRect ? cropRect.y : 0;
 
-    canvas.width = viewW;
-    canvas.height = viewH;
+    if (canvas.width !== viewW) {
+      canvas.width = viewW;
+    }
+    if (canvas.height !== viewH) {
+      canvas.height = viewH;
+    }
     ctx.clearRect(0, 0, viewW, viewH);
     ctx.drawImage(img, ox, oy, viewW, viewH, 0, 0, viewW, viewH);
 
@@ -278,6 +282,7 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
 
   const handleMouseDown = (e: React.MouseEvent<HTMLCanvasElement>) => {
     if (!preview || busy || e.button !== 0) return;
+    e.preventDefault();
     focusCanvas();
     const pt = toCanvasCoordsFromClient(e.clientX, e.clientY);
     dragStartClientRef.current = { x: e.clientX, y: e.clientY };
@@ -343,11 +348,19 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
     if (!isDragging) return;
     const onWindowMouseMove = (e: MouseEvent) => handleMouseMoveRef.current(e);
     const onWindowMouseUp = () => handleMouseUpRef.current();
+    const onWindowBlur = () => {
+      dragStartClientRef.current = null;
+      dragCurrentClientRef.current = null;
+      setDragStart(null);
+      setDragCurrent(null);
+    };
     window.addEventListener("mousemove", onWindowMouseMove);
     window.addEventListener("mouseup", onWindowMouseUp);
+    window.addEventListener("blur", onWindowBlur);
     return () => {
       window.removeEventListener("mousemove", onWindowMouseMove);
       window.removeEventListener("mouseup", onWindowMouseUp);
+      window.removeEventListener("blur", onWindowBlur);
     };
   }, [isDragging]);
 
@@ -359,13 +372,20 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
   const handleDiscard = useCallback(async () => {
     if (!preview || busy) return;
     const targetGen = preview.generation;
+    setBusy(true);
     try {
       await invoke("discard_image_session", { expectedGeneration: targetGen });
       if (mountedRef.current && activeGenerationRef.current === targetGen) {
         releasePreviewImage();
       }
     } catch (e) {
-      onStatusMessage(String(e), true);
+      if (mountedRef.current) {
+        onStatusMessage(String(e), true);
+      }
+    } finally {
+      if (mountedRef.current) {
+        setBusy(false);
+      }
     }
   }, [preview, busy, onStatusMessage, releasePreviewImage]);
 
@@ -398,9 +418,13 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
       }
       onStatusMessage(t.editorCommittedMsg);
     } catch (e) {
-      onStatusMessage(String(e), true);
+      if (mountedRef.current) {
+        onStatusMessage(String(e), true);
+      }
     } finally {
-      setBusy(false);
+      if (mountedRef.current) {
+        setBusy(false);
+      }
     }
   }, [
     preview,

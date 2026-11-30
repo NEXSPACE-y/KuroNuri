@@ -237,6 +237,7 @@ input[type="number"],
   max-width: 100%;
   height: auto;
   cursor: crosshair;
+  user-select: none;
 }
 
 .redactor-canvas:focus {
