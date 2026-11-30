@@ -735,7 +735,7 @@ fn try_extract_quoted_assignment(
         }
         let sep_len = if matches!(c, '=' | ':' | '：') {
             c.len_utf8()
-        } else if prev_sep_end == 0 && matches!(c, 'は' | 'を') {
+        } else if matches!(c, 'は' | 'を') {
             c.len_utf8()
         } else {
             continue;
@@ -835,13 +835,14 @@ fn extract_candidates_linear(
 
         // ラベル近接窓内でクォート開始なら同一行内の対応閉じクォートまで1スパン抽出 (AUD-22)
         // ※ `'「'` 等の区切り記号スキップより先に判定する必要がある
-        if let Some((anchor_end, personal, _rem, _prior_taken)) = recent_label_state {
+        if let Some((anchor_end, personal, rem, _prior_taken)) = recent_label_state {
             if label_proximity_ok(text, anchor_end, i) {
                 if let Some(close_q) = matching_close_quote(ch) {
                     let inner_start = i + ch.len_utf8();
                     if let Some(c_pos) =
                         scan_closing_quote(text, inner_start, close_q, start_time, timeout)?
                     {
+                        let close_end = c_pos + close_q.len_utf8();
                         let inner_raw = &text[inner_start..c_pos];
                         let trimmed_inner = inner_raw.trim();
                         if !trimmed_inner.is_empty()
@@ -855,9 +856,15 @@ fn extract_candidates_linear(
                                 structured_signal: 0.75,
                                 is_personal_info: personal,
                             });
+                            recent_label_state = if personal && rem > 1 {
+                                Some((close_end, true, rem - 1, true))
+                            } else {
+                                None
+                            };
+                        } else {
+                            recent_label_state = None;
                         }
-                        recent_label_state = None;
-                        i = c_pos + close_q.len_utf8();
+                        i = close_end;
                         continue;
                     }
                 }
@@ -2035,6 +2042,31 @@ mod tests {
             let sp6 = detector.detect_spans(s6, &cfg).expect("quoted personal followup");
             assert!(sp6.iter().any(|s| &s6[s.start..s.end] == "山田"), "{sp6:?}");
             assert!(sp6.iter().any(|s| &s6[s.start..s.end] == "太郎"), "{sp6:?}");
+        }
+    }
+
+    #[test]
+    fn r35_aud3_detector_ai_preceding_particle_and_spaced_quoted_followup() {
+        let detector = BuiltinAiDetector::new();
+        let cfg = DetectorConfig::default();
+
+        // [A-H3]: 先行助詞がある文でのクォート付き機密値抽出
+        let s_part = "本日はパスワードは\"My Secret Pass\"です";
+        let sp_part = detector.detect_spans(s_part, &cfg).expect("preceding particle quote");
+        assert!(
+            sp_part.iter().any(|s| &s_part[s.start..s.end] == "My Secret Pass"),
+            "Preceding particle suppressed quoted secret: {sp_part:?}"
+        );
+
+        // [A-M1]: 空白ありラベル＋クォート付き個人情報で後続トークンが漏れないこと
+        for (input, first, second) in [
+            ("氏名: \"山田\" 太郎", "山田", "太郎"),
+            ("氏名: 「山田」 太郎", "山田", "太郎"),
+            ("住所: \"東京都\" 港区", "東京都", "港区"),
+        ] {
+            let sp = detector.detect_spans(input, &cfg).expect("spaced quoted personal followup");
+            assert!(sp.iter().any(|s| &input[s.start..s.end] == first), "First missing ({input}): {sp:?}");
+            assert!(sp.iter().any(|s| &input[s.start..s.end] == second), "Followup leaked ({input}): {sp:?}");
         }
     }
 }

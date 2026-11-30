@@ -622,12 +622,20 @@ fn valid_phone(candidate: &str, full_text: &str, end: usize) -> bool {
     if followed_by_dash_digit {
         return false;
     }
-    // 括弧・国際番号なしの国内形式ではハイフンと空白/タブの混在（例: "001 090-1234"）を拒否
+    // 括弧・国際番号なしの国内形式ではハイフンと空白/タブの混在、および空白/タブ区切りの後続数字継続（例: "001 090 1234 5678"）を拒否
     if !candidate.starts_with('+') && !candidate.contains('(') {
         let has_dash = candidate.contains('-');
         let has_space_or_tab = candidate.contains(' ') || candidate.contains('\t');
         if has_dash && has_space_or_tab {
             return false;
+        }
+        if has_space_or_tab {
+            let rest = full_text[end..].trim_start_matches(|c| matches!(c, ' ' | '\t'));
+            if rest.len() < full_text[end..].len()
+                && rest.as_bytes().first().is_some_and(|b| b.is_ascii_digit())
+            {
+                return false;
+            }
         }
     }
     let digits = candidate.bytes().filter(|b| b.is_ascii_digit()).count();
@@ -728,7 +736,7 @@ pub fn detect_regex_spans_checked(
         &bank.api_secret,
         "regex_api_secret",
         false,
-        Some(512),
+        None,
         |_, _, _| true,
         &mut spans,
         start_time,
@@ -945,14 +953,34 @@ pub fn mask_text_with_detector<D: AdditiveSpanDetector>(
         .map_err(MaskError::AiFailClosed)?;
     let norm = mapping.normalized.as_str();
 
-    // 3層を独立実行し、和集合（OR）で統合する（AIに解除権限は存在しない）
-    let regex_spans = detect_regex_spans_checked(norm, detector_cfg.timeout_ms)
-        .map_err(MaskError::AiFailClosed)?;
+    // 3層を独立実行し、和集合（OR）で統合する（AIに解除権限は存在しない / 共有タイムアウト予算）
+    let start_time = std::time::Instant::now();
+    let total_timeout = std::time::Duration::from_millis(detector_cfg.timeout_ms);
+    let remaining_budget = || -> Result<std::time::Duration, MaskError> {
+        let rem = total_timeout.saturating_sub(start_time.elapsed());
+        if total_timeout.is_zero() || rem.is_zero() {
+            return Err(MaskError::AiFailClosed(DetectorError::TimeoutFailClosed {
+                elapsed_ms: start_time.elapsed().as_millis(),
+                limit_ms: detector_cfg.timeout_ms,
+            }));
+        }
+        Ok(rem)
+    };
+    let rem_regex = remaining_budget()?;
+    let regex_spans = detect_regex_spans_checked(
+        norm,
+        rem_regex.as_millis().max(1).min(u128::from(u64::MAX)) as u64,
+    )
+    .map_err(MaskError::AiFailClosed)?;
+    let rem_dict = remaining_budget()?;
     let dict_spans = dict
-        .find_matches_checked(norm, std::time::Duration::from_millis(detector_cfg.timeout_ms))
+        .find_matches_checked(norm, rem_dict)
         .map_err(MaskError::AiFailClosed)?;
+    let rem_ai = remaining_budget()?;
+    let mut rem_cfg = detector_cfg.clone();
+    rem_cfg.timeout_ms = rem_ai.as_millis().max(1).min(u128::from(u64::MAX)) as u64;
     let ai_spans = detector
-        .detect_spans(norm, detector_cfg)
+        .detect_spans(norm, &rem_cfg)
         .map_err(MaskError::AiFailClosed)?;
 
     let mut orig_spans: Vec<(usize, usize, &'static str)> = Vec::new();
@@ -1489,6 +1517,36 @@ mod tests {
                 !res.masked_text.contains("5678") && !res.masked_text.contains("1234"),
                 "Phone suffix leaked ({input}): {}",
                 res.masked_text
+            );
+        }
+    }
+
+    #[test]
+    fn r35_aud3_text_masker_long_bearer_and_spaced_phone_fixes() {
+        let dict = EncryptedDictionary::new();
+        let mut vault = UnmaskVault::new(600);
+        let cfg = DetectorConfig::default();
+
+        // [A-H1]: 境界不一致の長大 Bearer マッチを跨いで内部の sk-proj- / AKIA が読み飛ばされないこと
+        let long_bearer_inner = format!(
+            "xBearer {}/sk-proj-RealSecretKey1234567890/{}",
+            "a".repeat(20),
+            "a".repeat(600)
+        );
+        let res_b = mask_text(&long_bearer_inner, &dict, &cfg, &mut vault).expect("long bearer scan");
+        assert!(
+            !res_b.masked_text.contains("sk-proj-RealSecretKey1234567890"),
+            "Secret inside long unmatched Bearer skipped: {}",
+            res_b.masked_text
+        );
+
+        // [A-H2]: 空白区切り ID 直後の空白区切り電話番号で末尾4桁が漏れないこと
+        for input in ["001 090 1234 5678", "0012 03 1234 5678"] {
+            let res_p = mask_text(input, &dict, &cfg, &mut vault).expect("spaced id + spaced phone");
+            assert!(
+                !res_p.masked_text.contains("5678") && !res_p.masked_text.contains("1234"),
+                "Spaced phone tail leaked ({input}): {}",
+                res_p.masked_text
             );
         }
     }
