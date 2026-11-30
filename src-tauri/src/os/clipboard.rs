@@ -603,13 +603,51 @@ pub fn read_clipboard_image_if_external(
     read_clipboard_image_inner(Some(guard))
 }
 
+fn decode_clipboard_image_bytes(
+    png_bytes: Option<&[u8]>,
+    dib_bytes: Option<&[u8]>,
+) -> Result<RawRgbaImage, String> {
+    match (png_bytes, dib_bytes) {
+        (Some(png), Some(dib)) => {
+            RawRgbaImage::decode_from_encoded(png).or_else(|_| RawRgbaImage::decode_from_dib(dib))
+        }
+        (Some(png), None) => RawRgbaImage::decode_from_encoded(png),
+        (None, Some(dib)) => RawRgbaImage::decode_from_dib(dib),
+        (None, None) => Err("クリップボードに画像データがありません".to_string()),
+    }
+}
+
+#[cfg(windows)]
+unsafe fn copy_clipboard_format_bytes(fmt: u32) -> Result<Zeroizing<Vec<u8>>, String> {
+    let handle = GetClipboardData(fmt).map_err(|e| format!("GetClipboardData(画像) 失敗: {e}"))?;
+    let hmem = HGLOBAL(handle.0);
+    let size = GlobalSize(hmem);
+    if size == 0 {
+        return Err("クリップボード画像が空(0 bytes)です".to_string());
+    }
+    if size > MAX_CLIPBOARD_IMAGE_BYTES {
+        return Err(format!(
+            "クリップボード画像がサイズ上限({MAX_CLIPBOARD_IMAGE_BYTES} bytes)を超過しています: {size} bytes"
+        ));
+    }
+    let ptr = GlobalLock(hmem);
+    if ptr.is_null() {
+        return Err("クリップボード画像のロックに失敗しました".to_string());
+    }
+    let bytes = Zeroizing::new(std::slice::from_raw_parts(ptr as *const u8, size).to_vec());
+    let _ = GlobalUnlock(hmem);
+    Ok(bytes)
+}
+
+type RawClipboardImageBuffers = (Option<Zeroizing<Vec<u8>>>, Option<Zeroizing<Vec<u8>>>);
+
 fn read_clipboard_image_inner(
     guard: Option<&ClipboardLoopGuard>,
 ) -> Result<Option<RawRgbaImage>, String> {
     #[cfg(windows)]
     unsafe {
         open_clipboard_with_retry()?;
-        let raw_copy = (|| -> Result<Option<(Zeroizing<Vec<u8>>, bool)>, String> {
+        let raw_copy = (|| -> Result<Option<RawClipboardImageBuffers>, String> {
             if let Some(g) = guard {
                 let locked_seq = GetClipboardSequenceNumber();
                 if !g.should_process_update(locked_seq) {
@@ -622,40 +660,37 @@ fn read_clipboard_image_inner(
             if !has_png && !has_dib {
                 return Err("クリップボードに画像データがありません".to_string());
             }
-            let (fmt, is_png) = if has_png {
-                (png_fmt, true)
-            } else {
-                (CF_DIB_FMT, false)
-            };
-            let handle =
-                GetClipboardData(fmt).map_err(|e| format!("GetClipboardData(画像) 失敗: {e}"))?;
-            let hmem = HGLOBAL(handle.0);
-            let size = GlobalSize(hmem);
-            if size == 0 {
-                return Err("クリップボード画像が空(0 bytes)です".to_string());
+            let mut png_bytes = None;
+            let mut png_err = None;
+            if has_png {
+                match copy_clipboard_format_bytes(png_fmt) {
+                    Ok(b) => png_bytes = Some(b),
+                    Err(e) => png_err = Some(e),
+                }
             }
-            if size > MAX_CLIPBOARD_IMAGE_BYTES {
-                return Err(format!(
-                    "クリップボード画像がサイズ上限({MAX_CLIPBOARD_IMAGE_BYTES} bytes)を超過しています: {size} bytes"
-                ));
+            let mut dib_bytes = None;
+            let mut dib_err = None;
+            if has_dib {
+                match copy_clipboard_format_bytes(CF_DIB_FMT) {
+                    Ok(b) => dib_bytes = Some(b),
+                    Err(e) => dib_err = Some(e),
+                }
             }
-            let ptr = GlobalLock(hmem);
-            if ptr.is_null() {
-                return Err("クリップボード画像のロックに失敗しました".to_string());
+            if png_bytes.is_none() && dib_bytes.is_none() {
+                return Err(png_err
+                    .or(dib_err)
+                    .unwrap_or_else(|| "クリップボード画像取得に失敗しました".to_string()));
             }
-            let bytes = Zeroizing::new(std::slice::from_raw_parts(ptr as *const u8, size).to_vec());
-            let _ = GlobalUnlock(hmem);
-            Ok(Some((bytes, is_png)))
+            Ok(Some((png_bytes, dib_bytes)))
         })();
         let _ = CloseClipboard();
-        let Some((bytes, is_png)) = raw_copy? else {
+        let Some((png_bytes, dib_bytes)) = raw_copy? else {
             return Ok(None);
         };
-        let img = if is_png {
-            RawRgbaImage::decode_from_encoded(&bytes)?
-        } else {
-            RawRgbaImage::decode_from_dib(&bytes)?
-        };
+        let img = decode_clipboard_image_bytes(
+            png_bytes.as_deref().map(|v| v.as_slice()),
+            dib_bytes.as_deref().map(|v| v.as_slice()),
+        )?;
         Ok(Some(img))
     }
     #[cfg(not(windows))]
@@ -679,6 +714,7 @@ impl Drop for ThreadIdClearGuard {
 pub struct ClipboardWatchHandle {
     watch_enabled: Arc<AtomicBool>,
     stop_requested: Arc<AtomicBool>,
+    listener_active: Arc<AtomicBool>,
     #[cfg(windows)]
     thread_id: Arc<AtomicU32>,
     #[cfg(windows)]
@@ -692,6 +728,10 @@ impl ClipboardWatchHandle {
 
     pub fn is_enabled(&self) -> bool {
         self.watch_enabled.load(Ordering::SeqCst)
+    }
+
+    pub fn is_listener_active(&self) -> bool {
+        self.listener_active.load(Ordering::SeqCst)
     }
 
     pub fn stop(&self) {
@@ -778,6 +818,7 @@ where
 {
     let watch_enabled = Arc::new(AtomicBool::new(initial_enabled));
     let stop_requested = Arc::new(AtomicBool::new(false));
+    let listener_active = Arc::new(AtomicBool::new(false));
     #[cfg(windows)]
     let thread_id = Arc::new(AtomicU32::new(0));
 
@@ -792,6 +833,7 @@ where
         }
         let tid_slot = thread_id.clone();
         let stop_flag = stop_requested.clone();
+        let listener_slot = listener_active.clone();
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
         let jh = std::thread::Builder::new()
             .name("kuronuri-clip-watch".to_string())
@@ -826,7 +868,12 @@ where
                     let _ = ready_tx.send(());
                     return;
                 };
-                let _ = AddClipboardFormatListener(hwnd);
+                if AddClipboardFormatListener(hwnd).is_err() {
+                    let _ = DestroyWindow(hwnd);
+                    let _ = ready_tx.send(());
+                    return;
+                }
+                listener_slot.store(true, Ordering::SeqCst);
                 let _ = ready_tx.send(());
 
                 loop {
@@ -841,6 +888,7 @@ where
                     DispatchMessageW(&msg);
                 }
 
+                listener_slot.store(false, Ordering::SeqCst);
                 let _ = RemoveClipboardFormatListener(hwnd);
                 let _ = DestroyWindow(hwnd);
             })
@@ -854,6 +902,7 @@ where
     ClipboardWatchHandle {
         watch_enabled,
         stop_requested,
+        listener_active,
         #[cfg(windows)]
         thread_id,
         #[cfg(windows)]
@@ -984,5 +1033,26 @@ mod tests {
         guard.end_self_write(11);
         assert!(!guard.should_process_update(11));
         assert!(guard.should_process_update(12));
+    }
+
+    #[test]
+    fn r17_39_decode_clipboard_image_falls_back_from_corrupt_png_to_valid_dib() {
+        let mut dib = vec![0u8; 40 + 4];
+        dib[0..4].copy_from_slice(&40u32.to_le_bytes());
+        dib[4..8].copy_from_slice(&1i32.to_le_bytes());
+        dib[8..12].copy_from_slice(&(-1i32).to_le_bytes());
+        dib[12..14].copy_from_slice(&1u16.to_le_bytes());
+        dib[14..16].copy_from_slice(&32u16.to_le_bytes());
+        // BGRA = [15, 40, 210, 255] -> RGBA = [210, 40, 15, 255]
+        dib[40..44].copy_from_slice(&[15, 40, 210, 255]);
+
+        let corrupt_png = b"\x89PNG\r\n\x1a\nCORRUPT";
+        let img = decode_clipboard_image_bytes(Some(corrupt_png), Some(&dib))
+            .expect("must fall back from corrupt PNG to valid CF_DIB");
+        assert_eq!((img.width, img.height), (1, 1));
+        assert_eq!(&*img.pixels, &[210, 40, 15, 255]);
+
+        assert!(decode_clipboard_image_bytes(Some(corrupt_png), None).is_err());
+        assert!(decode_clipboard_image_bytes(None, None).is_err());
     }
 }
