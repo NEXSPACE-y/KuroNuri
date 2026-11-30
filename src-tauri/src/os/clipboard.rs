@@ -200,7 +200,7 @@ impl ClipboardLoopGuard {
         true
     }
 
-    fn ensure_auto_clear_worker_started(self: &Arc<Self>) {
+    fn ensure_auto_clear_worker_started(self: &Arc<Self>) -> Result<(), String> {
         #[cfg(windows)]
         {
             let mut slot = self
@@ -208,7 +208,7 @@ impl ClipboardLoopGuard {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             if self.is_shutdown() {
-                return;
+                return Err("終了処理中のためクリップボード自動消去ワーカーを起動できません".to_string());
             }
             if slot.is_none() {
                 let inner = self.auto_clear.clone();
@@ -221,26 +221,78 @@ impl ClipboardLoopGuard {
                         *slot = Some(jh);
                     }
                     Err(e) => {
+                        let msg = format!("クリップボード自動消去ワーカーの起動に失敗しました: {e}");
                         let mut st = self
                             .auto_clear
                             .state
                             .lock()
                             .unwrap_or_else(|e| e.into_inner());
-                        st.last_error = Some(format!(
-                            "クリップボード自動消去ワーカーの起動に失敗しました: {e}"
-                        ));
+                        st.last_error = Some(msg.clone());
+                        return Err(msg);
                     }
                 }
             }
+            Ok(())
         }
         #[cfg(not(windows))]
-        let _ = self;
+        {
+            let _ = self;
+            if self.is_shutdown() {
+                Err("終了処理中のためクリップボード自動消去ワーカーを起動できません".to_string())
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    /// 終了時のレースを遮断するため write_mutex 保持下で新規書込を止め、残存平文をリトライ消去してからワーカーを停止する
+    pub fn shutdown_and_clear_pending(&self) {
+        let write_lock = self.write_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let mut st = self
+                .auto_clear
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            st.shutdown = true;
+        }
+        if self.pending_auto_clear_seq.load(Ordering::SeqCst) != 0 {
+            for attempt in 0..10 {
+                match self.clear_pending_with(|target_seq| {
+                    #[cfg(windows)]
+                    {
+                        unsafe { try_clear_clipboard_seq(self, target_seq) }
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        let _ = target_seq;
+                        Ok(false)
+                    }
+                }) {
+                    Ok(_) => break,
+                    Err(_) if attempt < 9 => {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+        {
+            let mut st = self
+                .auto_clear
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            st.pending = None;
+        }
+        drop(write_lock);
+        self.stop_auto_clear_worker();
     }
 
     /// 単一の自動消去ワーカーへ新世代の消去予約を通知する（旧世代の予約は即キャンセル）
     pub fn schedule_auto_clear(self: &Arc<Self>, expected_seq: u32, secs: u64) {
         if self.register_pending_auto_clear_locked(expected_seq, secs) {
-            self.ensure_auto_clear_worker_started();
+            let _ = self.ensure_auto_clear_worker_started();
         }
     }
 
@@ -449,6 +501,9 @@ pub fn write_protected_text(
     if guard.is_shutdown() {
         return Err("終了処理中のためクリップボード書き込みを拒否しました".to_string());
     }
+    if auto_clear_secs.is_some() {
+        guard.ensure_auto_clear_worker_started()?;
+    }
     #[cfg(windows)]
     unsafe {
         let lock = guard.write_mutex.lock().unwrap_or_else(|e| e.into_inner());
@@ -512,11 +567,11 @@ pub fn write_protected_text(
                         Err("終了処理中のため保護クリップボード書き込みを中断・消去しました".to_string())
                     } else {
                         guard.end_self_write(seq);
-                        Ok(true)
+                        Ok(())
                     }
                 } else {
                     guard.end_self_write(seq);
-                    Ok(false)
+                    Ok(())
                 }
             }
             Err((Some(rollback_seq), e)) => {
@@ -529,11 +584,7 @@ pub fn write_protected_text(
             }
         };
         drop(lock);
-        let need_worker = ret?;
-        if need_worker {
-            guard.ensure_auto_clear_worker_started();
-        }
-        Ok(())
+        ret
     }
     #[cfg(not(windows))]
     {
@@ -1340,5 +1391,24 @@ mod tests {
             .expect("notifier lock")
             .is_none());
         assert!(!guard.register_pending_auto_clear_locked(56, 10));
+    }
+
+    #[test]
+    fn r37_aud3_shutdown_and_clear_pending_clears_state_and_blocks_worker() {
+        let guard = Arc::new(ClipboardLoopGuard::new());
+        assert!(guard.register_pending_auto_clear_locked(0, 10));
+        guard.shutdown_and_clear_pending();
+        assert!(guard.is_shutdown());
+        assert!(guard
+            .ensure_auto_clear_worker_started()
+            .expect_err("worker start after shutdown must fail")
+            .contains("終了処理"));
+        assert!(guard
+            .auto_clear
+            .state
+            .lock()
+            .expect("state")
+            .pending
+            .is_none());
     }
 }

@@ -13,7 +13,7 @@ use windows::Win32::{
     Graphics::Gdi::ClientToScreen,
     Security::{
         ACL, CreateWellKnownSid, GetLengthSid, GetTokenInformation,
-        InitializeSecurityDescriptor, NO_INHERITANCE, PSECURITY_DESCRIPTOR, PSID,
+        InitializeSecurityDescriptor, IsValidSid, NO_INHERITANCE, PSECURITY_DESCRIPTOR, PSID,
         SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SetSecurityDescriptorDacl, TOKEN_QUERY,
         TOKEN_USER, TokenUser, WinCreatorOwnerRightsSid, WinLocalSystemSid,
     },
@@ -384,10 +384,14 @@ impl PhysicalInputGuard {
         let mut click_has_fg = false;
         let mut click_has_hit = false;
         let mut consistent = false;
-        for _ in 0..8 {
+        for spin_iter in 0..64 {
             let seq1 = self.click_seqlock.load(Ordering::Acquire);
             if (seq1 & 1) != 0 {
-                std::hint::spin_loop();
+                if (spin_iter + 1) % 16 == 0 {
+                    std::thread::yield_now();
+                } else {
+                    std::hint::spin_loop();
+                }
                 continue;
             }
             click_xy = self.last_click_xy.load(Ordering::Relaxed);
@@ -401,6 +405,9 @@ impl PhysicalInputGuard {
             if seq1 == seq2 {
                 consistent = true;
                 break;
+            }
+            if (spin_iter + 1) % 16 == 0 {
+                std::thread::yield_now();
             }
         }
 
@@ -877,7 +884,8 @@ unsafe fn query_current_user_sid_bytes() -> Result<Vec<u8>, String> {
         let _ = CloseHandle(token);
         return Err("TokenUser サイズ取得失敗".to_string());
     }
-    let mut buf = vec![0u8; needed as usize];
+    let word_len = (needed as usize).div_ceil(std::mem::size_of::<u64>()).max(1);
+    let mut buf = vec![0u64; word_len];
     let info_res = GetTokenInformation(
         token,
         TokenUser,
@@ -888,8 +896,11 @@ unsafe fn query_current_user_sid_bytes() -> Result<Vec<u8>, String> {
     let _ = CloseHandle(token);
     info_res.map_err(|e| format!("GetTokenInformation 失敗: {e}"))?;
 
-    let token_user = &*(buf.as_ptr() as *const TOKEN_USER);
+    let token_user = std::ptr::read_unaligned(buf.as_ptr() as *const TOKEN_USER);
     let user_sid: PSID = token_user.User.Sid;
+    if user_sid.0.is_null() || !IsValidSid(user_sid).as_bool() {
+        return Err("TokenUser SID が無効です".to_string());
+    }
     let sid_len = GetLengthSid(user_sid) as usize;
     if sid_len == 0 {
         return Err("GetLengthSid が 0 を返しました".to_string());
@@ -900,40 +911,41 @@ unsafe fn query_current_user_sid_bytes() -> Result<Vec<u8>, String> {
 #[cfg(windows)]
 unsafe fn build_user_and_system_dacl(access_rights: u32) -> Result<*mut ACL, String> {
     let mut user_sid_bytes = query_current_user_sid_bytes()?;
-    let mut sys_sid_buf = [0u8; 64];
+    let mut sys_sid_buf = [0u8; 128];
     let mut sys_sid_len = sys_sid_buf.len() as u32;
-    let has_sys_sid = CreateWellKnownSid(
+    CreateWellKnownSid(
         WinLocalSystemSid,
         None,
         PSID(sys_sid_buf.as_mut_ptr() as *mut core::ffi::c_void),
         &mut sys_sid_len,
     )
-    .is_ok();
+    .map_err(|e| format!("SYSTEM SID 生成に失敗しました: {e}"))?;
 
-    let mut owner_rights_buf = [0u8; 64];
+    let mut owner_rights_buf = [0u8; 128];
     let mut owner_rights_len = owner_rights_buf.len() as u32;
-    let has_owner_rights_sid = CreateWellKnownSid(
+    CreateWellKnownSid(
         WinCreatorOwnerRightsSid,
         None,
         PSID(owner_rights_buf.as_mut_ptr() as *mut core::ffi::c_void),
         &mut owner_rights_len,
     )
-    .is_ok();
+    .map_err(|e| format!("OWNER RIGHTS SID 生成に失敗しました: {e}"))?;
 
-    let mut entries = vec![EXPLICIT_ACCESS_W {
-        grfAccessPermissions: access_rights,
-        grfAccessMode: GRANT_ACCESS,
-        grfInheritance: NO_INHERITANCE,
-        Trustee: TRUSTEE_W {
-            pMultipleTrustee: std::ptr::null_mut(),
-            MultipleTrusteeOperation: windows::Win32::Security::Authorization::NO_MULTIPLE_TRUSTEE,
-            TrusteeForm: TRUSTEE_IS_SID,
-            TrusteeType: TRUSTEE_IS_USER,
-            ptstrName: windows::core::PWSTR(user_sid_bytes.as_mut_ptr() as *mut u16),
+    let entries = vec![
+        EXPLICIT_ACCESS_W {
+            grfAccessPermissions: access_rights,
+            grfAccessMode: GRANT_ACCESS,
+            grfInheritance: NO_INHERITANCE,
+            Trustee: TRUSTEE_W {
+                pMultipleTrustee: std::ptr::null_mut(),
+                MultipleTrusteeOperation:
+                    windows::Win32::Security::Authorization::NO_MULTIPLE_TRUSTEE,
+                TrusteeForm: TRUSTEE_IS_SID,
+                TrusteeType: TRUSTEE_IS_USER,
+                ptstrName: windows::core::PWSTR(user_sid_bytes.as_mut_ptr() as *mut u16),
+            },
         },
-    }];
-    if has_sys_sid {
-        entries.push(EXPLICIT_ACCESS_W {
+        EXPLICIT_ACCESS_W {
             grfAccessPermissions: access_rights,
             grfAccessMode: GRANT_ACCESS,
             grfInheritance: NO_INHERITANCE,
@@ -945,11 +957,9 @@ unsafe fn build_user_and_system_dacl(access_rights: u32) -> Result<*mut ACL, Str
                 TrusteeType: TRUSTEE_IS_USER,
                 ptstrName: windows::core::PWSTR(sys_sid_buf.as_mut_ptr() as *mut u16),
             },
-        });
-    }
-    // OWNER RIGHTS (S-1-3-4) を明示制限して所有者の暗黙 WRITE_DAC / WRITE_OWNER バイパスを遮断
-    if has_owner_rights_sid {
-        entries.push(EXPLICIT_ACCESS_W {
+        },
+        // OWNER RIGHTS (S-1-3-4) を明示制限して所有者の暗黙 WRITE_DAC / WRITE_OWNER バイパスを遮断
+        EXPLICIT_ACCESS_W {
             grfAccessPermissions: access_rights,
             grfAccessMode: GRANT_ACCESS,
             grfInheritance: NO_INHERITANCE,
@@ -961,8 +971,8 @@ unsafe fn build_user_and_system_dacl(access_rights: u32) -> Result<*mut ACL, Str
                 TrusteeType: TRUSTEE_IS_USER,
                 ptstrName: windows::core::PWSTR(owner_rights_buf.as_mut_ptr() as *mut u16),
             },
-        });
-    }
+        },
+    ];
     let _ = SET_ACCESS;
 
     let mut new_dacl: *mut ACL = std::ptr::null_mut();
@@ -1360,7 +1370,7 @@ impl SingleInstanceGuard {
                         }
                         unsafe {
                             let class_pcwstr = PCWSTR(activation_window_class_wide().as_ptr());
-                            for act_try in 0..4 {
+                            for act_try in 0..20 {
                                 if let Ok(existing_host) = FindWindowExW(
                                     HWND_MESSAGE,
                                     HWND::default(),
@@ -1377,8 +1387,8 @@ impl SingleInstanceGuard {
                                         break;
                                     }
                                 }
-                                if act_try < 3 {
-                                    std::thread::sleep(std::time::Duration::from_millis(50));
+                                if act_try < 19 {
+                                    std::thread::sleep(std::time::Duration::from_millis(100));
                                 }
                             }
                         }
@@ -1812,5 +1822,36 @@ mod tests {
                 .expect_err("fg_hwnd mismatch without hit_hwnd must still fail");
             assert!(err.contains("一致しない"), "err={err}");
         }
+    }
+
+    #[test]
+    fn r37_aud3_dacl_aligned_sid_and_seqlock_resilience() {
+        #[cfg(windows)]
+        unsafe {
+            let sid = query_current_user_sid_bytes().expect("aligned TokenUser SID query");
+            assert!(!sid.is_empty());
+            assert!(IsValidSid(PSID(sid.as_ptr() as *mut core::ffi::c_void)).as_bool());
+
+            let acl = build_user_and_system_dacl(PROTECTED_PROCESS_DACL_RIGHTS)
+                .expect("DACL build with USER + SYSTEM + OWNER RIGHTS");
+            assert!(!acl.is_null());
+            let _ = windows::Win32::Foundation::LocalFree(
+                windows::Win32::Foundation::HLOCAL(acl as *mut core::ffi::c_void),
+            );
+        }
+
+        // Seqlock スピン上限緩和（64回）下での連続記録・消費検証
+        let guard = PhysicalInputGuard::new();
+        guard.set_hooks_active(true);
+        assert_eq!(
+            guard.record_mouse_event_with_targets(MOUSE_MSG_LBUTTONUP, 0, 50, 50, Some(10), None),
+            InputValidation::PhysicalAllowed
+        );
+        assert!(guard.consume_physical_confirmation(800, true).is_ok());
+        assert_eq!(
+            guard.record_mouse_event_with_targets(MOUSE_MSG_LBUTTONUP, 0, 60, 60, Some(10), Some(10)),
+            InputValidation::PhysicalAllowed
+        );
+        assert!(guard.consume_physical_confirmation(800, true).is_ok());
     }
 }

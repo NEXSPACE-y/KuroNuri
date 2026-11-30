@@ -13,7 +13,10 @@ fn main() {
         Ok(guard) => guard,
         Err(kuronuri_lib::os::hardening::SingleInstanceError::AlreadyRunning) => return,
         Err(kuronuri_lib::os::hardening::SingleInstanceError::OsError(err)) => {
-            eprintln!("単一インスタンス保護の初期化に失敗しました: {err}");
+            kuronuri_lib::attach_parent_console_if_needed();
+            let msg = format!("単一インスタンス保護の初期化に失敗しました: {err}");
+            eprintln!("{msg}");
+            kuronuri_lib::show_fatal_error_dialog("KuroNuri 起動エラー", &msg);
             std::process::exit(1);
         }
     };

@@ -222,20 +222,28 @@ fn register_app_hotkeys(app_handle: &AppHandle, cfg: &AppConfig) -> HotkeyHandle
                         match res {
                             Ok(Ok(())) => {}
                             Ok(Err(err)) => {
-                                emit_operation_alert(
-                                    &app,
-                                    true,
-                                    format!("画面キャプチャに失敗しました: {err}"),
-                                    true,
-                                );
+                                let app_alert = app.clone();
+                                let _ = tauri::async_runtime::spawn_blocking(move || {
+                                    emit_operation_alert(
+                                        &app_alert,
+                                        true,
+                                        format!("画面キャプチャに失敗しました: {err}"),
+                                        true,
+                                    );
+                                })
+                                .await;
                             }
                             Err(e) => {
-                                emit_operation_alert(
-                                    &app,
-                                    true,
-                                    format!("画面キャプチャタスク実行に失敗しました: {e}"),
-                                    true,
-                                );
+                                let app_alert = app.clone();
+                                let _ = tauri::async_runtime::spawn_blocking(move || {
+                                    emit_operation_alert(
+                                        &app_alert,
+                                        true,
+                                        format!("画面キャプチャタスク実行に失敗しました: {e}"),
+                                        true,
+                                    );
+                                })
+                                .await;
                             }
                         }
                     });
@@ -299,12 +307,18 @@ fn quarantine_oversized_corrupted_file(
     }
 
     let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
         use windows::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
-        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0);
+        const GENERIC_READ_AND_DELETE: u32 = 0x8000_0000 | 0x0001_0000;
+        opts.read(true)
+            .access_mode(GENERIC_READ_AND_DELETE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0);
+    }
+    #[cfg(not(windows))]
+    {
+        opts.read(true);
     }
     let handle = match opts.open(path) {
         Ok(f) => f,
@@ -325,7 +339,6 @@ fn quarantine_oversized_corrupted_file(
     if !meta.is_file() {
         return Err(format!("{label} が通常ファイルではありません"));
     }
-    drop(handle);
 
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -340,8 +353,52 @@ fn quarantine_oversized_corrupted_file(
         "{file_name}.corrupt.{nanos}.{}.{seq}.oversized.bak",
         std::process::id()
     ));
-    std::fs::rename(path, &quarantine_path)
-        .map_err(|e| format!("過大破損 {label} のリネーム隔離に失敗しました: {e}"))?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::Storage::FileSystem::{
+            FILE_RENAME_INFO, FileRenameInfo, SetFileInformationByHandle,
+        };
+        let wide: Vec<u16> = quarantine_path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let wide_bytes = wide
+            .len()
+            .checked_mul(std::mem::size_of::<u16>())
+            .ok_or_else(|| "隔離パス長がオーバーフローしました".to_string())?;
+        let fn_offset = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
+        let total_bytes = fn_offset
+            .checked_add(wide_bytes)
+            .ok_or_else(|| "FILE_RENAME_INFO サイズがオーバーフローしました".to_string())?;
+        let words = total_bytes.div_ceil(std::mem::size_of::<u64>()).max(1);
+        let mut buf = vec![0u64; words];
+        unsafe {
+            let info_ptr = buf.as_mut_ptr() as *mut FILE_RENAME_INFO;
+            (*info_ptr).FileNameLength = u32::try_from(wide_bytes.saturating_sub(2))
+                .map_err(|_| "隔離パス長が u32 を超過しました".to_string())?;
+            let dst_ptr = (buf.as_mut_ptr() as *mut u8).add(fn_offset) as *mut u16;
+            std::ptr::copy_nonoverlapping(wide.as_ptr(), dst_ptr, wide.len());
+            SetFileInformationByHandle(
+                HANDLE(handle.as_raw_handle()),
+                FileRenameInfo,
+                buf.as_ptr() as *const std::ffi::c_void,
+                u32::try_from(total_bytes)
+                    .map_err(|_| "FILE_RENAME_INFO サイズが u32 を超過しました".to_string())?,
+            )
+            .map_err(|e| format!("過大破損 {label} のハンドルリネーム隔離に失敗しました: {e}"))?;
+        }
+        drop(handle);
+    }
+    #[cfg(not(windows))]
+    {
+        drop(handle);
+        std::fs::rename(path, &quarantine_path)
+            .map_err(|e| format!("過大破損 {label} のリネーム隔離に失敗しました: {e}"))?;
+    }
     Ok(Some(quarantine_path))
 }
 
@@ -370,41 +427,46 @@ fn save_config_with_corrupt_backup(state: &AppState, cfg: &AppConfig) -> Result<
 fn spawn_mask_clipboard_text(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         let app_bg = app.clone();
-        let res = tauri::async_runtime::spawn_blocking(move || {
-            mask_clipboard_text_internal(&app_bg)
+        let _ = tauri::async_runtime::spawn_blocking(move || {
+            match mask_clipboard_text_internal(&app_bg) {
+                Ok(masked) => {
+                    emit_operation_alert(
+                        &app_bg,
+                        false,
+                        format!(
+                            "クリップボードのテキストを不可逆マスクしました（置換 {} 件）",
+                            masked.masked_count
+                        ),
+                        false,
+                    );
+                }
+                Err(err) => {
+                    emit_operation_alert(
+                        &app_bg,
+                        true,
+                        format!(
+                            "クリップボードテキストのマスクに失敗しました（生データが残留している可能性があります）: {err}"
+                        ),
+                        true,
+                    );
+                }
+            }
         })
-        .await;
-        match res {
-            Ok(Ok(masked)) => {
-                emit_operation_alert(
-                    &app,
-                    false,
-                    format!(
-                        "クリップボードのテキストを不可逆マスクしました（置換 {} 件）",
-                        masked.masked_count
-                    ),
-                    false,
-                );
-            }
-            Ok(Err(err)) => {
-                emit_operation_alert(
-                    &app,
-                    true,
-                    format!(
-                        "クリップボードテキストのマスクに失敗しました（生データが残留している可能性があります）: {err}"
-                    ),
-                    true,
-                );
-            }
-            Err(e) => {
-                emit_operation_alert(
-                    &app,
-                    true,
-                    format!("テキストマスクタスク実行に失敗しました: {e}"),
-                    true,
-                );
-            }
-        }
+        .await
+        .map_err(|e| {
+            let app_err = app.clone();
+            tauri::async_runtime::spawn(async move {
+                let _ = tauri::async_runtime::spawn_blocking(move || {
+                    emit_operation_alert(
+                        &app_err,
+                        true,
+                        format!("テキストマスクタスク実行に失敗しました: {e}"),
+                        true,
+                    );
+                })
+                .await;
+            });
+        });
     });
 }
 
@@ -552,8 +614,7 @@ fn cleanup_on_exit(app_handle: &AppHandle) {
     if let Some(mon) = mon {
         mon.stop();
     }
-    st.loop_guard.clear_pending_if_still_active();
-    st.loop_guard.stop_auto_clear_worker();
+    st.loop_guard.shutdown_and_clear_pending();
     {
         let mut v = st.vault.lock().unwrap_or_else(|e| e.into_inner());
         v.clear();
@@ -661,12 +722,12 @@ fn update_config_inner(
             prune_startup_warnings_on_config_update(&mut warnings, hotkeys_changed);
         }
         if vault_purged {
-            let _ = app.emit("kuronuri://vault-cleared", ());
+            let _ = app.emit("kuronuri://vault-cleared", true);
         }
+        refresh_tray_menu(app, new_config.language, new_config.snipping_watch_enabled);
+        let _ = app.emit("kuronuri://config-updated", &new_config);
     }
 
-    refresh_tray_menu(app, new_config.language, new_config.snipping_watch_enabled);
-    let _ = app.emit("kuronuri://config-updated", &new_config);
     Ok(new_config)
 }
 
@@ -1058,15 +1119,13 @@ fn verify_protected_unmask_request(
 #[tauri::command]
 async fn unmask_text_in_viewer(
     app: AppHandle,
-    state: tauri::State<'_, AppState>,
     masked_text: String,
     one_time_confirmed: bool,
     button_rect: ClientButtonRect,
 ) -> Result<String, String> {
-    verify_protected_unmask_request(&app, &state, one_time_confirmed, button_rect, "表示")?;
-
     tauri::async_runtime::spawn_blocking(move || {
         let st = app.state::<AppState>();
+        verify_protected_unmask_request(&app, &st, one_time_confirmed, button_rect, "表示")?;
         let mut vault = st.vault.lock().map_err(|_| "Vaultロック失敗".to_string())?;
         let restored = vault.unmask_text(&masked_text)?;
         Ok(restored.as_str().to_string())
@@ -1078,15 +1137,13 @@ async fn unmask_text_in_viewer(
 #[tauri::command]
 async fn copy_unmasked_with_auto_clear(
     app: AppHandle,
-    state: tauri::State<'_, AppState>,
     masked_text: String,
     one_time_confirmed: bool,
     button_rect: ClientButtonRect,
 ) -> Result<u64, String> {
-    verify_protected_unmask_request(&app, &state, one_time_confirmed, button_rect, "コピー")?;
-
     tauri::async_runtime::spawn_blocking(move || {
         let st = app.state::<AppState>();
+        verify_protected_unmask_request(&app, &st, one_time_confirmed, button_rect, "コピー")?;
         let auto_clear_secs = st
             .config
             .lock()
@@ -1278,16 +1335,21 @@ async fn commit_image_redaction(
         };
 
         target_img.apply_redactions(&payload.rects, method)?;
-        write_clean_image(&target_img, &state.loop_guard)?;
 
-        // 処理と書き込みがすべて成功した後にのみ、世代が一致する場合に限りセッションを破棄・zeroize する
+        // クリップボード書き込み前にセッション世代を再検証し、処理中の破棄/新規キャプチャによる旧画像コピーを遮断する
         let mut slot = state
             .active_image
             .lock()
             .map_err(|_| "画像セッションロック失敗".to_string())?;
-        if slot.as_ref().is_some_and(|s| s.generation == payload.expected_generation) {
-            *slot = None;
+        let current_gen = slot.as_ref().map(|s| s.generation);
+        if current_gen != Some(payload.expected_generation) {
+            return Err(format!(
+                "編集中に画像セッションが破棄または更新されたためクリップボード書き込みを中止しました (expected={}, current={:?})",
+                payload.expected_generation, current_gen
+            ));
         }
+        write_clean_image(&target_img, &state.loop_guard)?;
+        *slot = None;
         Ok(())
     })
     .await
@@ -1334,30 +1396,31 @@ fn toggle_snipping_watch_apply(
     requested: Option<bool>,
 ) -> Result<ToggleSnippingResponse, String> {
     let state = app.state::<AppState>();
-    let listener_active = match state.watch_handle.lock() {
-        Ok(g) => g.as_ref().is_some_and(|w| w.is_listener_active()),
-        Err(_) => return Err("クリップボード監視ロック失敗".to_string()),
-    };
-
-    let (enabled, show_warning, updated_cfg) = {
-        let mut cfg = state.config.lock().map_err(|_| "設定ロック失敗".to_string())?;
-        let next_enabled = requested.unwrap_or(!cfg.snipping_watch_enabled);
+    let mut cfg = state.config.lock().map_err(|_| "設定ロック失敗".to_string())?;
+    let next_enabled = requested.unwrap_or(!cfg.snipping_watch_enabled);
+    {
+        let watch_opt = state
+            .watch_handle
+            .lock()
+            .map_err(|_| "クリップボード監視ロック失敗".to_string())?;
+        let listener_active = watch_opt.as_ref().is_some_and(|w| w.is_listener_active());
         validate_snipping_watch_enable(next_enabled, listener_active)?;
-        let mut next_cfg = cfg.clone();
-        next_cfg.snipping_watch_enabled = next_enabled;
-        save_config_with_corrupt_backup(&state, &next_cfg)?;
-        *cfg = next_cfg.clone();
-        (next_enabled, next_enabled && !cfg.snipping_autosave_warned, next_cfg)
-    };
+    }
+
+    let mut next_cfg = cfg.clone();
+    next_cfg.snipping_watch_enabled = next_enabled;
+    save_config_with_corrupt_backup(&state, &next_cfg)?;
+    *cfg = next_cfg.clone();
+    let show_warning = next_enabled && !cfg.snipping_autosave_warned;
     if let Ok(watch_opt) = state.watch_handle.lock() {
         if let Some(w) = watch_opt.as_ref() {
-            w.set_enabled(enabled);
+            w.set_enabled(next_enabled);
         }
     }
-    refresh_tray_menu(app, updated_cfg.language, enabled);
-    let _ = app.emit("kuronuri://config-updated", &updated_cfg);
+    refresh_tray_menu(app, next_cfg.language, next_enabled);
+    let _ = app.emit("kuronuri://config-updated", &next_cfg);
     Ok(ToggleSnippingResponse {
-        enabled,
+        enabled: next_enabled,
         show_autosave_warning: show_warning,
     })
 }
@@ -1377,15 +1440,12 @@ fn toggle_snipping_watch_atomic_flip(app: &AppHandle) -> Result<ToggleSnippingRe
 async fn acknowledge_snipping_warning(app: AppHandle) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
-        let updated_cfg = {
-            let mut cfg = state.config.lock().map_err(|_| "設定ロック失敗".to_string())?;
-            let mut next_cfg = cfg.clone();
-            next_cfg.snipping_autosave_warned = true;
-            save_config_with_corrupt_backup(&state, &next_cfg)?;
-            *cfg = next_cfg.clone();
-            next_cfg
-        };
-        let _ = app.emit("kuronuri://config-updated", &updated_cfg);
+        let mut cfg = state.config.lock().map_err(|_| "設定ロック失敗".to_string())?;
+        let mut next_cfg = cfg.clone();
+        next_cfg.snipping_autosave_warned = true;
+        save_config_with_corrupt_backup(&state, &next_cfg)?;
+        *cfg = next_cfg.clone();
+        let _ = app.emit("kuronuri://config-updated", &next_cfg);
         Ok(())
     })
     .await
@@ -1397,20 +1457,52 @@ pub fn attach_parent_console_if_needed() {
     unsafe {
         use windows::Win32::System::Console::{
             ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_ERROR_HANDLE,
-            STD_OUTPUT_HANDLE,
+            STD_OUTPUT_HANDLE, SetStdHandle,
         };
-        let missing_stdout = match GetStdHandle(STD_OUTPUT_HANDLE) {
-            Ok(h) => h.is_invalid() || h.0.is_null(),
-            Err(_) => true,
-        };
-        let missing_stderr = match GetStdHandle(STD_ERROR_HANDLE) {
-            Ok(h) => h.is_invalid() || h.0.is_null(),
-            Err(_) => true,
-        };
-        if missing_stdout || missing_stderr {
-            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        let prev_stdout = GetStdHandle(STD_OUTPUT_HANDLE)
+            .ok()
+            .filter(|h| !h.is_invalid() && !h.0.is_null());
+        let prev_stderr = GetStdHandle(STD_ERROR_HANDLE)
+            .ok()
+            .filter(|h| !h.is_invalid() && !h.0.is_null());
+        if prev_stdout.is_none() || prev_stderr.is_none() {
+            if AttachConsole(ATTACH_PARENT_PROCESS).is_ok() {
+                // リダイレクト済みだった既存ハンドルを復元し、`> report.json` 等の出力破壊を防止する
+                if let Some(h_out) = prev_stdout {
+                    let _ = SetStdHandle(STD_OUTPUT_HANDLE, h_out);
+                }
+                if let Some(h_err) = prev_stderr {
+                    let _ = SetStdHandle(STD_ERROR_HANDLE, h_err);
+                }
+            }
         }
     }
+}
+
+pub fn show_fatal_error_dialog(title: &str, message: &str) {
+    #[cfg(windows)]
+    unsafe {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+        use windows::core::PCWSTR;
+        let title_w: Vec<u16> = std::ffi::OsStr::new(title)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let msg_w: Vec<u16> = std::ffi::OsStr::new(message)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let _ = MessageBoxW(
+            HWND::default(),
+            PCWSTR(msg_w.as_ptr()),
+            PCWSTR(title_w.as_ptr()),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+    #[cfg(not(windows))]
+    let _ = (title, message);
 }
 
 fn validate_self_check_report(report: &SelfCheckReport) -> Result<(), String> {
@@ -1632,17 +1724,20 @@ pub fn run() {
                 *rep = full_report;
             }
 
-            // クリップボード自動消去失敗時アラート通知を接続（AB-BA デッドロック回避のため非同期タスクへ退避）
+            // クリップボード自動消去失敗時アラート通知を接続（AB-BA デッドロック回避および UI 操作オフロードのため spawn_blocking へ退避）
             let handle_clear_alert = handle.clone();
             loop_guard.set_auto_clear_failure_handler(move |err| {
                 let app = handle_clear_alert.clone();
                 tauri::async_runtime::spawn(async move {
-                    emit_operation_alert(
-                        &app,
-                        true,
-                        format!("保護クリップボードの自動消去に失敗しました: {err}"),
-                        true,
-                    );
+                    let _ = tauri::async_runtime::spawn_blocking(move || {
+                        emit_operation_alert(
+                            &app,
+                            true,
+                            format!("保護クリップボードの自動消去に失敗しました: {err}"),
+                            true,
+                        );
+                    })
+                    .await;
                 });
             });
 
