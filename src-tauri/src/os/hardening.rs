@@ -1,4 +1,4 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -97,6 +97,81 @@ pub enum InputValidation {
     PhysicalAllowed,
     IgnoredNonClickMove,
     RejectedInjected,
+}
+
+const MIN_BUTTON_CSS_EXTENT: f64 = 4.0;
+const MAX_BUTTON_CSS_WIDTH: f64 = 1000.0;
+const MAX_BUTTON_CSS_HEIGHT: f64 = 200.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+pub struct ClientButtonRect {
+    pub left: f64,
+    pub top: f64,
+    pub right: f64,
+    pub bottom: f64,
+    pub device_pixel_ratio: f64,
+}
+
+/// WebView クライアント領域のボタン矩形（CSS ピクセル × DPR）内に物理クリックがあるか検証する
+pub fn is_point_in_client_rect(client_x: i32, client_y: i32, rect: ClientButtonRect) -> bool {
+    let dpr = rect.device_pixel_ratio;
+    if !dpr.is_finite()
+        || !(0.25..=16.0).contains(&dpr)
+        || !rect.left.is_finite()
+        || !rect.top.is_finite()
+        || !rect.right.is_finite()
+        || !rect.bottom.is_finite()
+        || rect.left < 0.0
+        || rect.top < 0.0
+        || rect.right <= rect.left
+        || rect.bottom <= rect.top
+    {
+        return false;
+    }
+    let css_w = rect.right - rect.left;
+    let css_h = rect.bottom - rect.top;
+    if !css_w.is_finite()
+        || !css_h.is_finite()
+        || !(MIN_BUTTON_CSS_EXTENT..=MAX_BUTTON_CSS_WIDTH).contains(&css_w)
+        || !(MIN_BUTTON_CSS_EXTENT..=MAX_BUTTON_CSS_HEIGHT).contains(&css_h)
+    {
+        return false;
+    }
+    let left_px = rect.left * dpr;
+    let right_px = rect.right * dpr;
+    let top_px = rect.top * dpr;
+    let bottom_px = rect.bottom * dpr;
+    if !left_px.is_finite()
+        || !right_px.is_finite()
+        || !top_px.is_finite()
+        || !bottom_px.is_finite()
+        || right_px <= left_px
+        || bottom_px <= top_px
+    {
+        return false;
+    }
+    let cx = client_x as f64;
+    let cy = client_y as f64;
+    cx >= left_px - 2.0 && cx <= right_px + 2.0 && cy >= top_px - 2.0 && cy <= bottom_px + 2.0
+}
+
+/// ボタン矩形が実クライアント領域内に収まっているかも含めて物理クリックを検証する
+pub fn is_point_in_client_rect_bounded(
+    client_x: i32,
+    client_y: i32,
+    rect: ClientButtonRect,
+    client_width: i32,
+    client_height: i32,
+) -> bool {
+    if client_width <= 0 || client_height <= 0 {
+        return false;
+    }
+    if !is_point_in_client_rect(client_x, client_y, rect) {
+        return false;
+    }
+    let right_px = rect.right * rect.device_pixel_ratio;
+    let bottom_px = rect.bottom * rect.device_pixel_ratio;
+    right_px <= (client_width as f64) + 4.0 && bottom_px <= (client_height as f64) + 4.0
 }
 
 /// 低レベルキーボードフックのフラグ検証（SendInput / keybd_event 等の注入入力を完全拒否）
@@ -226,14 +301,29 @@ impl PhysicalInputGuard {
         require_hooks_active: bool,
         hwnd_raw: isize,
     ) -> Result<(), String> {
-        self.consume_physical_inner(max_age_ms, require_hooks_active, Some(hwnd_raw))
+        self.consume_physical_click_in_window_rect(max_age_ms, require_hooks_active, hwnd_raw, None)
+    }
+
+    /// 対象ウィンドウクライアント領域・最前面Zオーダー・ボタン矩形内への直近物理クリックであることを検証してワンタイム消費する
+    pub fn consume_physical_click_in_window_rect(
+        &self,
+        max_age_ms: u64,
+        require_hooks_active: bool,
+        hwnd_raw: isize,
+        button_rect: Option<ClientButtonRect>,
+    ) -> Result<(), String> {
+        self.consume_physical_inner(
+            max_age_ms,
+            require_hooks_active,
+            Some((hwnd_raw, button_rect)),
+        )
     }
 
     fn consume_physical_inner(
         &self,
         max_age_ms: u64,
         require_hooks_active: bool,
-        hwnd_check: Option<isize>,
+        hwnd_check: Option<(isize, Option<ClientButtonRect>)>,
     ) -> Result<(), String> {
         if require_hooks_active && !self.hooks_active.load(Ordering::SeqCst) {
             self.last_physical_click_ms.store(0, Ordering::SeqCst);
@@ -279,19 +369,19 @@ impl PhysicalInputGuard {
             return Err("物理クリックの確認有効期限が切れました。再度クリックしてください".to_string());
         }
 
-        if let Some(hwnd_raw) = hwnd_check {
+        if let Some((hwnd_raw, button_rect)) = hwnd_check {
             #[cfg(windows)]
             {
                 let (x, y) = unpack_xy(click_xy);
-                if !is_point_in_window(hwnd_raw, x, y) {
+                if !is_point_in_window_rect(hwnd_raw, x, y, button_rect) {
                     return Err(
-                        "KuroNuri クライアント領域外のクリックまたはオーバーレイ越しクリックであったため安全側で拒否しました"
+                        "KuroNuri 対象ボタン・クライアント領域外のクリックまたはオーバーレイ越しクリックであったため安全側で拒否しました"
                             .to_string(),
                     );
                 }
             }
             #[cfg(not(windows))]
-            let _ = (hwnd_raw, click_xy);
+            let _ = (hwnd_raw, button_rect, click_xy);
         }
         Ok(())
     }
@@ -358,7 +448,12 @@ pub fn is_window_foreground(hwnd_raw: isize) -> bool {
 }
 
 #[cfg(windows)]
-fn is_point_in_window(hwnd_raw: isize, x: i32, y: i32) -> bool {
+fn is_point_in_window_rect(
+    hwnd_raw: isize,
+    x: i32,
+    y: i32,
+    button_rect: Option<ClientButtonRect>,
+) -> bool {
     if hwnd_raw == 0 {
         return false;
     }
@@ -383,9 +478,30 @@ fn is_point_in_window(hwnd_raw: isize, x: i32, y: i32) -> bool {
         if x < tl.x || x >= br.x || y < tl.y || y >= br.y {
             return false;
         }
+        if let Some(rect) = button_rect {
+            if !is_point_in_client_rect_bounded(
+                x - tl.x,
+                y - tl.y,
+                rect,
+                br.x - tl.x,
+                br.y - tl.y,
+            ) {
+                return false;
+            }
+        }
         // 最前面オーバーレイウィンドウ越しのクリック遮断（Zオーダー検査）
         let hit = WindowFromPoint(POINT { x, y });
         !hit.0.is_null() && (hit == target || GetAncestor(hit, GA_ROOT) == target)
+    }
+}
+
+#[cfg(windows)]
+struct ThreadIdClearGuard(Arc<std::sync::atomic::AtomicU32>);
+
+#[cfg(windows)]
+impl Drop for ThreadIdClearGuard {
+    fn drop(&mut self) {
+        self.0.store(0, Ordering::SeqCst);
     }
 }
 
@@ -402,7 +518,7 @@ impl PhysicalInputMonitorHandle {
         self.stop_flag.store(true, Ordering::SeqCst);
         #[cfg(windows)]
         {
-            let tid = self.thread_id.load(Ordering::SeqCst);
+            let tid = self.thread_id.swap(0, Ordering::SeqCst);
             if tid != 0 {
                 for _ in 0..10 {
                     let posted = unsafe { PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0)) };
@@ -440,6 +556,7 @@ pub fn start_physical_input_monitor() -> PhysicalInputMonitorHandle {
                     let mut msg = MSG::default();
                     let _ = PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_NOREMOVE);
                     tid_slot.store(GetCurrentThreadId(), Ordering::SeqCst);
+                    let _tid_guard = ThreadIdClearGuard(tid_slot);
                     let kb_hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), None, 0);
                     let ms_hook = SetWindowsHookExW(WH_MOUSE_LL, Some(ll_mouse_proc), None, 0);
                     let active = kb_hook.is_ok() && ms_hook.is_ok();
@@ -863,7 +980,7 @@ impl ActivationListenerHandle {
         self.stop_flag.store(true, Ordering::SeqCst);
         #[cfg(windows)]
         {
-            let tid = self.thread_id.load(Ordering::SeqCst);
+            let tid = self.thread_id.swap(0, Ordering::SeqCst);
             if tid != 0 {
                 for _ in 0..10 {
                     let posted = unsafe { PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0)) };
@@ -908,6 +1025,7 @@ where
                 let mut msg = MSG::default();
                 let _ = PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_NOREMOVE);
                 tid_slot.store(GetCurrentThreadId(), Ordering::SeqCst);
+                let _tid_guard = ThreadIdClearGuard(tid_slot);
 
                 let class_pcwstr = PCWSTR(activation_window_class_wide().as_ptr());
                 let wc = WNDCLASSW {
@@ -1019,6 +1137,12 @@ impl SingleInstanceGuard {
                         .to_string(),
                 ));
             }
+            Ok(meta) if !meta.is_file() => {
+                return Err(SingleInstanceError::OsError(
+                    "instance.lock パスが通常ファイルではないため起動排他を拒否しました"
+                        .to_string(),
+                ));
+            }
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => {
@@ -1031,18 +1155,30 @@ impl SingleInstanceGuard {
         #[cfg(windows)]
         let lock_file = {
             use std::os::windows::fs::OpenOptionsExt;
+            const FILE_FLAG_OPEN_REPARSE_POINT_FLAG: u32 = 0x0020_0000;
             match std::fs::OpenOptions::new()
                 .create(true)
                 .read(true)
                 .write(true)
                 .share_mode(0)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT_FLAG)
                 .open(&lock_path)
             {
-                Ok(f) => f,
-                Err(e)
-                    if e.kind() == std::io::ErrorKind::PermissionDenied
-                        || matches!(e.raw_os_error(), Some(32) | Some(33)) =>
-                {
+                Ok(f) => match f.metadata() {
+                    Ok(m) if m.is_file() => f,
+                    Ok(_) => {
+                        return Err(SingleInstanceError::OsError(
+                            "instance.lock が通常ファイルではないため起動排他を拒否しました"
+                                .to_string(),
+                        ));
+                    }
+                    Err(e) => {
+                        return Err(SingleInstanceError::OsError(format!(
+                            "instance.lock のメタデータ確認に失敗しました: {e}"
+                        )));
+                    }
+                },
+                Err(e) if matches!(e.raw_os_error(), Some(32) | Some(33)) => {
                     unsafe {
                         let class_pcwstr = PCWSTR(activation_window_class_wide().as_ptr());
                         if let Ok(existing_host) = FindWindowExW(
@@ -1115,6 +1251,7 @@ impl SingleInstanceGuard {
             };
 
             let mutex_res = CreateMutexW(sa_opt, false, PCWSTR(mutex_wide.as_ptr()));
+            let create_err = GetLastError();
             if !dacl_ptr.is_null() {
                 let _ = windows::Win32::Foundation::LocalFree(
                     windows::Win32::Foundation::HLOCAL(dacl_ptr as *mut core::ffi::c_void),
@@ -1122,7 +1259,7 @@ impl SingleInstanceGuard {
             }
             match mutex_res {
                 Ok(h) => {
-                    if GetLastError() == ERROR_ALREADY_EXISTS {
+                    if create_err == ERROR_ALREADY_EXISTS {
                         let _ = CloseHandle(h);
                         None
                     } else {
@@ -1266,5 +1403,156 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r17_25_single_instance_returns_os_error_for_directory_and_readonly_lock() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+
+        // 1. instance.lock がディレクトリの場合は AlreadyRunning ではなく OsError を返すこと
+        let dir1 = std::env::temp_dir().join(format!(
+            "kuronuri_si_r17_25_dir_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let _ = std::fs::create_dir_all(dir1.join("instance.lock"));
+        assert!(
+            matches!(
+                SingleInstanceGuard::acquire_in_dir(&dir1),
+                Err(SingleInstanceError::OsError(_))
+            ),
+            "directory instance.lock must return OsError"
+        );
+        let _ = std::fs::remove_dir_all(&dir1);
+
+        // 2. instance.lock が読み取り専用ファイルの場合は PermissionDenied で OsError を返すこと
+        let dir2 = std::env::temp_dir().join(format!(
+            "kuronuri_si_r17_25_ro_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let _ = std::fs::create_dir_all(&dir2);
+        let lock_file = dir2.join("instance.lock");
+        std::fs::write(&lock_file, b"lock").expect("write ro lock");
+        let mut perms = std::fs::metadata(&lock_file).expect("meta").permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&lock_file, perms).expect("set readonly");
+
+        let res_ro = SingleInstanceGuard::acquire_in_dir(&dir2);
+
+        let mut reset_perms = std::fs::metadata(&lock_file).expect("meta").permissions();
+        reset_perms.set_readonly(false);
+        let _ = std::fs::set_permissions(&lock_file, reset_perms);
+        let _ = std::fs::remove_dir_all(&dir2);
+
+        assert!(
+            matches!(res_ro, Err(SingleInstanceError::OsError(_))),
+            "readonly instance.lock must return OsError, got {:?}",
+            res_ro.err()
+        );
+    }
+
+    #[test]
+    fn r17_34_physical_click_enforces_800ms_window_and_button_rect() {
+        let rect = ClientButtonRect {
+            left: 100.0,
+            top: 200.0,
+            right: 220.0,
+            bottom: 240.0,
+            device_pixel_ratio: 1.5,
+        };
+        // HiDPI 1.5倍時の論理範囲: x in [150..=330], y in [300..=360] (±2px許容)
+        assert!(is_point_in_client_rect(240, 330, rect));
+        assert!(is_point_in_client_rect(149, 299, rect));
+        assert!(!is_point_in_client_rect(100, 330, rect));
+        assert!(!is_point_in_client_rect(240, 400, rect));
+
+        // 異常矩形・NaN・不正DPRは必ず拒否
+        assert!(!is_point_in_client_rect(
+            240,
+            330,
+            ClientButtonRect {
+                left: 220.0,
+                right: 100.0,
+                ..rect
+            }
+        ));
+        assert!(!is_point_in_client_rect(
+            240,
+            330,
+            ClientButtonRect {
+                device_pixel_ratio: f64::NAN,
+                ..rect
+            }
+        ));
+
+        // 経過時間が 800ms 等の期限を超過したクリックは拒否されること
+        let guard = PhysicalInputGuard::new();
+        guard.set_hooks_active(true);
+        assert_eq!(
+            guard.record_mouse_event(MOUSE_MSG_LBUTTONUP, 0),
+            InputValidation::PhysicalAllowed
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let err = guard
+            .consume_physical_confirmation(5, true)
+            .expect_err("expired click outside time window must fail");
+        assert!(err.contains("有効期限"), "err={err}");
+    }
+
+    #[test]
+    fn r17_34_rejects_overflowing_oversized_and_out_of_bounds_button_rects() {
+        // 1. f64 乗算オーバーフロー (±inf) バイパスを拒否すること
+        let overflow_rect = ClientButtonRect {
+            left: -1e308,
+            top: -1e308,
+            right: 1e308,
+            bottom: 1e308,
+            device_pixel_ratio: 2.0,
+        };
+        assert!(!is_point_in_client_rect(100, 100, overflow_rect));
+
+        // 2. 全画面覆い巨大矩形を拒否すること
+        let huge_rect = ClientButtonRect {
+            left: 0.0,
+            top: 0.0,
+            right: 100000.0,
+            bottom: 100000.0,
+            device_pixel_ratio: 1.0,
+        };
+        assert!(!is_point_in_client_rect(100, 100, huge_rect));
+
+        // 3. 負の始点を拒否すること
+        let negative_origin = ClientButtonRect {
+            left: -10.0,
+            top: 10.0,
+            right: 100.0,
+            bottom: 50.0,
+            device_pixel_ratio: 1.0,
+        };
+        assert!(!is_point_in_client_rect(50, 30, negative_origin));
+
+        // 4. クライアント領域内に収まる正常なボタン矩形は許可すること
+        let valid_rect = ClientButtonRect {
+            left: 20.0,
+            top: 40.0,
+            right: 220.0,
+            bottom: 80.0,
+            device_pixel_ratio: 1.5,
+        };
+        assert!(is_point_in_client_rect_bounded(150, 90, valid_rect, 1080, 760));
+
+        // 5. クライアント実サイズをはみ出す矩形を拒否すること
+        let out_of_bounds = ClientButtonRect {
+            left: 500.0,
+            top: 500.0,
+            right: 700.0,
+            bottom: 540.0,
+            device_pixel_ratio: 1.0,
+        };
+        assert!(!is_point_in_client_rect_bounded(550, 520, out_of_bounds, 600, 600));
     }
 }

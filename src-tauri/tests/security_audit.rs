@@ -61,6 +61,9 @@ fn t08_security_audit_passes_all_static_checks() {
             "Cargo.toml に禁止クレート '{crate_name}' が含まれています"
         );
     }
+    if let Some(forbidden_feat) = find_forbidden_cargo_feature(&cargo_toml) {
+        panic!("Cargo.toml に禁止ネットワーク feature '{forbidden_feat}' が含まれています");
+    }
 
     // 2. Windows 実ビルド依存グラフ（x86_64-pc-windows-msvc / --locked）に禁止クレートが 0件であること
     let metadata_out = Command::new("cargo")
@@ -392,6 +395,14 @@ fn t08_security_audit_passes_all_static_checks() {
                 "WinInet",
                 "WinSock",
                 "Win32_Networking",
+                "Win32::Networking",
+                "Web_Http",
+                "Web::Http",
+                "Networking_Sockets",
+                "Networking::Sockets",
+                "CreateProcess",
+                "ShellExecute",
+                "URLDownloadToFile",
             ] {
                 assert!(
                     !trimmed.contains(forbidden_rust),
@@ -421,7 +432,9 @@ fn t08_security_audit_passes_all_static_checks() {
         let is_css = path.extension().and_then(|e| e.to_str()) == Some("css");
         for (line_idx, raw_line) in content.lines().enumerate() {
             let trimmed = raw_line.trim_start();
-            if trimmed.starts_with("//") || trimmed.starts_with("/*") || trimmed.starts_with('*') {
+            let stripped = strip_inline_block_comments(trimmed);
+            let active = stripped.trim_start();
+            if active.is_empty() || active.starts_with("//") || active.starts_with('*') {
                 continue;
             }
             if !is_css {
@@ -432,16 +445,45 @@ fn t08_security_audit_passes_all_static_checks() {
                     "sendBeacon",
                     "EventSource",
                     "navigator.clipboard",
+                    "window.open",
+                    "location.href",
+                    "globalThis.fetch",
+                    "execCommand(\"copy\")",
+                    "execCommand('copy')",
                 ] {
                     assert!(
-                        !trimmed.contains(forbidden_net),
+                        !active.contains(forbidden_net),
                         "禁止 Web API '{forbidden_net}' が {}:{} に存在します",
                         path.display(),
                         line_idx + 1
                     );
                 }
+                assert!(
+                    !has_whitespace_fetch_call(active),
+                    "空白を含む禁止 Web API 'fetch (...)' が {}:{} に存在します",
+                    path.display(),
+                    line_idx + 1
+                );
+            } else {
+                let compact_css = active.to_ascii_lowercase().replace([' ', '\t'], "");
+                for forbidden_css in [
+                    "@import",
+                    "url(http",
+                    "url(\"http",
+                    "url('http",
+                    "url(//",
+                    "url(\"//",
+                    "url('//",
+                ] {
+                    assert!(
+                        !compact_css.contains(forbidden_css),
+                        "禁止 CSS 外部参照 '{forbidden_css}' が {}:{} に存在します",
+                        path.display(),
+                        line_idx + 1
+                    );
+                }
             }
-            let lower = trimmed.to_ascii_lowercase();
+            let lower = active.to_ascii_lowercase();
             for forbidden_blur in ["blur(", "gaussian", "ctx.filter"] {
                 assert!(
                     !lower.contains(forbidden_blur),
@@ -508,4 +550,89 @@ fn t08_ext_runtime_dict_and_vault_integrity() {
     assert!(vault.unmask_text(&token).is_err());
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+fn has_whitespace_fetch_call(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    for (idx, _) in line.match_indices("fetch") {
+        let prev_ok = idx == 0 || {
+            let b = bytes[idx - 1];
+            !b.is_ascii_alphanumeric() && b != b'_' && b != b'$'
+        };
+        if !prev_ok {
+            continue;
+        }
+        if line[idx + 5..].trim_start().starts_with('(') {
+            return true;
+        }
+    }
+    false
+}
+
+#[test]
+fn r17_40_static_audit_detects_spaced_fetch_and_preserves_refetch() {
+    assert!(has_whitespace_fetch_call("void fetch ('https://example.com')"));
+    assert!(has_whitespace_fetch_call("globalThis.fetch\t(url)"));
+    assert!(!has_whitespace_fetch_call("void refetch(x)"));
+    assert!(!has_whitespace_fetch_call("const prefetch_ok = true;"));
+}
+
+fn find_forbidden_cargo_feature(cargo_toml: &str) -> Option<&'static str> {
+    const FORBIDDEN_FEATURES: [&str; 6] = [
+        "Win32_Networking",
+        "Web_Http",
+        "Networking_Sockets",
+        "WinHttp",
+        "WinInet",
+        "WinSock",
+    ];
+    for raw_line in cargo_toml.lines() {
+        let code = raw_line.split('#').next().unwrap_or("");
+        for feat in FORBIDDEN_FEATURES {
+            if code.contains(feat) {
+                return Some(feat);
+            }
+        }
+    }
+    None
+}
+
+fn strip_inline_block_comments(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(start) = rest.find("/*") {
+        out.push_str(&rest[..start]);
+        let after_open = &rest[start + 2..];
+        if let Some(end) = after_open.find("*/") {
+            rest = &after_open[end + 2..];
+        } else {
+            return out;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+#[test]
+fn r17_40_static_audit_catches_windows_network_features_and_inline_comment_bypass() {
+    assert_eq!(
+        find_forbidden_cargo_feature("features = [\"Web_Http\"]"),
+        Some("Web_Http")
+    );
+    assert_eq!(
+        find_forbidden_cargo_feature("features = [\"Networking_Sockets\"]"),
+        Some("Networking_Sockets")
+    );
+    assert_eq!(
+        find_forbidden_cargo_feature("features = [\"Win32_Networking_WinHttp\"]"),
+        Some("Win32_Networking")
+    );
+    assert_eq!(
+        find_forbidden_cargo_feature("# Web_Http in comment\nfeatures = [\"Win32_Foundation\"]"),
+        None
+    );
+
+    let bypass = strip_inline_block_comments("/* ok */ @import url('https://x');");
+    assert!(bypass.trim().contains("@import url('https://x');"));
+    assert!(strip_inline_block_comments("/* only comment */").trim().is_empty());
 }
