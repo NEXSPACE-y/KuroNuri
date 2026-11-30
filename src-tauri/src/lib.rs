@@ -263,6 +263,10 @@ fn ensure_dict_not_corrupted(state: &AppState) -> Result<(), String> {
     Ok(())
 }
 
+fn prune_config_corrupt_warning(warnings: &mut Vec<String>) {
+    warnings.retain(|w| !w.contains("config.toml"));
+}
+
 fn save_config_with_corrupt_backup(state: &AppState, cfg: &AppConfig) -> Result<(), String> {
     let mut corrupted = state
         .config_corrupted
@@ -273,6 +277,9 @@ fn save_config_with_corrupt_backup(state: &AppState, cfg: &AppConfig) -> Result<
     }
     cfg.save_to(&state.config_path)?;
     *corrupted = false;
+    if let Ok(mut warnings) = state.startup_warnings.lock() {
+        prune_config_corrupt_warning(&mut warnings);
+    }
     Ok(())
 }
 
@@ -1577,5 +1584,18 @@ mod tests {
         assert!(validate_snipping_watch_enable(true, false).is_err());
         assert!(validate_snipping_watch_enable(false, false).is_ok());
         assert!(validate_snipping_watch_enable(true, true).is_ok());
+    }
+
+    #[test]
+    fn r18_49_corrupt_config_recovery_clears_only_config_warning() {
+        let mut warnings = vec![
+            "config.toml 読み込み失敗のため既定値で起動しました: parse err".to_string(),
+            "dictionary.enc 復号/検証失敗のため変更を保護ロックしています: mac err".to_string(),
+            "一部のグローバルホットキー登録に失敗しました: Ctrl+Shift+S".to_string(),
+        ];
+        prune_config_corrupt_warning(&mut warnings);
+        assert_eq!(warnings.len(), 2);
+        assert!(warnings.iter().any(|w| w.contains("dictionary.enc")));
+        assert!(warnings.iter().any(|w| w.contains("ホットキー")));
     }
 }

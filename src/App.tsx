@@ -97,6 +97,7 @@ export default function App() {
     );
     const u5 = listen<AppConfig>("kuronuri://config-updated", (e) => {
       setConfig(e.payload);
+      void refreshStartupWarnings();
     });
 
     const interval = window.setInterval(() => {
@@ -153,6 +154,7 @@ export default function App() {
         newConfig: { ...config, language: nextLang },
       });
       setConfig(saved);
+      void refreshStartupWarnings();
     } catch (e) {
       showStatus(String(e), true);
     }
@@ -183,6 +185,7 @@ export default function App() {
       await invoke("acknowledge_snipping_warning");
       setConfig((prev) => ({ ...prev, snipping_autosave_warned: true }));
       setShowSnippingModal(false);
+      void refreshStartupWarnings();
     } catch (e) {
       showStatus(String(e), true);
     }
