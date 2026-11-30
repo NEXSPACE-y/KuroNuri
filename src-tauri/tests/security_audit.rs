@@ -291,6 +291,14 @@ fn t08_security_audit_passes_all_static_checks() {
         !csp.contains("'unsafe-inline'") && !csp.contains("'unsafe-eval'"),
         "tauri.conf.json の CSP に安全でないディレクティブ('unsafe-inline'/'unsafe-eval')が残存しています"
     );
+    assert!(
+        !csp.contains("blob:"),
+        "tauri.conf.json の CSP に不要な blob: スキームが残存しています"
+    );
+    assert!(
+        csp.contains("frame-ancestors 'none'"),
+        "tauri.conf.json の CSP に frame-ancestors 'none' が設定されていません"
+    );
     assert_ne!(
         tauri_conf_json
             .pointer("/app/security/dangerousDisableAssetCspModification")
