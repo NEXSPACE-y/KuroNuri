@@ -271,6 +271,7 @@ export default function App() {
         {activeTab === "secure_input" && (
           <SecureInput
             t={t}
+            vaultClearSeq={vaultClearSeq}
             onStatusMessage={showStatus}
             onVaultUpdated={() => void refreshVaultStats()}
           />
