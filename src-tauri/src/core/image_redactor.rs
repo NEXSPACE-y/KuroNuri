@@ -182,7 +182,8 @@ impl RawRgbaImage {
 
     /// メタデータ・テキストチャンク・余剰末尾データを一切含まない新規 PNG として再エンコード（Acropalypse対策）
     pub fn encode_clean_png(&self) -> Result<Vec<u8>, String> {
-        let mut out = Vec::new();
+        let est_cap = (self.pixels.len() / 2).max(4096);
+        let mut out = ZeroizingPngBuf::with_capacity(est_cap);
         {
             let mut encoder = png::Encoder::new(&mut out, self.width, self.height);
             encoder.set_color(png::ColorType::Rgba);
@@ -195,7 +196,7 @@ impl RawRgbaImage {
                 .write_image_data(&self.pixels)
                 .map_err(|e| format!("PNGピクセル書き込みに失敗しました: {e}"))?;
         }
-        Ok(out)
+        Ok(std::mem::take(&mut *out.0))
     }
 
     /// クリップボード用 CF_DIB（BITMAPINFOHEADER + ボトムアップ BGRA）を生 RGBA のみから生成
@@ -287,7 +288,7 @@ impl RawRgbaImage {
             return Err("CF_DIB ヘッダが短すぎます".to_string());
         }
         let header_size = u32::from_le_bytes([dib[0], dib[1], dib[2], dib[3]]) as usize;
-        if header_size < 40 || dib.len() < header_size {
+        if !matches!(header_size, 40 | 52 | 56 | 108 | 124) || dib.len() < header_size {
             return Err("CF_DIB ヘッダサイズが不正です".to_string());
         }
         let width_i = i32::from_le_bytes([dib[4], dib[5], dib[6], dib[7]]);
@@ -308,7 +309,9 @@ impl RawRgbaImage {
             ));
         }
 
-        let palette_entries = if bpp <= 8 {
+        let palette_entries = if bpp == 0 {
+            0
+        } else if bpp <= 8 {
             if bi_clr_used > 0 {
                 bi_clr_used.min(1usize << bpp)
             } else {
@@ -342,8 +345,10 @@ impl RawRgbaImage {
 
         let total_pixels = (width as usize)
             .checked_mul(height as usize)
-            .filter(|&n| n <= MAX_IMAGE_PIXELS)
-            .ok_or_else(|| "CF_DIB ピクセル数が上限を超過しました".to_string())?;
+            .filter(|&n| n <= MAX_DECODE_PIXELS)
+            .ok_or_else(|| {
+                format!("CF_DIB ピクセル数がデコード上限 ({MAX_DECODE_PIXELS} pixels) を超過しました")
+            })?;
         let rgba_bytes = total_pixels
             .checked_mul(4)
             .ok_or_else(|| "CF_DIB RGBA サイズがオーバーフローしました".to_string())?;
@@ -363,6 +368,14 @@ impl RawRgbaImage {
                     let r_mask = u32::from_le_bytes([dib[40], dib[41], dib[42], dib[43]]);
                     let g_mask = u32::from_le_bytes([dib[44], dib[45], dib[46], dib[47]]);
                     let b_mask = u32::from_le_bytes([dib[48], dib[49], dib[50], dib[51]]);
+                    let a_mask = if (compression == 6 || header_size >= 56) && dib.len() >= 56 {
+                        u32::from_le_bytes([dib[52], dib[53], dib[54], dib[55]])
+                    } else {
+                        0
+                    };
+                    if a_mask != 0 && !is_contiguous_mask(a_mask) {
+                        return Err("CF_DIB のアルファマスクが非連続または不正です".to_string());
+                    }
                     if r_mask != 0 || g_mask != 0 || b_mask != 0 {
                         if !is_contiguous_mask(r_mask)
                             || !is_contiguous_mask(g_mask)
@@ -370,7 +383,7 @@ impl RawRgbaImage {
                         {
                             return Err("CF_DIB BI_BITFIELDS のカラーマスクが非連続または不正です".to_string());
                         }
-                        Some((r_mask, g_mask, b_mask))
+                        Some((r_mask, g_mask, b_mask, a_mask))
                     } else {
                         None
                     }
@@ -386,7 +399,7 @@ impl RawRgbaImage {
                     for x in 0..width as usize {
                         let s = s_row + x * 4;
                         let d = d_row + x * 4;
-                        if let Some((rm, gm, bm)) = bitfields {
+                        if let Some((rm, gm, bm, am)) = bitfields {
                             let px = u32::from_le_bytes([
                                 pixel_data[s],
                                 pixel_data[s + 1],
@@ -396,7 +409,11 @@ impl RawRgbaImage {
                             rgba[d] = extract_masked_channel(px, rm);
                             rgba[d + 1] = extract_masked_channel(px, gm);
                             rgba[d + 2] = extract_masked_channel(px, bm);
-                            rgba[d + 3] = 255;
+                            rgba[d + 3] = if am != 0 {
+                                extract_masked_channel(px, am)
+                            } else {
+                                255
+                            };
                         } else {
                             rgba[d] = pixel_data[s + 2];
                             rgba[d + 1] = pixel_data[s + 1];
@@ -460,6 +477,32 @@ impl RawRgbaImage {
     }
 }
 
+struct ZeroizingPngBuf(Zeroizing<Vec<u8>>);
+
+impl ZeroizingPngBuf {
+    fn with_capacity(cap: usize) -> Self {
+        Self(Zeroizing::new(Vec::with_capacity(cap)))
+    }
+}
+
+impl std::io::Write for ZeroizingPngBuf {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.0.len() + buf.len() > self.0.capacity() {
+            let new_cap = (self.0.len() + buf.len()).max(self.0.capacity() * 2);
+            let mut next = Vec::with_capacity(new_cap);
+            next.extend_from_slice(&self.0);
+            self.0.zeroize();
+            *self.0 = next;
+        }
+        self.0.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 fn zeroize_dynamic_image(img: &mut image::DynamicImage) {
     match img {
         image::DynamicImage::ImageLuma8(b) => b.as_flat_samples_mut().samples.zeroize(),
@@ -470,8 +513,8 @@ fn zeroize_dynamic_image(img: &mut image::DynamicImage) {
         image::DynamicImage::ImageLumaA16(b) => b.as_flat_samples_mut().samples.zeroize(),
         image::DynamicImage::ImageRgb16(b) => b.as_flat_samples_mut().samples.zeroize(),
         image::DynamicImage::ImageRgba16(b) => b.as_flat_samples_mut().samples.zeroize(),
-        image::DynamicImage::ImageRgb32F(b) => b.as_flat_samples_mut().samples.fill(0.0),
-        image::DynamicImage::ImageRgba32F(b) => b.as_flat_samples_mut().samples.fill(0.0),
+        image::DynamicImage::ImageRgb32F(b) => b.as_flat_samples_mut().samples.zeroize(),
+        image::DynamicImage::ImageRgba32F(b) => b.as_flat_samples_mut().samples.zeroize(),
         _ => {}
     }
 }
@@ -811,5 +854,45 @@ mod tests {
         let decoded =
             RawRgbaImage::decode_from_dib(&dib).expect("decode 32bit BI_ALPHABITFIELDS");
         assert_eq!(&*decoded.pixels, &[210, 40, 15, 255]);
+    }
+
+    #[test]
+    fn r24_aud_image_redactor_fixes_dib_pixel_limit_alpha_and_invalid_header() {
+        // AUD-29: 16384x16384 DIB が MAX_DECODE_PIXELS で拒否されること
+        let mut huge_dib = vec![0u8; 40];
+        huge_dib[0..4].copy_from_slice(&40u32.to_le_bytes());
+        huge_dib[4..8].copy_from_slice(&16_384i32.to_le_bytes());
+        huge_dib[8..12].copy_from_slice(&16_384i32.to_le_bytes());
+        huge_dib[12..14].copy_from_slice(&1u16.to_le_bytes());
+        huge_dib[14..16].copy_from_slice(&16u16.to_le_bytes());
+        assert!(RawRgbaImage::decode_from_dib(&huge_dib).is_err());
+
+        // AUD-30: BI_ALPHABITFIELDS の実アルファ保持および非連続アルファマスク拒否
+        let mut dib = vec![0u8; 40 + 16 + 4];
+        dib[0..4].copy_from_slice(&40u32.to_le_bytes());
+        dib[4..8].copy_from_slice(&1i32.to_le_bytes());
+        dib[8..12].copy_from_slice(&(-1i32).to_le_bytes());
+        dib[12..14].copy_from_slice(&1u16.to_le_bytes());
+        dib[14..16].copy_from_slice(&32u16.to_le_bytes());
+        dib[16..20].copy_from_slice(&6u32.to_le_bytes());
+        dib[40..44].copy_from_slice(&0x0000_00FFu32.to_le_bytes());
+        dib[44..48].copy_from_slice(&0x0000_FF00u32.to_le_bytes());
+        dib[48..52].copy_from_slice(&0x00FF_0000u32.to_le_bytes());
+        dib[52..56].copy_from_slice(&0xFF00_0000u32.to_le_bytes());
+        dib[56..60].copy_from_slice(&[210, 40, 15, 0]);
+        let decoded = RawRgbaImage::decode_from_dib(&dib).expect("transparent alpha preserved");
+        assert_eq!(&*decoded.pixels, &[210, 40, 15, 0]);
+
+        dib[52..56].copy_from_slice(&0x8000_0001u32.to_le_bytes());
+        assert!(RawRgbaImage::decode_from_dib(&dib).is_err());
+
+        // AUD-64: 不正ヘッダサイズ 44 の拒否
+        let mut bad_hdr = vec![0u8; 64];
+        bad_hdr[0..4].copy_from_slice(&44u32.to_le_bytes());
+        bad_hdr[4..8].copy_from_slice(&1i32.to_le_bytes());
+        bad_hdr[8..12].copy_from_slice(&1i32.to_le_bytes());
+        bad_hdr[12..14].copy_from_slice(&1u16.to_le_bytes());
+        bad_hdr[14..16].copy_from_slice(&32u16.to_le_bytes());
+        assert!(RawRgbaImage::decode_from_dib(&bad_hdr).is_err());
     }
 }

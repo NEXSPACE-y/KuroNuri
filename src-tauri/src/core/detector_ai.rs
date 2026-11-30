@@ -550,7 +550,7 @@ impl AdditiveSpanDetector for BuiltinAiDetector {
 
 fn check_timeout(start: Instant, timeout: Duration) -> Result<(), DetectorError> {
     let elapsed = start.elapsed();
-    if elapsed > timeout {
+    if timeout.is_zero() || elapsed > timeout {
         Err(DetectorError::TimeoutFailClosed {
             elapsed_ms: elapsed.as_millis(),
             limit_ms: timeout.as_millis() as u64,
@@ -576,10 +576,19 @@ const SENSITIVE_LABELS: &[&str] = &[
     "api_key",
     "apikey",
     "access_token",
+    "accesstoken",
     "auth_token",
+    "authtoken",
     "refresh_token",
+    "refreshtoken",
     "client_secret",
+    "clientsecret",
     "private_key",
+    "privatekey",
+    "dbpassword",
+    "secretkey",
+    "sessionid",
+    "bearertoken",
     "token",
     "pin",
     "パスワード",
@@ -599,6 +608,51 @@ const SENSITIVE_LABELS: &[&str] = &[
     "本名",
 ];
 
+fn label_proximity_ok(text: &str, anchor_end: usize, span_start: usize) -> bool {
+    span_start >= anchor_end
+        && span_start.saturating_sub(anchor_end) <= 128
+        && text[anchor_end..span_start]
+            .chars()
+            .all(|c| matches!(c, ' ' | '\t' | '\u{3000}' | ':' | '：' | '='))
+}
+
+fn personal_followup_limit(label: &str) -> u8 {
+    if label.ends_with("住所") {
+        5
+    } else {
+        4
+    }
+}
+
+fn matching_close_quote(open_q: char) -> Option<char> {
+    match open_q {
+        '"' => Some('"'),
+        '\'' => Some('\''),
+        '`' => Some('`'),
+        '「' => Some('」'),
+        '『' => Some('』'),
+        _ => None,
+    }
+}
+
+fn is_empty_quoted_rhs(token: &str) -> bool {
+    if !matches!(
+        token.chars().next_back(),
+        Some('"' | '\'' | '`' | '」' | '』')
+    ) {
+        return false;
+    }
+    for (idx, c) in token.char_indices() {
+        if matches!(c, '=' | ':' | '：') {
+            let rhs_raw = token[idx + c.len_utf8()..].trim();
+            if matches!(rhs_raw, "\"\"" | "''" | "``" | "「」" | "『』") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Stage 1: 単一パス O(n) 候補スパン抽出（バックトラッキング無し）
 fn extract_candidates_linear(
     text: &str,
@@ -611,7 +665,7 @@ fn extract_candidates_linear(
     let mut i = 0usize;
     let mut step_count = 0usize;
 
-    // `(近接窓の終端バイト位置, 個人情報ラベルか, 許可する残りパート数)`
+    // `(アンカー終端バイト位置, 個人情報ラベルか, 許可する残りパート数)`
     let mut recent_label_state: Option<(usize, bool, u8)> = None;
 
     while i < len {
@@ -625,6 +679,51 @@ fn extract_candidates_linear(
             Some(c) => c,
             None => break,
         };
+
+        // ラベル近接窓内でクォート開始なら同一行内の対応閉じクォートまで1スパン抽出 (AUD-22)
+        // ※ `'「'` 等の区切り記号スキップより先に判定する必要がある
+        if let Some((anchor_end, personal, _rem)) = recent_label_state {
+            if label_proximity_ok(text, anchor_end, i) {
+                if let Some(close_q) = matching_close_quote(ch) {
+                    let inner_start = i + ch.len_utf8();
+                    let limit_end = inner_start.saturating_add(256).min(len);
+                    let mut scan = inner_start;
+                    let mut close_pos: Option<usize> = None;
+                    while scan < limit_end {
+                        let Some(sc) = text[scan..].chars().next() else {
+                            break;
+                        };
+                        if matches!(sc, '\n' | '\r') {
+                            break;
+                        }
+                        if sc == close_q {
+                            close_pos = Some(scan);
+                            break;
+                        }
+                        scan += sc.len_utf8();
+                    }
+                    if let Some(c_pos) = close_pos {
+                        let inner_raw = &text[inner_start..c_pos];
+                        let trimmed_inner = inner_raw.trim();
+                        if !trimmed_inner.is_empty()
+                            && trimmed_inner.chars().count() >= if personal { 1 } else { 3 }
+                        {
+                            let s_off = trimmed_inner.as_ptr() as usize - text.as_ptr() as usize;
+                            candidates.push(CandidateSpan {
+                                start: s_off,
+                                end: s_off + trimmed_inner.len(),
+                                label_proximity: 1.0,
+                                structured_signal: 0.75,
+                                is_personal_info: personal,
+                            });
+                        }
+                        recent_label_state = None;
+                        i = c_pos + close_q.len_utf8();
+                        continue;
+                    }
+                }
+            }
+        }
 
         if is_token_delimiter(ch) {
             if is_clause_boundary(ch) {
@@ -652,6 +751,10 @@ fn extract_candidates_linear(
         i = span_end;
 
         let token = &text[span_start..span_end];
+        if is_empty_quoted_rhs(token) {
+            recent_label_state = None;
+            continue;
+        }
         let trimmed = trim_outer_quotes(token);
         if trimmed.is_empty() {
             recent_label_state = None;
@@ -661,7 +764,9 @@ fn extract_candidates_linear(
         let t_end = t_offset + trimmed.len();
 
         // `key=value` / `key:value` 形式の内部区切りチェック
-        if let Some((lhs, rhs, rhs_start)) = split_inline_assignment(trimmed, t_offset) {
+        if let Some((lhs, rhs, rhs_start)) =
+            split_inline_assignment(trimmed, t_offset, start_time, timeout)?
+        {
             if is_sensitive_label(lhs) && !rhs.is_empty() {
                 let personal = is_personal_info_label(lhs);
                 candidates.push(CandidateSpan {
@@ -672,7 +777,8 @@ fn extract_candidates_linear(
                     is_personal_info: personal,
                 });
                 if personal && !matches!(rhs, "です" | "ます") {
-                    recent_label_state = Some((t_end.saturating_add(16), true, 1));
+                    let rem_more = personal_followup_limit(lhs).saturating_sub(1);
+                    recent_label_state = Some((t_end, true, rem_more));
                 } else {
                     recent_label_state = None;
                 }
@@ -680,8 +786,8 @@ fn extract_candidates_linear(
             }
         }
 
-        // 無空白の日本語助詞連結（例: "パスワードはSecret123", "暗証番号は9876"）の抽出 (#21)
-        if let Some((rhs_start, rhs_end, personal, had_polite_suffix)) =
+        // 無空白の日本語助詞連結（例: "パスワードはSecret123", "本日はパスワードはSecret123です"）の抽出
+        if let Some((rhs_start, rhs_end, personal, had_polite_suffix, follow_rem)) =
             split_japanese_particle_assignment(trimmed, t_offset)
         {
             candidates.push(CandidateSpan {
@@ -691,8 +797,8 @@ fn extract_candidates_linear(
                 structured_signal: 0.75,
                 is_personal_info: personal,
             });
-            if personal && !had_polite_suffix {
-                recent_label_state = Some((t_end.saturating_add(16), true, 1));
+            if personal && !had_polite_suffix && follow_rem > 0 {
+                recent_label_state = Some((t_end, true, follow_rem));
             } else {
                 recent_label_state = None;
             }
@@ -711,15 +817,26 @@ fn extract_candidates_linear(
             });
             matched_uri = true;
         }
-        if extract_url_param_assignments(trimmed, t_offset, &mut candidates) {
+        if extract_url_param_assignments(trimmed, t_offset, &mut candidates, start_time, timeout)? {
             matched_uri = true;
         }
         if matched_uri {
+            if let Some((anchor_end, personal, rem)) = recent_label_state {
+                if rem > 0 && label_proximity_ok(text, anchor_end, span_start) {
+                    candidates.push(CandidateSpan {
+                        start: t_offset,
+                        end: t_end,
+                        label_proximity: 1.0,
+                        structured_signal: 0.75,
+                        is_personal_info: personal,
+                    });
+                }
+            }
             recent_label_state = None;
             continue;
         }
 
-        // ラベル自体であれば直後トークンへの近接窓を設定（全角記号・空白挟みに備え+16バイト）
+        // ラベル自体であれば直後トークンへの近接窓を設定
         let clean_label = trim_outer_quotes(
             trimmed
                 .trim_end_matches(|c| matches!(c, ':' | '：' | '=' | 'は' | 'を'))
@@ -727,42 +844,31 @@ fn extract_candidates_linear(
         );
         if is_sensitive_label(clean_label) {
             let personal = is_personal_info_label(clean_label);
-            recent_label_state =
-                Some((t_end.saturating_add(16), personal, if personal { 2 } else { 1 }));
+            let rem = if personal {
+                personal_followup_limit(clean_label)
+            } else {
+                1
+            };
+            recent_label_state = Some((span_end, personal, rem));
             continue;
         }
 
         // ラベル直後の単独区切り記号トークン (`:`, `：`, `=`) は近接窓を維持・延長する
-        if let Some((until, personal, rem)) = recent_label_state {
-            if span_start <= until && trimmed.chars().all(|c| matches!(c, ':' | '：' | '=')) {
-                recent_label_state = Some((t_end.saturating_add(16), personal, rem));
+        if let Some((anchor_end, personal, rem)) = recent_label_state {
+            if label_proximity_ok(text, anchor_end, span_start)
+                && trimmed.chars().all(|c| matches!(c, ':' | '：' | '='))
+            {
+                recent_label_state = Some((span_end, personal, rem));
                 continue;
             }
         }
 
-        if let Some((until, personal, rem)) = recent_label_state.take() {
+        if let Some((anchor_end, personal, rem)) = recent_label_state.take() {
             let min_chars = if personal { 1 } else { 3 };
             let excluded_personal_word = personal
                 && (trimmed.chars().all(|c| c.is_ascii_punctuation())
-                    || matches!(
-                        trimmed,
-                        "です"
-                            | "ます"
-                            | "でした"
-                            | "である"
-                            | "さん"
-                            | "様"
-                            | "殿"
-                            | "は"
-                            | "が"
-                            | "を"
-                            | "に"
-                            | "で"
-                            | "と"
-                            | "の"
-                            | "も"
-                    ));
-            if span_start <= until
+                    || is_personal_clause_break_token(trimmed));
+            if label_proximity_ok(text, anchor_end, span_start)
                 && rem > 0
                 && trimmed.chars().count() >= min_chars
                 && !excluded_personal_word
@@ -779,16 +885,20 @@ fn extract_candidates_linear(
                     is_personal_info: personal,
                 });
                 if personal && rem > 1 {
-                    recent_label_state = Some((t_end.saturating_add(16), true, rem - 1));
+                    recent_label_state = Some((span_end, true, rem - 1));
                 }
                 continue;
             }
         }
 
-        // ラベル近傍でない通常トークンは、文中の日本語助詞等に引っ張られないよう
-        // 連続する ASCII 非空白セグメント（長さ >= 12 bytes）を抽出して数値判定へ渡す
+        // ラベル近傍でない通常トークンは、連続する ASCII 非空白セグメント（長さ >= 12 bytes）を抽出して数値判定へ渡す
         let mut ascii_start: Option<usize> = None;
+        let mut ascii_steps = 0usize;
         for (rel_idx, c) in token.char_indices() {
+            ascii_steps += 1;
+            if ascii_steps & 1023 == 0 {
+                check_timeout(start_time, timeout)?;
+            }
             let is_ascii_tok_char = c.is_ascii_graphic() && !is_token_delimiter(c);
             if is_ascii_tok_char {
                 if ascii_start.is_none() {
@@ -865,9 +975,11 @@ fn is_personal_info_label(label: &str) -> bool {
 fn split_japanese_particle_assignment(
     token: &str,
     base_offset: usize,
-) -> Option<(usize, usize, bool, bool)> {
+) -> Option<(usize, usize, bool, bool, u8)> {
     for pat in ["は", "を"] {
-        if let Some((lhs, rhs_raw)) = token.split_once(pat) {
+        for (pat_idx, _) in token.match_indices(pat) {
+            let lhs = &token[..pat_idx];
+            let rhs_raw = &token[pat_idx + pat.len()..];
             let clean_lhs = trim_outer_quotes(
                 lhs.trim_end_matches(|c| matches!(c, ':' | '：' | '='))
                     .trim(),
@@ -892,7 +1004,8 @@ fn split_japanese_particle_assignment(
                 if valid_rhs {
                     let start = base_offset + (clean_rhs.as_ptr() as usize - token.as_ptr() as usize);
                     let end = start + clean_rhs.len();
-                    return Some((start, end, allow_non_ascii, had_polite_suffix));
+                    let follow_rem = personal_followup_limit(clean_lhs).saturating_sub(1);
+                    return Some((start, end, allow_non_ascii, had_polite_suffix, follow_rem));
                 }
             }
         }
@@ -904,34 +1017,41 @@ fn trim_outer_quotes(s: &str) -> &str {
     s.trim_matches(|c| matches!(c, '"' | '\'' | '`' | '「' | '」' | '『' | '』'))
 }
 
-fn split_inline_assignment(token: &str, base_offset: usize) -> Option<(&str, &str, usize)> {
+fn split_inline_assignment(
+    token: &str,
+    base_offset: usize,
+    start_time: Instant,
+    timeout: Duration,
+) -> Result<Option<(&str, &str, usize)>, DetectorError> {
+    let scheme_pos = token.find("://");
     let mut prev_sep_end = 0usize;
+    let mut steps = 0usize;
     for (idx, c) in token.char_indices() {
+        steps += 1;
+        if steps & 1023 == 0 {
+            check_timeout(start_time, timeout)?;
+        }
         if matches!(c, '=' | ':' | '：') {
             // URL (`scheme://...`) 本体の `:` 以降に差し掛かったら URI/クエリ専用抽出へ委譲する
-            if token[..idx].contains("://") {
+            if scheme_pos.is_some_and(|sp| idx >= sp) {
                 break;
             }
-            let rhs_raw = token[idx + c.len_utf8()..].trim();
-            if rhs_raw.starts_with("//") {
+            let after_sep = &token[idx + c.len_utf8()..];
+            if after_sep.trim_start().starts_with("//") {
                 break;
             }
-            let full_lhs = trim_outer_quotes(token[..idx].trim());
             let seg_lhs = trim_outer_quotes(token[prev_sep_end..idx].trim());
-            let rhs = trim_outer_quotes(rhs_raw);
-            let rhs_offset = base_offset + (rhs.as_ptr() as usize - token.as_ptr() as usize);
-            if !rhs.is_empty() {
-                if is_sensitive_label(seg_lhs) {
-                    return Some((seg_lhs, rhs, rhs_offset));
-                }
-                if is_sensitive_label(full_lhs) {
-                    return Some((full_lhs, rhs, rhs_offset));
+            if seg_lhs.len() >= 3 && is_sensitive_label(seg_lhs) {
+                let rhs = trim_outer_quotes(after_sep.trim());
+                if !rhs.is_empty() {
+                    let rhs_offset = base_offset + (rhs.as_ptr() as usize - token.as_ptr() as usize);
+                    return Ok(Some((seg_lhs, rhs, rhs_offset)));
                 }
             }
             prev_sep_end = idx + c.len_utf8();
         }
     }
-    None
+    Ok(None)
 }
 
 fn find_uri_credentials(token: &str, base_offset: usize) -> Option<(usize, usize)> {
@@ -955,17 +1075,22 @@ fn extract_url_param_assignments(
     token: &str,
     base_offset: usize,
     out: &mut Vec<CandidateSpan>,
-) -> bool {
+    start_time: Instant,
+    timeout: Duration,
+) -> Result<bool, DetectorError> {
     let Some(scheme_pos) = token.find("://") else {
-        return false;
+        return Ok(false);
     };
     let after_scheme = &token[scheme_pos + 3..];
     let Some(tail_rel) = after_scheme.find(['?', '#']) else {
-        return false;
+        return Ok(false);
     };
     let tail = &after_scheme[tail_rel + 1..];
     let mut found = false;
-    for seg in tail.split(['&', '?', '#']) {
+    for (idx, seg) in tail.split(['&', '?', '#']).enumerate() {
+        if idx & 1023 == 0 {
+            check_timeout(start_time, timeout)?;
+        }
         let Some((k_raw, v_raw)) = seg.split_once('=') else {
             continue;
         };
@@ -983,7 +1108,51 @@ fn extract_url_param_assignments(
             found = true;
         }
     }
-    found
+    Ok(found)
+}
+
+fn is_personal_clause_break_token(trimmed: &str) -> bool {
+    if matches!(
+        trimmed,
+        "です"
+            | "ます"
+            | "でした"
+            | "である"
+            | "さん"
+            | "様"
+            | "殿"
+            | "は"
+            | "が"
+            | "を"
+            | "に"
+            | "で"
+            | "と"
+            | "の"
+            | "も"
+    ) {
+        return true;
+    }
+    if trimmed.ends_with("です")
+        || trimmed.ends_with("ます")
+        || trimmed.ends_with("でした")
+        || trimmed.ends_with("である")
+    {
+        return true;
+    }
+    let mut chars = trimmed.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    let Some(second) = chars.next() else {
+        return false;
+    };
+    if matches!(first, 'が' | 'を' | 'に' | 'で' | 'と' | 'も' | 'へ') {
+        return true;
+    }
+    if first == 'は' && (('\u{4E00}'..='\u{9FFF}').contains(&second) || ('ァ'..='ヶ').contains(&second)) {
+        return true;
+    }
+    false
 }
 
 fn is_sensitive_label(s: &str) -> bool {
@@ -1003,7 +1172,13 @@ fn is_sensitive_label(s: &str) -> bool {
             && b[split_at - 1].is_ascii_alphabetic()
             && !(b[split_at - 1].is_ascii_lowercase() && b[split_at].is_ascii_uppercase())
         {
-            return false;
+            let is_all_upper_env = lbl.len() >= 5
+                && b.len() <= 128
+                && b.iter()
+                    .all(|&c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_');
+            if !is_all_upper_env {
+                return false;
+            }
         }
         true
     })
@@ -1016,17 +1191,18 @@ fn compute_numeric_features(
     start_time: Instant,
     timeout: Duration,
 ) -> Result<[f64; 8], DetectorError> {
-    let char_count = slice.chars().count().max(1);
-    let len_norm = (char_count as f64 / 40.0).clamp(0.0, 1.0);
-
     // 文字単位のシャノンエントロピー計算（O(span_len)・UTF-8多バイト文字による不当高スコアを防止）
     let mut char_counts: std::collections::HashMap<char, u32> = std::collections::HashMap::new();
+    let mut raw_char_count = 0usize;
     for (idx, ch) in slice.chars().enumerate() {
         if idx & 1023 == 0 {
             check_timeout(start_time, timeout)?;
         }
+        raw_char_count += 1;
         *char_counts.entry(ch).or_insert(0) += 1;
     }
+    let char_count = raw_char_count.max(1);
+    let len_norm = (char_count as f64 / 40.0).clamp(0.0, 1.0);
     let total = char_count as f64;
     let mut entropy = 0.0;
     for count in char_counts.values() {
@@ -1507,6 +1683,77 @@ mod tests {
                 .iter()
                 .any(|s| &frag[s.start..s.end] == "AbcDef12345"),
             "Fragment access_token missed: {sp_frag:?}"
+        );
+    }
+
+    #[test]
+    fn r24_aud_detector_ai_linear_time_particles_env_address_quotes_and_urls() {
+        let detector = BuiltinAiDetector::new();
+        let cfg = DetectorConfig::default();
+
+        // AUD-06: split_inline_assignment O(N^2) 回帰なし（200KBを1秒未満）
+        let long_colons = "a:b:".repeat(50_000);
+        let t0 = Instant::now();
+        let _ = detector.detect_spans(&long_colons, &cfg).expect("linear inline");
+        assert!(t0.elapsed() < Duration::from_secs(1), "O(N^2) regression");
+
+        // AUD-82: timeout_ms = 0 は短文でもフェイルクローズ
+        let zero_cfg = DetectorConfig {
+            timeout_ms: 0,
+            ..DetectorConfig::default()
+        };
+        assert!(matches!(
+            detector.detect_spans("abc", &zero_cfg),
+            Err(DetectorError::TimeoutFailClosed { .. })
+        ));
+
+        // AUD-18: 文頭に助詞がある日本語助詞連結
+        let ja_cases = [
+            ("本日はパスワードはSecret123です", "Secret123"),
+            ("私は氏名は山田太郎です", "山田太郎"),
+            ("今回は暗証番号は9876です", "9876"),
+        ];
+        for (input, secret) in ja_cases {
+            let sp = detector.detect_spans(input, &cfg).expect("ja particle");
+            assert!(
+                sp.iter().any(|s| input[s.start..s.end].contains(secret)),
+                "Particle missed ({input}): {sp:?}"
+            );
+        }
+
+        // AUD-19: 全大文字環境変数・連結小文字キー
+        let env = "DBPASSWORD=Secret1234 ACCESSTOKEN=Tok987654 CLIENTSECRET=ClSec999 accesstoken=TokLow12";
+        let sp_env = detector.detect_spans(env, &cfg).expect("env keys");
+        for expected in ["Secret1234", "Tok987654", "ClSec999", "TokLow12"] {
+            assert!(
+                sp_env.iter().any(|s| &env[s.start..s.end] == expected),
+                "Env key value missed ({expected}): {sp_env:?}"
+            );
+        }
+
+        // AUD-20 / AUD-21 / AUD-22: 多語住所・広い空白桁揃え・クォート内空白パスフレーズ
+        let multi = "住所: 東京都 港区 六本木1-2-3 テストビル501 / 氏名　　　　　　山田太郎 / password: \"My Secret Pass\"";
+        let sp_multi = detector.detect_spans(multi, &cfg).expect("multi span");
+        for expected in ["東京都", "港区", "六本木1-2-3", "テストビル501", "山田太郎", "My Secret Pass"] {
+            assert!(
+                sp_multi.iter().any(|s| &multi[s.start..s.end] == expected),
+                "Multi/space/quote missed ({expected}): {sp_multi:?}"
+            );
+        }
+
+        // AUD-56 / AUD-57: ラベル+空白+URL本体保護、インライン空クォート抑制
+        let url_label = "webhook_secret: https://internal.corp/hook?token=12345";
+        let sp_ul = detector.detect_spans(url_label, &cfg).expect("url label");
+        assert!(
+            sp_ul.iter().any(|s| &url_label[s.start..s.end] == "https://internal.corp/hook?token=12345"),
+            "Webhook URL body missed: {sp_ul:?}"
+        );
+
+        let empty_q = r#"password="" normalword"#;
+        let sp_eq = detector.detect_spans(empty_q, &cfg).expect("empty inline quote");
+        assert!(
+            !sp_eq.iter().any(|s| &empty_q[s.start..s.end] == "normalword"),
+            "Empty inline quote leaked to normalword: {sp_eq:?}"
         );
     }
 }
