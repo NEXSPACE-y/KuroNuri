@@ -32,10 +32,13 @@ export default function UnmaskViewer({
   const prevClearSeqRef = useRef<number>(vaultClearSeq);
   const hasUnmaskedRef = useRef<boolean>(false);
   const clearEpochRef = useRef<number>(0);
+  const viewerDeadlineRef = useRef<number | null>(null);
+  const clipDeadlineRef = useRef<number | null>(null);
   hasUnmaskedRef.current = Boolean(unmaskedText);
 
   const clearViewer = useCallback((alsoClearInput = false) => {
     clearEpochRef.current += 1;
+    viewerDeadlineRef.current = null;
     setUnmaskedText("");
     setViewerCountdown(0);
     setOneTimeConfirmed(false);
@@ -44,29 +47,53 @@ export default function UnmaskViewer({
     }
   }, []);
 
-  const hasClipCountdown = countdown > 0;
-  useEffect(() => {
-    if (!hasClipCountdown) return;
-    const timer = window.setInterval(() => {
-      setCountdown((c) => Math.max(0, c - 1));
-    }, 1000);
-    return () => window.clearInterval(timer);
-  }, [hasClipCountdown]);
-
-  const hasViewerCountdown = viewerCountdown > 0;
-  useEffect(() => {
-    if (!hasViewerCountdown) return;
-    const timer = window.setInterval(() => {
-      setViewerCountdown((c) => Math.max(0, c - 1));
-    }, 1000);
-    return () => window.clearInterval(timer);
-  }, [hasViewerCountdown]);
-
-  useEffect(() => {
-    if (viewerCountdown === 0 && hasUnmaskedRef.current) {
-      clearViewer();
+  const syncDeadlinesFromClock = useCallback(() => {
+    const now = Date.now();
+    const viewerDeadline = viewerDeadlineRef.current;
+    if (viewerDeadline !== null) {
+      const remViewer = Math.ceil((viewerDeadline - now) / 1000);
+      if (remViewer <= 0) {
+        if (hasUnmaskedRef.current || viewerDeadlineRef.current !== null) {
+          clearViewer(false);
+        }
+      } else {
+        setViewerCountdown(remViewer);
+      }
+    } else if (hasUnmaskedRef.current) {
+      clearViewer(false);
     }
-  }, [viewerCountdown, clearViewer]);
+
+    const clipDeadline = clipDeadlineRef.current;
+    if (clipDeadline !== null) {
+      const remClip = Math.ceil((clipDeadline - now) / 1000);
+      if (remClip <= 0) {
+        clipDeadlineRef.current = null;
+        setCountdown(0);
+      } else {
+        setCountdown(remClip);
+      }
+    }
+  }, [clearViewer]);
+
+  const hasClipCountdown = countdown > 0;
+  const hasUnmasked = Boolean(unmaskedText);
+  useEffect(() => {
+    if (!hasUnmasked && !hasClipCountdown) return;
+    syncDeadlinesFromClock();
+    const timer = window.setInterval(syncDeadlinesFromClock, 250);
+    const onResume = () => {
+      if (document.visibilityState === "visible") {
+        syncDeadlinesFromClock();
+      }
+    };
+    window.addEventListener("focus", onResume);
+    document.addEventListener("visibilitychange", onResume);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener("focus", onResume);
+      document.removeEventListener("visibilitychange", onResume);
+    };
+  }, [hasUnmasked, hasClipCountdown, syncDeadlinesFromClock]);
 
   // Vault 即時消去ボタン・バックエンドクリア通知・TTL 満了時に表示平文・入力欄を連動消去 (C-02 UI / R12)
   useEffect(() => {
@@ -116,6 +143,8 @@ export default function UnmaskViewer({
       document.removeEventListener("visibilitychange", onVisibilityChange);
       void unlistenHidden.then((fn) => fn());
       void unlistenVaultCleared.then((fn) => fn());
+      viewerDeadlineRef.current = null;
+      clipDeadlineRef.current = null;
       setMaskedInput("");
       setUnmaskedText("");
       setViewerCountdown(0);
@@ -152,6 +181,7 @@ export default function UnmaskViewer({
       ) {
         return;
       }
+      viewerDeadlineRef.current = Date.now() + VIEWER_AUTO_CLEAR_SECS * 1000;
       setUnmaskedText(restored);
       setViewerCountdown(VIEWER_AUTO_CLEAR_SECS);
       setOneTimeConfirmed(false);
@@ -174,6 +204,7 @@ export default function UnmaskViewer({
         oneTimeConfirmed,
         buttonRect,
       });
+      clipDeadlineRef.current = Date.now() + secs * 1000;
       setOneTimeConfirmed(false);
       setCountdown(secs);
       onVaultUpdated();
