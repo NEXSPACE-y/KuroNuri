@@ -103,10 +103,8 @@ export default function SecureInput({ t, vaultClearSeq, onStatusMessage, onVault
         rawText: rawInput,
         copyToClipboard,
       });
-      // バックエンド Vault は完了済みのため、フォーカス喪失による画面クリア前でも統計を更新する
-      if (mountedRef.current) {
-        onVaultUpdated();
-      }
+      // バックエンド Vault は完了済みのため、アンマウントやクリアに関わらず親 Vault 統計を更新する
+      onVaultUpdated();
       if (
         !mountedRef.current ||
         clearEpochRef.current !== epoch ||
@@ -158,10 +156,18 @@ export default function SecureInput({ t, vaultClearSeq, onStatusMessage, onVault
       />
 
       <div className="action-row">
-        <button className="btn btn-secondary" disabled={busy} onClick={() => void runMask(false)}>
+        <button
+          className="btn btn-secondary"
+          disabled={busy || !rawInput.trim()}
+          onClick={() => void runMask(false)}
+        >
           {t.secureRunMask}
         </button>
-        <button className="btn btn-primary" disabled={busy} onClick={() => void runMask(true)}>
+        <button
+          className="btn btn-primary"
+          disabled={busy || !rawInput.trim()}
+          onClick={() => void runMask(true)}
+        >
           {t.secureRunAndCopy}
         </button>
         <button

@@ -75,6 +75,14 @@ export interface UiMessages {
   startupWarningsTitle: string;
   settingsSaveBtn: string;
   settingsSavedMsg: string;
+  closeBannerLabel: string;
+  configLoadErrorMsg: string;
+  configReloadBtn: string;
+  valVaultTtl: string;
+  valClipAutoClear: string;
+  valAiTimeout: string;
+  valAiThreshold: string;
+  valBlockSize: string;
   dictTitle: string;
   dictDesc: string;
   dictPlaceholder: string;
@@ -171,6 +179,14 @@ const JP: UiMessages = {
   startupWarningsTitle: "起動時の設定・辞書読み込み警告",
   settingsSaveBtn: "設定を保存",
   settingsSavedMsg: "設定を config.toml へ保存しました。",
+  closeBannerLabel: "通知を閉じる",
+  configLoadErrorMsg: "設定 (config.toml) の読み込みが完了していないため、設定保存を安全側で停止しています。",
+  configReloadBtn: "設定を再読込",
+  valVaultTtl: "RAM Vault 有効期限は 1〜86400 の整数で指定してください。",
+  valClipAutoClear: "明示コピー自動消去は 1〜3600 の整数で指定してください。",
+  valAiTimeout: "判定AI タイムアウトは 10〜10000 ms の整数で指定してください。",
+  valAiThreshold: "判定AI Caution 閾値は 0.01〜1.0 の10進数で指定してください。",
+  valBlockSize: "ダミーモザイク ブロックサイズは 4〜128 の整数で指定してください。",
   dictTitle: "DPAPI 暗号化カスタム辞書 (dictionary.enc)",
   dictDesc: "社名・顧客名・プロジェクト名等を登録します。Windows DPAPI でユーザー紐付け暗号化され平文保存されません。",
   dictPlaceholder: "保護したい固有名詞を入力...",
@@ -269,6 +285,14 @@ const EN: UiMessages = {
   startupWarningsTitle: "Startup Configuration / Dictionary Warnings",
   settingsSaveBtn: "Save Settings",
   settingsSavedMsg: "Saved configuration to config.toml.",
+  closeBannerLabel: "Close notification",
+  configLoadErrorMsg: "Configuration (config.toml) has not loaded yet. Saving is disabled fail-closed.",
+  configReloadBtn: "Reload Settings",
+  valVaultTtl: "RAM Vault TTL must be an integer between 1 and 86400.",
+  valClipAutoClear: "Clipboard Auto-Clear must be an integer between 1 and 3600.",
+  valAiTimeout: "Detector AI Timeout must be an integer between 10 and 10000 ms.",
+  valAiThreshold: "Detector AI Caution Threshold must be a decimal number between 0.01 and 1.0.",
+  valBlockSize: "Dummy Mosaic Block Size must be an integer between 4 and 128.",
   dictTitle: "DPAPI Encrypted Dictionary (dictionary.enc)",
   dictDesc: "Terms are encrypted per Windows user via CryptProtectData. Never stored in plaintext.",
   dictPlaceholder: "Add confidential term...",

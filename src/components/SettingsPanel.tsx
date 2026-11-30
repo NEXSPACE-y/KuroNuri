@@ -7,8 +7,12 @@ import { AppConfig, DictStatusInfo, HardeningReport, ImageMaskMode, Language } f
 interface Props {
   t: UiMessages;
   config: AppConfig;
+  configLoaded: boolean;
+  configLoadError: string | null;
+  quickBusy: boolean;
   hardening: HardeningReport | null;
   onConfigUpdated: (cfg: AppConfig) => void;
+  onRetryLoadConfig: () => void;
   onStatusMessage: (msg: string, isError?: boolean) => void;
   onShowSnippingWarning: () => void;
   onWarningsUpdated: () => void;
@@ -73,14 +77,26 @@ function mergeExternalConfig(
 export default function SettingsPanel({
   t,
   config,
+  configLoaded,
+  configLoadError,
+  quickBusy,
   hardening,
   onConfigUpdated,
+  onRetryLoadConfig,
   onStatusMessage,
   onShowSnippingWarning,
   onWarningsUpdated,
 }: Props) {
   const [draft, setDraft] = useState<AppConfig>(config);
+  const [vaultTtlInput, setVaultTtlInput] = useState<string>(String(config.vault_ttl_secs));
+  const [clipAutoClearInput, setClipAutoClearInput] = useState<string>(
+    String(config.clipboard_auto_clear_secs)
+  );
+  const [aiTimeoutInput, setAiTimeoutInput] = useState<string>(String(config.ai_timeout_ms));
   const [thresholdInput, setThresholdInput] = useState<string>(String(config.ai_caution_threshold));
+  const [blockSizeInput, setBlockSizeInput] = useState<string>(
+    String(config.dummy_mosaic_block_size)
+  );
   const [dictTerms, setDictTerms] = useState<string[]>([]);
   const [dictStatus, setDictStatus] = useState<DictStatusInfo | null>(null);
   const [newTerm, setNewTerm] = useState("");
@@ -97,8 +113,20 @@ export default function SettingsPanel({
 
   useEffect(() => {
     setDraft((prev) => mergeExternalConfig(prev, config, dirtyKeysRef.current));
+    if (!dirtyKeysRef.current.has("vault_ttl_secs")) {
+      setVaultTtlInput(String(config.vault_ttl_secs));
+    }
+    if (!dirtyKeysRef.current.has("clipboard_auto_clear_secs")) {
+      setClipAutoClearInput(String(config.clipboard_auto_clear_secs));
+    }
+    if (!dirtyKeysRef.current.has("ai_timeout_ms")) {
+      setAiTimeoutInput(String(config.ai_timeout_ms));
+    }
     if (!dirtyKeysRef.current.has("ai_caution_threshold")) {
       setThresholdInput(String(config.ai_caution_threshold));
+    }
+    if (!dirtyKeysRef.current.has("dummy_mosaic_block_size")) {
+      setBlockSizeInput(String(config.dummy_mosaic_block_size));
     }
   }, [config]);
 
@@ -159,46 +187,44 @@ export default function SettingsPanel({
     };
   }, [refreshDict]);
 
-  const validateDraft = (d: AppConfig): string | null => {
-    const isEn = config.language === "en";
-    if (!Number.isInteger(d.vault_ttl_secs) || d.vault_ttl_secs < 1 || d.vault_ttl_secs > 86400) {
-      return isEn
-        ? "RAM Vault TTL must be an integer between 1 and 86400."
-        : "RAM Vault 有効期限は 1〜86400 の整数で指定してください。";
+  const parseStrictIntInRange = (raw: string, min: number, max: number): number | null => {
+    const trimmed = raw.trim();
+    if (!/^\d+$/.test(trimmed)) return null;
+    const num = Number(trimmed);
+    if (!Number.isSafeInteger(num) || num < min || num > max) return null;
+    return num;
+  };
+
+  const validateAndBuildDraft = (d: AppConfig): { next?: AppConfig; error?: string } => {
+    const ttl = parseStrictIntInRange(vaultTtlInput, 1, 86400);
+    if (ttl === null) return { error: t.valVaultTtl };
+
+    const autoClear = parseStrictIntInRange(clipAutoClearInput, 1, 3600);
+    if (autoClear === null) return { error: t.valClipAutoClear };
+
+    const aiTimeout = parseStrictIntInRange(aiTimeoutInput, 10, 10000);
+    if (aiTimeout === null) return { error: t.valAiTimeout };
+
+    const thTrim = thresholdInput.trim();
+    if (!/^\d+(\.\d+)?$/.test(thTrim)) return { error: t.valAiThreshold };
+    const threshold = Number(thTrim);
+    if (!Number.isFinite(threshold) || threshold < 0.01 || threshold > 1.0) {
+      return { error: t.valAiThreshold };
     }
-    if (
-      !Number.isInteger(d.clipboard_auto_clear_secs) ||
-      d.clipboard_auto_clear_secs < 1 ||
-      d.clipboard_auto_clear_secs > 3600
-    ) {
-      return isEn
-        ? "Clipboard Auto-Clear must be an integer between 1 and 3600."
-        : "明示コピー自動消去は 1〜3600 の整数で指定してください。";
-    }
-    if (!Number.isInteger(d.ai_timeout_ms) || d.ai_timeout_ms < 10 || d.ai_timeout_ms > 10000) {
-      return isEn
-        ? "Detector AI Timeout must be an integer between 10 and 10000 ms."
-        : "判定AI タイムアウトは 10〜10000 ms の整数で指定してください。";
-    }
-    if (
-      !Number.isFinite(d.ai_caution_threshold) ||
-      d.ai_caution_threshold < 0.01 ||
-      d.ai_caution_threshold > 1.0
-    ) {
-      return isEn
-        ? "Detector AI Caution Threshold must be between 0.01 and 1.0."
-        : "判定AI Caution 閾値は 0.01〜1.0 の有限値で指定してください。";
-    }
-    if (
-      !Number.isInteger(d.dummy_mosaic_block_size) ||
-      d.dummy_mosaic_block_size < 4 ||
-      d.dummy_mosaic_block_size > 128
-    ) {
-      return isEn
-        ? "Dummy Mosaic Block Size must be an integer between 4 and 128."
-        : "ダミーモザイク ブロックサイズは 4〜128 の整数で指定してください。";
-    }
-    return null;
+
+    const blockSize = parseStrictIntInRange(blockSizeInput, 4, 128);
+    if (blockSize === null) return { error: t.valBlockSize };
+
+    return {
+      next: {
+        ...d,
+        vault_ttl_secs: ttl,
+        clipboard_auto_clear_secs: autoClear,
+        ai_timeout_ms: aiTimeout,
+        ai_caution_threshold: threshold,
+        dummy_mosaic_block_size: blockSize,
+      },
+    };
   };
 
   const handleResetCorruptedDict = async () => {
@@ -208,9 +234,11 @@ export default function SettingsPanel({
     try {
       const list = await invoke<string[]>("reset_corrupted_dict");
       const status = await invoke<DictStatusInfo>("get_dict_status");
-      if (mountedRef.current && dictEpochRef.current === epoch) {
-        setDictTerms(list);
+      if (mountedRef.current) {
         setDictStatus(status);
+        if (dictEpochRef.current === epoch && document.visibilityState !== "hidden") {
+          setDictTerms(list);
+        }
       }
       onWarningsUpdated();
       onStatusMessage(t.dictResetDoneMsg);
@@ -222,19 +250,23 @@ export default function SettingsPanel({
   };
 
   const handleSaveConfig = async () => {
-    if (busy) return;
-    const errMsg = validateDraft(draft);
-    if (errMsg) {
-      onStatusMessage(errMsg, true);
+    if (busy || quickBusy || !configLoaded) return;
+    const { next, error } = validateAndBuildDraft(draft);
+    if (error || !next) {
+      onStatusMessage(error ?? t.valAiThreshold, true);
       return;
     }
     setBusy(true);
     try {
-      const saved = await invoke<AppConfig>("update_config", { newConfig: draft });
+      const saved = await invoke<AppConfig>("update_config", { newConfig: next });
       dirtyKeysRef.current.clear();
       if (mountedRef.current) {
         setDraft(saved);
+        setVaultTtlInput(String(saved.vault_ttl_secs));
+        setClipAutoClearInput(String(saved.clipboard_auto_clear_secs));
+        setAiTimeoutInput(String(saved.ai_timeout_ms));
         setThresholdInput(String(saved.ai_caution_threshold));
+        setBlockSizeInput(String(saved.dummy_mosaic_block_size));
       }
       onConfigUpdated(saved);
       onWarningsUpdated();
@@ -250,7 +282,7 @@ export default function SettingsPanel({
   };
 
   const handleAddTerm = async () => {
-    if (busy || !newTerm.trim()) return;
+    if (busy || dictStatus === null || dictStatus.corrupted || !newTerm.trim()) return;
     const epoch = ++dictEpochRef.current;
     setBusy(true);
     try {
@@ -262,7 +294,9 @@ export default function SettingsPanel({
       ) {
         setDictTerms(list);
       }
-      setNewTerm("");
+      if (mountedRef.current) {
+        setNewTerm("");
+      }
     } catch (e) {
       onStatusMessage(String(e), true);
     } finally {
@@ -271,7 +305,7 @@ export default function SettingsPanel({
   };
 
   const handleRemoveTerm = async (term: string) => {
-    if (busy || dictStatus?.corrupted) return;
+    if (busy || dictStatus === null || dictStatus.corrupted) return;
     const epoch = ++dictEpochRef.current;
     setBusy(true);
     try {
@@ -291,16 +325,31 @@ export default function SettingsPanel({
   };
 
   const statusBadge = (ok: boolean) => (ok ? "ACTIVE" : "COMPAT_SKIP");
+  const configEditDisabled = busy || quickBusy || !configLoaded;
+  const dictEditDisabled = busy || dictStatus === null || Boolean(dictStatus?.corrupted);
 
   return (
     <section className="panel settings-grid">
+      <div className="panel-header full-span">
+        <h2>{t.settingsTitle}</h2>
+      </div>
+      {!configLoaded && (
+        <div className="danger-banner full-span">
+          <p>{configLoadError ? `${t.configLoadErrorMsg} (${configLoadError})` : t.configLoadErrorMsg}</p>
+          <div className="action-row">
+            <button className="btn btn-secondary btn-sm" disabled={busy} onClick={onRetryLoadConfig}>
+              {t.configReloadBtn}
+            </button>
+          </div>
+        </div>
+      )}
       <div className="panel-card">
         <h3>{t.settingsGeneral}</h3>
         <div className="form-grid">
           <label>
             <span>{t.settingsLanguage}</span>
             <select
-              disabled={busy}
+              disabled={configEditDisabled}
               value={draft.language}
               onChange={(e) => patchDraft("language", e.target.value as Language)}
             >
@@ -313,7 +362,7 @@ export default function SettingsPanel({
             <input
               type="text"
               className="hotkey-input"
-              disabled={busy}
+              disabled={configEditDisabled}
               value={draft.capture_hotkey}
               onChange={(e) => patchDraft("capture_hotkey", e.target.value)}
               spellCheck={false}
@@ -327,7 +376,7 @@ export default function SettingsPanel({
             <input
               type="text"
               className="hotkey-input"
-              disabled={busy}
+              disabled={configEditDisabled}
               value={draft.text_mask_hotkey}
               onChange={(e) => patchDraft("text_mask_hotkey", e.target.value)}
               spellCheck={false}
@@ -341,7 +390,7 @@ export default function SettingsPanel({
             <input
               type="text"
               className="hotkey-input"
-              disabled={busy}
+              disabled={configEditDisabled}
               value={draft.unmask_hotkey}
               onChange={(e) => patchDraft("unmask_hotkey", e.target.value)}
               spellCheck={false}
@@ -353,46 +402,42 @@ export default function SettingsPanel({
           <label>
             <span>{t.settingsVaultTtl}</span>
             <input
-              type="number"
-              min={1}
-              max={86400}
-              disabled={busy}
-              value={Number.isFinite(draft.vault_ttl_secs) ? draft.vault_ttl_secs : ""}
+              type="text"
+              inputMode="numeric"
+              className="int-draft-input"
+              disabled={configEditDisabled}
+              value={vaultTtlInput}
               onChange={(e) => {
-                const raw = e.target.value;
-                patchDraft("vault_ttl_secs", raw === "" ? Number.NaN : Number(raw));
+                dirtyKeysRef.current.add("vault_ttl_secs");
+                setVaultTtlInput(e.target.value);
               }}
             />
           </label>
           <label>
             <span>{t.settingsClipAutoClear}</span>
             <input
-              type="number"
-              min={1}
-              max={3600}
-              disabled={busy}
-              value={
-                Number.isFinite(draft.clipboard_auto_clear_secs)
-                  ? draft.clipboard_auto_clear_secs
-                  : ""
-              }
+              type="text"
+              inputMode="numeric"
+              className="int-draft-input"
+              disabled={configEditDisabled}
+              value={clipAutoClearInput}
               onChange={(e) => {
-                const raw = e.target.value;
-                patchDraft("clipboard_auto_clear_secs", raw === "" ? Number.NaN : Number(raw));
+                dirtyKeysRef.current.add("clipboard_auto_clear_secs");
+                setClipAutoClearInput(e.target.value);
               }}
             />
           </label>
           <label>
             <span>{t.settingsAiTimeoutMs}</span>
             <input
-              type="number"
-              min={10}
-              max={10000}
-              disabled={busy}
-              value={Number.isFinite(draft.ai_timeout_ms) ? draft.ai_timeout_ms : ""}
+              type="text"
+              inputMode="numeric"
+              className="int-draft-input"
+              disabled={configEditDisabled}
+              value={aiTimeoutInput}
               onChange={(e) => {
-                const raw = e.target.value;
-                patchDraft("ai_timeout_ms", raw === "" ? Number.NaN : Number(raw));
+                dirtyKeysRef.current.add("ai_timeout_ms");
+                setAiTimeoutInput(e.target.value);
               }}
             />
           </label>
@@ -402,21 +447,18 @@ export default function SettingsPanel({
               type="text"
               inputMode="decimal"
               className="threshold-input"
-              disabled={busy}
+              disabled={configEditDisabled}
               value={thresholdInput}
               onChange={(e) => {
-                const raw = e.target.value;
-                setThresholdInput(raw);
-                const trimmed = raw.trim();
-                const parsed = trimmed === "" ? Number.NaN : Number(trimmed);
-                patchDraft("ai_caution_threshold", Number.isFinite(parsed) ? parsed : Number.NaN);
+                dirtyKeysRef.current.add("ai_caution_threshold");
+                setThresholdInput(e.target.value);
               }}
             />
           </label>
           <label>
             <span>{t.settingsDefaultMaskMode}</span>
             <select
-              disabled={busy}
+              disabled={configEditDisabled}
               value={draft.default_image_mask_mode}
               onChange={(e) =>
                 patchDraft("default_image_mask_mode", e.target.value as ImageMaskMode)
@@ -430,7 +472,7 @@ export default function SettingsPanel({
             <span>{t.settingsSolidFillColor}</span>
             <input
               type="color"
-              disabled={busy}
+              disabled={configEditDisabled}
               value={rgbaToHex(draft.solid_fill_rgba)}
               onChange={(e) => patchDraft("solid_fill_rgba", hexToOpaqueRgba(e.target.value))}
               aria-label={t.settingsSolidFillColor}
@@ -439,23 +481,21 @@ export default function SettingsPanel({
           <label>
             <span>{t.settingsBlockSize}</span>
             <input
-              type="number"
-              min={4}
-              max={128}
-              disabled={busy}
-              value={
-                Number.isFinite(draft.dummy_mosaic_block_size) ? draft.dummy_mosaic_block_size : ""
-              }
+              type="text"
+              inputMode="numeric"
+              className="int-draft-input"
+              disabled={configEditDisabled}
+              value={blockSizeInput}
               onChange={(e) => {
-                const raw = e.target.value;
-                patchDraft("dummy_mosaic_block_size", raw === "" ? Number.NaN : Number(raw));
+                dirtyKeysRef.current.add("dummy_mosaic_block_size");
+                setBlockSizeInput(e.target.value);
               }}
             />
           </label>
           <label className="checkbox-row">
             <input
               type="checkbox"
-              disabled={busy}
+              disabled={configEditDisabled}
               checked={draft.snipping_watch_enabled}
               onChange={(e) => patchDraft("snipping_watch_enabled", e.target.checked)}
             />
@@ -463,7 +503,11 @@ export default function SettingsPanel({
           </label>
         </div>
         <div className="action-row">
-          <button className="btn btn-primary" disabled={busy} onClick={() => void handleSaveConfig()}>
+          <button
+            className="btn btn-primary"
+            disabled={configEditDisabled}
+            onClick={() => void handleSaveConfig()}
+          >
             {t.settingsSaveBtn}
           </button>
         </div>
@@ -492,7 +536,7 @@ export default function SettingsPanel({
             value={newTerm}
             onChange={(e) => setNewTerm(e.target.value)}
             placeholder={t.dictPlaceholder}
-            disabled={busy || Boolean(dictStatus?.corrupted)}
+            disabled={dictEditDisabled}
             spellCheck={false}
             autoComplete="off"
             autoCorrect="off"
@@ -500,7 +544,7 @@ export default function SettingsPanel({
           />
           <button
             className="btn btn-primary"
-            disabled={busy || Boolean(dictStatus?.corrupted)}
+            disabled={dictEditDisabled || !newTerm.trim()}
             onClick={() => void handleAddTerm()}
           >
             {t.dictAddBtn}
@@ -512,7 +556,7 @@ export default function SettingsPanel({
               <span>{term}</span>
               <button
                 className="btn btn-danger btn-sm"
-                disabled={busy || Boolean(dictStatus?.corrupted)}
+                disabled={dictEditDisabled}
                 onClick={() => void handleRemoveTerm(term)}
               >
                 {t.dictDeleteBtn}

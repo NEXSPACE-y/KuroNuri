@@ -32,6 +32,8 @@ type UndoEntry =
 interface Props {
   t: UiMessages;
   config: AppConfig;
+  captureBusy: boolean;
+  onStartCapture: () => void;
   onStatusMessage: (msg: string, isError?: boolean) => void;
 }
 
@@ -43,7 +45,13 @@ function rgbaToHex(rgba: [number, number, number, number]): string {
   return `#${toHex(rgba[0])}${toHex(rgba[1])}${toHex(rgba[2])}`;
 }
 
-export default function ImageEditor({ t, config, onStatusMessage }: Props) {
+export default function ImageEditor({
+  t,
+  config,
+  captureBusy,
+  onStartCapture,
+  onStatusMessage,
+}: Props) {
   const configSolidHex = rgbaToHex(config.solid_fill_rgba);
 
   const [preview, setPreview] = useState<ImagePreviewResponse | null>(null);
@@ -61,7 +69,6 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
   const [dragCurrent, setDragCurrent] = useState<{ x: number; y: number } | null>(null);
   const [imgLoadedTick, setImgLoadedTick] = useState(0);
   const [busy, setBusy] = useState(false);
-  const [captureBusy, setCaptureBusy] = useState(false);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const loadedImgRef = useRef<HTMLImageElement | null>(null);
@@ -69,14 +76,38 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
   const activeGenerationRef = useRef<number | null>(null);
   const cropVersionRef = useRef(0);
   const mountedRef = useRef(true);
+  const undoStackRef = useRef<UndoEntry[]>([]);
   const dragStartRef = useRef<{ x: number; y: number } | null>(null);
   const dragCurrentRef = useRef<{ x: number; y: number } | null>(null);
   const dragStartClientRef = useRef<{ x: number; y: number } | null>(null);
   const dragCurrentClientRef = useRef<{ x: number; y: number } | null>(null);
+  const dragListenersCleanupRef = useRef<(() => void) | null>(null);
   const handleMouseMoveRef = useRef<(e: MouseEvent) => void>(() => {});
   const handleMouseUpRef = useRef<(e?: MouseEvent) => void>(() => {});
   const previewDecodeFailedMsgRef = useRef(t.editorPreviewDecodeFailed);
   previewDecodeFailedMsgRef.current = t.editorPreviewDecodeFailed;
+
+  const commitUndoStack = useCallback((next: UndoEntry[]) => {
+    undoStackRef.current = next;
+    setUndoStack(next);
+  }, []);
+
+  const detachDragListeners = useCallback(() => {
+    if (dragListenersCleanupRef.current) {
+      dragListenersCleanupRef.current();
+      dragListenersCleanupRef.current = null;
+    }
+  }, []);
+
+  const clearDragState = useCallback(() => {
+    detachDragListeners();
+    dragStartRef.current = null;
+    dragCurrentRef.current = null;
+    dragStartClientRef.current = null;
+    dragCurrentClientRef.current = null;
+    setDragStart(null);
+    setDragCurrent(null);
+  }, [detachDragListeners]);
 
   const clearCanvasBacking = useCallback(() => {
     const canvas = canvasRef.current;
@@ -100,19 +131,14 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
       loadedImgRef.current = null;
     }
     clearCanvasBacking();
-    dragStartRef.current = null;
-    dragCurrentRef.current = null;
-    dragStartClientRef.current = null;
-    dragCurrentClientRef.current = null;
-    setDragStart(null);
-    setDragCurrent(null);
+    clearDragState();
     setPreview(null);
     setRects([]);
-    setUndoStack([]);
+    commitUndoStack([]);
     setCropRect(null);
     setOcrSuggestions([]);
     setVisibleTiers(createDefaultVisibleTiers());
-  }, [clearCanvasBacking]);
+  }, [clearCanvasBacking, clearDragState, commitUndoStack]);
 
   const loadActivePreview = useCallback(async () => {
     const reqId = ++previewReqSeqRef.current;
@@ -130,18 +156,13 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
       }
       activeGenerationRef.current = data?.generation ?? null;
       cropVersionRef.current += 1;
-      dragStartRef.current = null;
-      dragCurrentRef.current = null;
-      dragStartClientRef.current = null;
-      dragCurrentClientRef.current = null;
-      setDragStart(null);
-      setDragCurrent(null);
+      clearDragState();
       if (!data) {
         clearCanvasBacking();
       }
       setPreview(data);
       setRects([]);
-      setUndoStack([]);
+      commitUndoStack([]);
       setCropRect(null);
       setOcrSuggestions([]);
       setVisibleTiers(createDefaultVisibleTiers());
@@ -150,7 +171,7 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
         onStatusMessage(String(e), true);
       }
     }
-  }, [clearCanvasBacking, onStatusMessage]);
+  }, [clearCanvasBacking, clearDragState, commitUndoStack, onStatusMessage]);
 
   useEffect(() => {
     setMode(config.default_image_mask_mode);
@@ -286,8 +307,12 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
         return;
       }
       loadedImgRef.current = null;
-      clearCanvasBacking();
-      onStatusMessage(previewDecodeFailedMsgRef.current, true);
+      if (mountedRef.current) {
+        releasePreviewImage();
+        onStatusMessage(previewDecodeFailedMsgRef.current, true);
+      } else {
+        clearCanvasBacking();
+      }
     };
     img.src = preview.png_data_url;
     return () => {
@@ -299,7 +324,7 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
         loadedImgRef.current = null;
       }
     };
-  }, [preview, clearCanvasBacking, onStatusMessage]);
+  }, [preview, clearCanvasBacking, releasePreviewImage, onStatusMessage]);
 
   useEffect(() => {
     drawCanvas();
@@ -321,19 +346,11 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
     canvasRef.current?.focus({ preventScroll: true });
   };
 
-  const clearDragState = useCallback(() => {
-    dragStartRef.current = null;
-    dragCurrentRef.current = null;
-    dragStartClientRef.current = null;
-    dragCurrentClientRef.current = null;
-    setDragStart(null);
-    setDragCurrent(null);
-  }, []);
-
   const handleMouseDown = (e: React.MouseEvent<HTMLCanvasElement>) => {
     if (!preview || busy || e.button !== 0) return;
     e.preventDefault();
     focusCanvas();
+    clearDragState();
     const pt = toCanvasCoordsFromClient(e.clientX, e.clientY);
     dragStartRef.current = pt;
     dragCurrentRef.current = pt;
@@ -341,6 +358,21 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
     dragCurrentClientRef.current = { x: e.clientX, y: e.clientY };
     setDragStart(pt);
     setDragCurrent(pt);
+
+    // React 再描画前にマウスを離されても mouseup を取りこぼさないよう即座に同期登録する
+    const onWindowMouseMove = (ev: MouseEvent) => handleMouseMoveRef.current(ev);
+    const onWindowMouseUp = (ev: MouseEvent) => handleMouseUpRef.current(ev);
+    const onWindowBlur = () => {
+      clearDragState();
+    };
+    window.addEventListener("mousemove", onWindowMouseMove);
+    window.addEventListener("mouseup", onWindowMouseUp);
+    window.addEventListener("blur", onWindowBlur);
+    dragListenersCleanupRef.current = () => {
+      window.removeEventListener("mousemove", onWindowMouseMove);
+      window.removeEventListener("mouseup", onWindowMouseUp);
+      window.removeEventListener("blur", onWindowBlur);
+    };
   };
 
   const handleMouseUp = (e?: MouseEvent) => {
@@ -364,9 +396,11 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
 
     if (busy) return;
 
-    // CSS ピクセル距離ベースのクリック扱い：crop モード時は OCR 採用を抑止し、高DPI/重なり枠を逆Z順＋上位層優先で採用
+    // CSS ピクセル距離ベースのクリック扱い：リリース実座標 (endPt) で逆Z順＋上位層優先ヒットテスト
     if (distCss < 5) {
       if (tool === "crop") return;
+      const hitX = endPt.x;
+      const hitY = endPt.y;
       let hitIdx = -1;
       for (const tier of OCR_TIERS) {
         if (!visibleTiers[tier]) continue;
@@ -374,10 +408,10 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
           const s = ocrSuggestions[idx];
           if (
             s.tier === tier &&
-            x >= s.x &&
-            x <= s.x + s.width &&
-            y >= s.y &&
-            y <= s.y + s.height
+            hitX >= s.x &&
+            hitX <= s.x + s.width &&
+            hitY >= s.y &&
+            hitY <= s.y + s.height
           ) {
             hitIdx = idx;
             break;
@@ -392,7 +426,7 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
           { x: picked.x, y: picked.y, width: picked.width, height: picked.height },
         ]);
         setOcrSuggestions((prev) => prev.filter((_, idx) => idx !== hitIdx));
-        setUndoStack((prev) => [...prev, { kind: "ocr", count: 1, restored: [picked] }]);
+        commitUndoStack([...undoStackRef.current, { kind: "ocr", count: 1, restored: [picked] }]);
       }
       return;
     }
@@ -404,17 +438,17 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
       cropVersionRef.current += 1;
       setCropRect({ x: baseX + x, y: baseY + y, width, height });
       setRects([]);
-      setUndoStack([]);
+      commitUndoStack([]);
       setOcrSuggestions([]);
       setVisibleTiers(createDefaultVisibleTiers());
       setTool("redact");
     } else if (width > 0 && height > 0) {
       setRects((prev) => [...prev, { x, y, width, height }]);
-      setUndoStack((prev) => [...prev, { kind: "manual", count: 1 }]);
+      commitUndoStack([...undoStackRef.current, { kind: "manual", count: 1 }]);
     }
   };
   handleMouseMoveRef.current = (e: MouseEvent) => {
-    if (!dragStartRef.current) return;
+    if (busy || !dragStartRef.current) return;
     const pt = toCanvasCoordsFromClient(e.clientX, e.clientY);
     dragCurrentRef.current = pt;
     dragCurrentClientRef.current = { x: e.clientX, y: e.clientY };
@@ -422,37 +456,20 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
   };
   handleMouseUpRef.current = handleMouseUp;
 
-  const isDragging = dragStart !== null;
-  useEffect(() => {
-    if (!isDragging) return;
-    const onWindowMouseMove = (e: MouseEvent) => handleMouseMoveRef.current(e);
-    const onWindowMouseUp = (e: MouseEvent) => handleMouseUpRef.current(e);
-    const onWindowBlur = () => {
-      clearDragState();
-    };
-    window.addEventListener("mousemove", onWindowMouseMove);
-    window.addEventListener("mouseup", onWindowMouseUp);
-    window.addEventListener("blur", onWindowBlur);
-    return () => {
-      window.removeEventListener("mousemove", onWindowMouseMove);
-      window.removeEventListener("mouseup", onWindowMouseUp);
-      window.removeEventListener("blur", onWindowBlur);
-    };
-  }, [isDragging, clearDragState]);
-
   const handleUndo = useCallback(() => {
     if (busy) return;
-    if (undoStack.length === 0) {
+    const currentStack = undoStackRef.current;
+    if (currentStack.length === 0) {
       setRects((prev) => prev.slice(0, -1));
       return;
     }
-    const last = undoStack[undoStack.length - 1];
-    setUndoStack((prev) => prev.slice(0, -1));
+    const last = currentStack[currentStack.length - 1];
+    commitUndoStack(currentStack.slice(0, -1));
     setRects((prev) => prev.slice(0, Math.max(0, prev.length - last.count)));
     if (last.kind === "ocr") {
       setOcrSuggestions((prev) => [...prev, ...last.restored]);
     }
-  }, [busy, undoStack]);
+  }, [busy, commitUndoStack]);
 
   const handleDiscard = useCallback(async () => {
     if (!preview || busy) return;
@@ -485,6 +502,7 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
 
   const handleCommit = useCallback(async () => {
     if (!preview || busy) return;
+    clearDragState();
     const targetGen = preview.generation;
     setBusy(true);
     try {
@@ -521,6 +539,7 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
     config.dummy_mosaic_block_size,
     onStatusMessage,
     releasePreviewImage,
+    clearDragState,
     t.editorCommittedMsg,
   ]);
 
@@ -541,6 +560,12 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
       ) {
         return;
       }
+      // 旧OCR結果の再出現による混乱を防ぐため、既存OCR由来Undo履歴は手動矩形Undoへ正規化する
+      commitUndoStack(
+        undoStackRef.current.map((entry) =>
+          entry.kind === "ocr" ? { kind: "manual", count: entry.count } : entry
+        )
+      );
       setOcrSuggestions(list);
       setVisibleTiers(createDefaultVisibleTiers());
       if (list.length === 0) {
@@ -571,7 +596,10 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
       ...targets.map((s) => ({ x: s.x, y: s.y, width: s.width, height: s.height })),
     ]);
     setOcrSuggestions((prev) => prev.filter((s) => s.tier !== tier));
-    setUndoStack((prev) => [...prev, { kind: "ocr", count: targets.length, restored: targets }]);
+    commitUndoStack([
+      ...undoStackRef.current,
+      { kind: "ocr", count: targets.length, restored: targets },
+    ]);
     focusCanvas();
   };
 
@@ -584,7 +612,10 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
       ...targets.map((s) => ({ x: s.x, y: s.y, width: s.width, height: s.height })),
     ]);
     setOcrSuggestions((prev) => prev.filter((s) => !visibleTiers[s.tier]));
-    setUndoStack((prev) => [...prev, { kind: "ocr", count: targets.length, restored: targets }]);
+    commitUndoStack([
+      ...undoStackRef.current,
+      { kind: "ocr", count: targets.length, restored: targets },
+    ]);
     focusCanvas();
   };
 
@@ -593,10 +624,8 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
       if (!preview || busy || e.isComposing) return;
       if (document.querySelector(".modal-backdrop")) return;
       const targetEl = e.target as HTMLElement | null;
-      const isTextEntry = Boolean(
-        targetEl?.closest(
-          "input:not([type='button']):not([type='submit']):not([type='checkbox']):not([type='color']), textarea, [contenteditable='true']"
-        )
+      const isInputOrControl = Boolean(
+        targetEl?.closest("input, textarea, select, [contenteditable='true']")
       );
       const isInteractive = Boolean(
         targetEl?.closest("input, textarea, select, button, a, [contenteditable='true']")
@@ -607,11 +636,19 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
           clearDragState();
           return;
         }
-        if (!isTextEntry && !targetEl?.closest("select")) {
+        if (!isInputOrControl) {
           e.preventDefault();
           void handleDiscard();
         }
-      } else if (e.key === "Enter" && !isInteractive) {
+      } else if (
+        e.key === "Enter" &&
+        !isInteractive &&
+        dragStartRef.current === null &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        !e.repeat
+      ) {
         e.preventDefault();
         void handleCommit();
       } else if (
@@ -619,7 +656,7 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
         !e.shiftKey &&
         !e.altKey &&
         e.key.toLowerCase() === "z" &&
-        !isTextEntry
+        !isInputOrControl
       ) {
         e.preventDefault();
         handleUndo();
@@ -628,22 +665,6 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [preview, busy, handleCommit, handleDiscard, handleUndo, clearDragState]);
-
-  const handleStartCapture = async () => {
-    if (captureBusy) return;
-    setCaptureBusy(true);
-    try {
-      await invoke("start_native_capture");
-    } catch (e) {
-      if (mountedRef.current) {
-        onStatusMessage(String(e), true);
-      }
-    } finally {
-      if (mountedRef.current) {
-        setCaptureBusy(false);
-      }
-    }
-  };
 
   const tierCounts: Record<OcrTier, number> = { 1: 0, 2: 0, 3: 0 };
   for (const s of ocrSuggestions) {
@@ -672,7 +693,7 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
           <button
             className="btn btn-primary"
             disabled={captureBusy}
-            onClick={() => void handleStartCapture()}
+            onClick={onStartCapture}
           >
             {t.editorStartCapture}
           </button>
@@ -728,7 +749,7 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
                   cropVersionRef.current += 1;
                   setCropRect(null);
                   setRects([]);
-                  setUndoStack([]);
+                  commitUndoStack([]);
                   setOcrSuggestions([]);
                   setVisibleTiers(createDefaultVisibleTiers());
                   focusCanvas();
