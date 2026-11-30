@@ -32,6 +32,7 @@ export default function UnmaskViewer({
   const prevClearSeqRef = useRef<number>(vaultClearSeq);
   const hasUnmaskedRef = useRef<boolean>(false);
   const clearEpochRef = useRef<number>(0);
+  const mountedRef = useRef<boolean>(true);
   const viewerDeadlineRef = useRef<number | null>(null);
   const clipDeadlineRef = useRef<number | null>(null);
   hasUnmaskedRef.current = Boolean(unmaskedText);
@@ -120,6 +121,7 @@ export default function UnmaskViewer({
   }, [vaultStats, clearViewer]);
 
   useEffect(() => {
+    mountedRef.current = true;
     const onBlur = () => clearViewer(false);
     const onVisibilityChange = () => {
       if (document.visibilityState === "hidden") {
@@ -137,6 +139,7 @@ export default function UnmaskViewer({
       clearViewer(true);
     });
     return () => {
+      mountedRef.current = false;
       clearEpochRef.current += 1;
       window.removeEventListener("blur", onBlur);
       window.removeEventListener("beforeprint", onBeforePrint);
@@ -175,6 +178,7 @@ export default function UnmaskViewer({
         buttonRect,
       });
       if (
+        !mountedRef.current ||
         clearEpochRef.current !== epoch ||
         document.visibilityState === "hidden" ||
         !document.hasFocus()
@@ -187,16 +191,21 @@ export default function UnmaskViewer({
       setOneTimeConfirmed(false);
       onVaultUpdated();
     } catch (err) {
-      clearViewer(false);
-      onStatusMessage(String(err), true);
+      if (mountedRef.current) {
+        clearViewer(false);
+        onStatusMessage(String(err), true);
+      }
     } finally {
-      setBusy(false);
+      if (mountedRef.current) {
+        setBusy(false);
+      }
     }
   };
 
   const handleCopy = async (e: MouseEvent<HTMLButtonElement>) => {
     if (!maskedInput.trim() || !oneTimeConfirmed || busy) return;
     const buttonRect = extractButtonRect(e);
+    const epoch = clearEpochRef.current;
     setBusy(true);
     try {
       const secs = await invoke<number>("copy_unmasked_with_auto_clear", {
@@ -204,14 +213,22 @@ export default function UnmaskViewer({
         oneTimeConfirmed,
         buttonRect,
       });
+      if (!mountedRef.current) return;
       clipDeadlineRef.current = Date.now() + secs * 1000;
-      setOneTimeConfirmed(false);
       setCountdown(secs);
       onVaultUpdated();
+      if (clearEpochRef.current === epoch) {
+        setOneTimeConfirmed(false);
+      }
     } catch (err) {
-      onStatusMessage(String(err), true);
+      if (mountedRef.current) {
+        clearViewer(false);
+        onStatusMessage(String(err), true);
+      }
     } finally {
-      setBusy(false);
+      if (mountedRef.current) {
+        setBusy(false);
+      }
     }
   };
 
