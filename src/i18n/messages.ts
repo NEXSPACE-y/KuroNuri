@@ -6,6 +6,7 @@ export interface UiMessages {
   navSecureInput: string;
   navUnmask: string;
   navSettings: string;
+  navTabsLabel: string;
   langToggle: string;
   quickMaskClipBtn: string;
   quickCaptureBtn: string;
@@ -36,10 +37,12 @@ export interface UiMessages {
   editorCommittedMsg: string;
   editorPreviewDecodeFailed: string;
   editorFillColorLabel: string;
+  editorMaskModeLabel: string;
   // Secure Input
   secureTitle: string;
   secureDesc: string;
   securePlaceholder: string;
+  secureInputLabel: string;
   secureRunMask: string;
   secureRunAndCopy: string;
   secureClearInputBtn: string;
@@ -49,6 +52,7 @@ export interface UiMessages {
   unmaskTitle: string;
   unmaskDesc: string;
   unmaskPlaceholder: string;
+  unmaskInputLabel: string;
   unmaskOneTimeCheck: string;
   unmaskRevealBtn: string;
   unmaskCopyBtn: string;
@@ -112,6 +116,7 @@ const JP: UiMessages = {
   navSecureInput: "セキュア入力欄",
   navUnmask: "アンマスクビューア",
   navSettings: "設定・暗号化辞書",
+  navTabsLabel: "機能タブ",
   langToggle: "EN へ切替",
   quickMaskClipBtn: "クリップボード即時マスク",
   quickCaptureBtn: "自前キャプチャ起動",
@@ -142,9 +147,11 @@ const JP: UiMessages = {
   editorCommittedMsg: "不可逆マスキングとメタデータ剥離を完了し、履歴除外フラグ付きでクリップボードへ書き込みました。",
   editorPreviewDecodeFailed: "画像プレビューのデコードに失敗しました",
   editorFillColorLabel: "塗りつぶし色",
+  editorMaskModeLabel: "画像マスク方式",
   secureTitle: "セキュア入力欄（クリップボード非経由）",
   secureDesc: "生テキストをクリップボードへ置かずに直接 Rust 要塞コアへ渡し、[KN:xxxxxx] 形式へ不可逆置換します。",
   securePlaceholder: "AIやチャットへ送りたい機密含むテキストを直接入力してください...",
+  secureInputLabel: "マスキング対象の入力テキスト",
   secureRunMask: "マスク生成のみ",
   secureRunAndCopy: "マスク生成して安全コピー",
   secureClearInputBtn: "入力・結果を即時消去",
@@ -154,6 +161,7 @@ const JP: UiMessages = {
   unmaskDesc:
     "WDA_EXCLUDEFROMCAPTURE 保護＋物理入力検証（LLKHF_INJECTED 拒否）を通過した場合のみ RAM Vault から復元表示します。",
   unmaskPlaceholder: "[KN:xxxxxx] を含むテキストを貼り付けてください...",
+  unmaskInputLabel: "復元対象のマスキング済みテキスト",
   unmaskOneTimeCheck: "物理マウスでワンタイム復元を確認しました（自動入力・合成入力を拒否）",
   unmaskRevealBtn: "専用ビューア内で復元表示",
   unmaskCopyBtn: "明示コピー（履歴除外＋自動消去）",
@@ -218,6 +226,7 @@ const EN: UiMessages = {
   navSecureInput: "Secure Input",
   navUnmask: "Unmask Viewer",
   navSettings: "Settings & Dict",
+  navTabsLabel: "Feature Tabs",
   langToggle: "Switch to JP",
   quickMaskClipBtn: "Mask Clipboard Text",
   quickCaptureBtn: "Native Capture",
@@ -248,9 +257,11 @@ const EN: UiMessages = {
   editorCommittedMsg: "Irreversible redaction and metadata stripping completed. Written to clipboard with history exclusion.",
   editorPreviewDecodeFailed: "Failed to decode image preview",
   editorFillColorLabel: "Fill Color",
+  editorMaskModeLabel: "Image Redaction Mode",
   secureTitle: "Secure Input Box (Clipboard-Bypassing)",
   secureDesc: "Masks sensitive spans directly in Rust core without exposing raw text to the OS clipboard.",
   securePlaceholder: "Enter raw text containing secrets directly here...",
+  secureInputLabel: "Source Text to Mask",
   secureRunMask: "Mask Only",
   secureRunAndCopy: "Mask & Safe Copy",
   secureClearInputBtn: "Clear Input Now",
@@ -260,6 +271,7 @@ const EN: UiMessages = {
   unmaskDesc:
     "Protected by WDA_EXCLUDEFROMCAPTURE and physical input validation (blocks LLKHF_INJECTED synthetic input).",
   unmaskPlaceholder: "Paste text containing [KN:xxxxxx] tokens...",
+  unmaskInputLabel: "Masked Text to Unmask",
   unmaskOneTimeCheck: "One-time physical confirmation (rejects synthetic/injected input)",
   unmaskRevealBtn: "Reveal in Protected Viewer",
   unmaskCopyBtn: "Explicit Copy (No History + Auto-Clear)",

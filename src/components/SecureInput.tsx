@@ -140,6 +140,7 @@ export default function SecureInput({ t, vaultClearSeq, onStatusMessage, onVault
 
       <textarea
         className="text-box"
+        aria-label={t.secureInputLabel}
         rows={7}
         disabled={busy}
         value={rawInput}
@@ -189,6 +190,7 @@ export default function SecureInput({ t, vaultClearSeq, onStatusMessage, onVault
           </div>
           <textarea
             className="text-box readonly"
+            aria-label={t.secureOutputLabel}
             rows={7}
             readOnly
             value={result.masked_text}

@@ -11,11 +11,39 @@ interface Props {
   configLoadError: string | null;
   quickBusy: boolean;
   hardening: HardeningReport | null;
+  onBusyChange?: (busy: boolean) => void;
   onConfigUpdated: (cfg: AppConfig) => void;
   onRetryLoadConfig: () => void;
   onStatusMessage: (msg: string, isError?: boolean) => void;
   onShowSnippingWarning: () => void;
   onWarningsUpdated: () => void;
+}
+
+const CONFIG_KEYS: Array<keyof AppConfig> = [
+  "language",
+  "capture_hotkey",
+  "text_mask_hotkey",
+  "unmask_hotkey",
+  "vault_ttl_secs",
+  "clipboard_auto_clear_secs",
+  "default_image_mask_mode",
+  "solid_fill_rgba",
+  "dummy_mosaic_block_size",
+  "snipping_watch_enabled",
+  "snipping_autosave_warned",
+  "ai_timeout_ms",
+  "ai_caution_threshold",
+  "max_ai_input_bytes",
+];
+
+function isConfigFieldEqual<K extends keyof AppConfig>(
+  a: AppConfig[K],
+  b: AppConfig[K]
+): boolean {
+  if (Array.isArray(a) && Array.isArray(b)) {
+    return a.length === b.length && a.every((v, i) => v === b[i]);
+  }
+  return a === b;
 }
 
 function rgbaToHex(rgba: [number, number, number, number]): string {
@@ -81,6 +109,7 @@ export default function SettingsPanel({
   configLoadError,
   quickBusy,
   hardening,
+  onBusyChange,
   onConfigUpdated,
   onRetryLoadConfig,
   onStatusMessage,
@@ -105,13 +134,36 @@ export default function SettingsPanel({
   const mountedRef = useRef(true);
   const dictEpochRef = useRef(0);
   const dirtyKeysRef = useRef<Set<keyof AppConfig>>(new Set());
+  const prevConfigRef = useRef<AppConfig>(config);
+
+  useEffect(() => {
+    onBusyChange?.(busy);
+  }, [busy, onBusyChange]);
+
+  useEffect(() => {
+    return () => {
+      onBusyChange?.(false);
+    };
+  }, [onBusyChange]);
 
   const patchDraft = <K extends keyof AppConfig>(key: K, value: AppConfig[K]) => {
-    dirtyKeysRef.current.add(key);
+    if (isConfigFieldEqual(value, config[key])) {
+      dirtyKeysRef.current.delete(key);
+    } else {
+      dirtyKeysRef.current.add(key);
+    }
     setDraft((prev) => ({ ...prev, [key]: value }));
   };
 
   useEffect(() => {
+    const prevExt = prevConfigRef.current;
+    for (const key of CONFIG_KEYS) {
+      if (!isConfigFieldEqual(prevExt[key], config[key])) {
+        dirtyKeysRef.current.delete(key);
+      }
+    }
+    prevConfigRef.current = config;
+
     setDraft((prev) => mergeExternalConfig(prev, config, dirtyKeysRef.current));
     if (!dirtyKeysRef.current.has("vault_ttl_secs")) {
       setVaultTtlInput(String(config.vault_ttl_secs));
@@ -408,7 +460,11 @@ export default function SettingsPanel({
               disabled={configEditDisabled}
               value={vaultTtlInput}
               onChange={(e) => {
-                dirtyKeysRef.current.add("vault_ttl_secs");
+                if (e.target.value.trim() === String(config.vault_ttl_secs)) {
+                  dirtyKeysRef.current.delete("vault_ttl_secs");
+                } else {
+                  dirtyKeysRef.current.add("vault_ttl_secs");
+                }
                 setVaultTtlInput(e.target.value);
               }}
             />
@@ -422,7 +478,11 @@ export default function SettingsPanel({
               disabled={configEditDisabled}
               value={clipAutoClearInput}
               onChange={(e) => {
-                dirtyKeysRef.current.add("clipboard_auto_clear_secs");
+                if (e.target.value.trim() === String(config.clipboard_auto_clear_secs)) {
+                  dirtyKeysRef.current.delete("clipboard_auto_clear_secs");
+                } else {
+                  dirtyKeysRef.current.add("clipboard_auto_clear_secs");
+                }
                 setClipAutoClearInput(e.target.value);
               }}
             />
@@ -436,7 +496,11 @@ export default function SettingsPanel({
               disabled={configEditDisabled}
               value={aiTimeoutInput}
               onChange={(e) => {
-                dirtyKeysRef.current.add("ai_timeout_ms");
+                if (e.target.value.trim() === String(config.ai_timeout_ms)) {
+                  dirtyKeysRef.current.delete("ai_timeout_ms");
+                } else {
+                  dirtyKeysRef.current.add("ai_timeout_ms");
+                }
                 setAiTimeoutInput(e.target.value);
               }}
             />
@@ -450,7 +514,11 @@ export default function SettingsPanel({
               disabled={configEditDisabled}
               value={thresholdInput}
               onChange={(e) => {
-                dirtyKeysRef.current.add("ai_caution_threshold");
+                if (e.target.value.trim() === String(config.ai_caution_threshold)) {
+                  dirtyKeysRef.current.delete("ai_caution_threshold");
+                } else {
+                  dirtyKeysRef.current.add("ai_caution_threshold");
+                }
                 setThresholdInput(e.target.value);
               }}
             />
@@ -487,7 +555,11 @@ export default function SettingsPanel({
               disabled={configEditDisabled}
               value={blockSizeInput}
               onChange={(e) => {
-                dirtyKeysRef.current.add("dummy_mosaic_block_size");
+                if (e.target.value.trim() === String(config.dummy_mosaic_block_size)) {
+                  dirtyKeysRef.current.delete("dummy_mosaic_block_size");
+                } else {
+                  dirtyKeysRef.current.add("dummy_mosaic_block_size");
+                }
                 setBlockSizeInput(e.target.value);
               }}
             />

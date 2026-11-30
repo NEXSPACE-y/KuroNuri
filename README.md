@@ -228,4 +228,5 @@ npx.cmd tauri build --no-bundle
 | :--- | :--- | :--- | :--- |
 | **Phase R35** | `feature/r35-audit3-core-detection-ocr-image` | `e661f10` | `text_masker.rs`, `detector_ai.rs`, `ocr_detector.rs`（13 件 / Rust テスト `112 + 6` 件 PASS） |
 | **Phase R36** | `feature/r36-audit3-vault-dict-config-t08` | `e89d155` | `unmask_vault.rs`, `encrypted_dict.rs`, `config.rs`, `security_audit.rs`（10 件 / Rust テスト `114 + 7` 件 PASS） |
-| **Phase R37** | `feature/r37-audit3-os-clipboard-capture-ipc` | 本コミット | `clipboard.rs`, `capture.rs`, `hardening.rs`, `main.rs`, `lib.rs`（12 件 / Rust テスト `117 + 7` 件 PASS） |
+| **Phase R37** | `feature/r37-audit3-os-clipboard-capture-ipc` | `d547aa1` | `clipboard.rs`, `capture.rs`, `hardening.rs`, `main.rs`, `lib.rs`（12 件 / Rust テスト `117 + 7` 件 PASS） |
+| **Phase R38** | `feature/r38-audit3-frontend-ui` | 本コミット | `styles.css`, `messages.ts`, `App.tsx`, `SettingsPanel.tsx`, `ImageEditor.tsx`, `SecureInput.tsx`, `UnmaskViewer.tsx`（9 件 / `npm.cmd run build` + 静的監査 `7` 件 PASS） |
