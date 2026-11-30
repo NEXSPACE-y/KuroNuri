@@ -125,6 +125,18 @@ fn detector_cfg_from(cfg: &AppConfig) -> DetectorConfig {
     }
 }
 
+fn should_emit_window_shown_on_resize(
+    is_visible: bool,
+    is_minimized: bool,
+    was_hidden: &std::sync::atomic::AtomicBool,
+) -> bool {
+    if is_minimized {
+        was_hidden.store(true, std::sync::atomic::Ordering::SeqCst);
+        return false;
+    }
+    is_visible && was_hidden.swap(false, std::sync::atomic::Ordering::SeqCst)
+}
+
 fn show_main_window_protected(app: &AppHandle, route: Option<&str>) {
     if let Some(win) = app.get_webview_window("main") {
         #[cfg(windows)]
@@ -1490,19 +1502,22 @@ pub fn run() {
                 let _ = window.hide();
             }
             WindowEvent::Resized(_) => {
-                if matches!(window.is_minimized(), Ok(true)) {
-                    window
-                        .app_handle()
-                        .state::<AppState>()
-                        .window_was_hidden
-                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                let is_minimized = matches!(window.is_minimized(), Ok(true));
+                let is_visible = matches!(window.is_visible(), Ok(true));
+                let state = window.app_handle().state::<AppState>();
+                if is_minimized {
+                    let _ = should_emit_window_shown_on_resize(
+                        is_visible,
+                        true,
+                        &state.window_was_hidden,
+                    );
                     let _ = window.app_handle().emit("kuronuri://window-hidden", true);
                 } else if matches!(window.is_minimized(), Ok(false))
-                    && window
-                        .app_handle()
-                        .state::<AppState>()
-                        .window_was_hidden
-                        .swap(false, std::sync::atomic::Ordering::SeqCst)
+                    && should_emit_window_shown_on_resize(
+                        is_visible,
+                        false,
+                        &state.window_was_hidden,
+                    )
                 {
                     let _ = window.app_handle().emit("kuronuri://window-shown", true);
                 }
@@ -1597,5 +1612,19 @@ mod tests {
         assert_eq!(warnings.len(), 2);
         assert!(warnings.iter().any(|w| w.contains("dictionary.enc")));
         assert!(warnings.iter().any(|w| w.contains("ホットキー")));
+    }
+
+    #[test]
+    fn r18_44_hidden_window_resize_does_not_emit_window_shown() {
+        let was_hidden = AtomicBool::new(true);
+
+        // 非表示のままリサイズされても window-shown を発火せず、was_hidden=true を維持すること
+        assert!(!should_emit_window_shown_on_resize(false, false, &was_hidden));
+        assert!(was_hidden.load(Ordering::SeqCst));
+
+        // 実際に可視化された後の復帰時のみ 1 回だけ true を返し、以降のリサイズでは重複発火しないこと
+        assert!(should_emit_window_shown_on_resize(true, false, &was_hidden));
+        assert!(!was_hidden.load(Ordering::SeqCst));
+        assert!(!should_emit_window_shown_on_resize(true, false, &was_hidden));
     }
 }
