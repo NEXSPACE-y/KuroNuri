@@ -20,7 +20,7 @@ pub enum ImageMaskMode {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct AppConfig {
     pub language: Language,
     pub capture_hotkey: String,
@@ -76,10 +76,10 @@ impl AppConfig {
             return Err("ai_timeout_ms は 10〜10000 ミリ秒の範囲で指定してください".into());
         }
         if !self.ai_caution_threshold.is_finite()
-            || self.ai_caution_threshold <= 0.0
+            || self.ai_caution_threshold < 0.01
             || self.ai_caution_threshold > 1.0
         {
-            return Err("ai_caution_threshold は 0.0 より大きく 1.0 以下で指定してください".into());
+            return Err("ai_caution_threshold は 0.01 以上 1.0 以下で指定してください".into());
         }
         if self.max_ai_input_bytes < 1024 || self.max_ai_input_bytes > 20_000_000 {
             return Err("max_ai_input_bytes は 1024〜20000000 の範囲で指定してください".into());
@@ -102,17 +102,29 @@ impl AppConfig {
     }
 
     pub fn load_or_default(path: &Path) -> Result<Self, String> {
-        let Some(meta) = check_regular_file_or_missing(path, "config.toml")? else {
+        let Some(file) = open_regular_file_for_read_or_missing(path, "config.toml")? else {
             return Ok(Self::default());
         };
+        let meta = file
+            .metadata()
+            .map_err(|e| format!("config.toml のハンドル属性確認に失敗しました: {e}"))?;
         if meta.len() > MAX_CONFIG_FILE_BYTES {
             return Err(format!(
                 "config.toml のファイルサイズが上限 ({MAX_CONFIG_FILE_BYTES} バイト) を超えています: {} バイト",
                 meta.len()
             ));
         }
-        let raw = fs::read_to_string(path)
+        let mut buf = Vec::with_capacity((meta.len() as usize).min(MAX_CONFIG_FILE_BYTES as usize));
+        file.take(MAX_CONFIG_FILE_BYTES + 1)
+            .read_to_end(&mut buf)
             .map_err(|e| format!("config.toml の読み込みに失敗しました: {e}"))?;
+        if (buf.len() as u64) > MAX_CONFIG_FILE_BYTES {
+            return Err(format!(
+                "config.toml の読み込みサイズが上限 ({MAX_CONFIG_FILE_BYTES} バイト) を超えています"
+            ));
+        }
+        let raw = String::from_utf8(buf)
+            .map_err(|e| format!("config.toml の UTF-8 デコードに失敗しました: {e}"))?;
         let parsed: Self = toml::from_str(&raw)
             .map_err(|e| format!("config.toml のパースに失敗しました: {e}"))?;
         parsed.validate()?;
@@ -121,7 +133,7 @@ impl AppConfig {
 
     pub fn save_to(&self, path: &Path) -> Result<(), String> {
         self.validate()?;
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent)
                 .map_err(|e| format!("設定ディレクトリ作成に失敗しました: {e}"))?;
         }
@@ -191,6 +203,51 @@ fn check_regular_file_or_missing(path: &Path, label: &str) -> Result<Option<fs::
     }
 }
 
+fn open_regular_file_for_read_or_missing(
+    path: &Path,
+    label: &str,
+) -> Result<Option<fs::File>, String> {
+    let Some(pre_meta) = check_regular_file_or_missing(path, label)? else {
+        return Ok(None);
+    };
+    if pre_meta.len() > MAX_CONFIG_FILE_BYTES {
+        return Err(format!(
+            "{label} のファイルサイズが上限 ({MAX_CONFIG_FILE_BYTES} バイト) を超えています: {} バイト",
+            pre_meta.len()
+        ));
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0);
+    }
+    let file = match opts.open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{label} のオープンに失敗しました: {e}")),
+    };
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("{label} のハンドル属性確認に失敗しました: {e}"))?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
+            return Err(format!(
+                "{label} がリパースポイント（シンボリックリンク）のため処理を拒否しました"
+            ));
+        }
+    }
+    if !meta.is_file() {
+        return Err(format!("{label} パスが通常ファイルではありません"));
+    }
+    Ok(Some(file))
+}
+
 fn write_new_file_atomically(path: &Path, bytes: &[u8], label: &str) -> Result<(), String> {
     let mut f = OpenOptions::new()
         .create_new(true)
@@ -210,17 +267,18 @@ fn write_new_file_atomically(path: &Path, bytes: &[u8], label: &str) -> Result<(
 
 /// 破損した `config.toml` を上書き前に一意な退避ファイルへ原子的 (`create_new`) に書き出して保全する
 pub fn backup_corrupted_config(path: &Path) -> Result<Option<PathBuf>, String> {
-    let Some(meta) = check_regular_file_or_missing(path, "config.toml")? else {
+    let Some(src) = open_regular_file_for_read_or_missing(path, "破損した config.toml")? else {
         return Ok(None);
     };
+    let meta = src
+        .metadata()
+        .map_err(|e| format!("破損した config.toml のハンドル属性確認に失敗しました: {e}"))?;
     if meta.len() > MAX_CONFIG_FILE_BYTES {
         return Err(format!(
             "破損した config.toml のファイルサイズが上限 ({MAX_CONFIG_FILE_BYTES} バイト) を超えているためバックアップを拒否しました: {} バイト",
             meta.len()
         ));
     }
-    let src = fs::File::open(path)
-        .map_err(|e| format!("破損した config.toml の読み込みに失敗しました: {e}"))?;
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -274,7 +332,32 @@ pub fn default_config_dir() -> PathBuf {
     if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
         return PathBuf::from(local).join("KuroNuri");
     }
-    std::env::temp_dir().join("KuroNuri")
+    if let (Some(hd), Some(hp)) = (
+        std::env::var_os("HOMEDRIVE").filter(|v| !v.is_empty()),
+        std::env::var_os("HOMEPATH").filter(|v| !v.is_empty()),
+    ) {
+        return PathBuf::from(hd)
+            .join(hp)
+            .join("AppData")
+            .join("Roaming")
+            .join("KuroNuri");
+    }
+    let safe_user: String = std::env::var("USERNAME")
+        .unwrap_or_else(|_| "localuser".to_string())
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .collect();
+    let suffix = if safe_user.is_empty() {
+        format!("pid-{}", std::process::id())
+    } else {
+        safe_user
+    };
+    if let Some(base) = std::env::var_os("ProgramData").filter(|v| !v.is_empty()) {
+        return PathBuf::from(base).join("KuroNuri-User").join(suffix);
+    }
+    std::env::current_dir()
+        .unwrap_or_else(|_| PathBuf::from("."))
+        .join(format!(".kuronuri-{suffix}"))
 }
 
 #[cfg(test)]
@@ -465,5 +548,21 @@ mod tests {
         assert!(!has_bak, "No .bak file should remain after rejection");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r25_aud_config_deny_unknown_fields_and_threshold_min() {
+        let mut cfg = AppConfig::default();
+        cfg.ai_caution_threshold = 0.005;
+        assert!(cfg.validate().is_err());
+
+        cfg.ai_caution_threshold = 0.01;
+        assert!(cfg.validate().is_ok());
+
+        let unknown_toml = "vault_ttl_secs = 600\nunknown_aud_field = 123\n";
+        assert!(
+            toml::from_str::<AppConfig>(unknown_toml).is_err(),
+            "unknown field must be rejected by deny_unknown_fields"
+        );
     }
 }

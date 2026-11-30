@@ -71,6 +71,7 @@ impl ProtectedMemorySlot {
             .map_err(|_| "Vault エントリ長が u32 を超過しました".to_string())?;
         let needed = 4usize
             .checked_add(plain.len())
+            .and_then(|n| n.checked_add(32))
             .ok_or_else(|| "Vault エントリサイズ上限を超過しました".to_string())?;
         let alloc_len = needed
             .div_ceil(block)
@@ -116,12 +117,20 @@ impl ProtectedMemorySlot {
             return Err("Vault 用メモリのスワップ禁止(VirtualLock)に失敗したため格納を拒否しました".to_string());
         }
 
+        let mut tag = Zeroizing::new([0u8; 32]);
+        let mut h = Sha256::new();
+        h.update(plain);
+        let digest = h.finalize_reset();
+        tag.copy_from_slice(&digest);
+
         unsafe {
             let buf = std::slice::from_raw_parts_mut(ptr, alloc_len);
             buf.fill(0);
             let len_bytes = plain_len_u32.to_le_bytes();
             buf[..4].copy_from_slice(&len_bytes);
             buf[4..4 + plain.len()].copy_from_slice(plain);
+            buf[4 + plain.len()..4 + plain.len() + 32].copy_from_slice(&*tag);
+            tag.zeroize();
 
             #[cfg(windows)]
             {
@@ -146,12 +155,25 @@ impl ProtectedMemorySlot {
         })
     }
 
+    fn locked_page_bytes_for_plain(plain_len: usize) -> Option<usize> {
+        let block = CRYPTPROTECTMEMORY_BLOCK_SIZE as usize;
+        let needed = 4usize.checked_add(plain_len)?.checked_add(32)?;
+        let alloc_len = needed.div_ceil(block).checked_mul(block)?;
+        alloc_len
+            .div_ceil(PAGE_SIZE_BYTES)
+            .checked_mul(PAGE_SIZE_BYTES)
+    }
+
     /// 一時バッファへ複製してから復号するため、スロット本体は常時暗号化状態を維持する
     fn unseal_temporarily(&self) -> Result<Zeroizing<Vec<u8>>, String> {
         if self.ptr.is_null() || self.alloc_len == 0 {
             return Err("Vault スロットは既にゼロクリアされています".to_string());
         }
+        // `work` が先に Drop されてゼロ化された後に `VirtualUnlock` されるようガードを先行宣言する
+        let mut _unlock_guard = WorkMemLockGuard::empty();
         let mut work = Zeroizing::new(vec![0u8; self.alloc_len]);
+        _unlock_guard.lock(work.as_ptr() as *const core::ffi::c_void, work.len())?;
+
         unsafe {
             std::ptr::copy_nonoverlapping(self.ptr, work.as_mut_ptr(), self.alloc_len);
             #[cfg(windows)]
@@ -168,8 +190,23 @@ impl ProtectedMemorySlot {
             return Err("Vault スロットヘッダが破損しています".to_string());
         }
         let stored_len = u32::from_le_bytes([work[0], work[1], work[2], work[3]]) as usize;
-        if stored_len != self.plain_len || 4 + stored_len > work.len() {
+        let digest_end = 4usize
+            .checked_add(stored_len)
+            .and_then(|n| n.checked_add(32))
+            .ok_or_else(|| "Vault スロット長整合性チェックでオーバーフローしました".to_string())?;
+        if stored_len != self.plain_len || digest_end > work.len() {
             return Err("Vault スロット長整合性チェックに失敗しました".to_string());
+        }
+        let mut h = Sha256::new();
+        h.update(&work[4..4 + stored_len]);
+        let actual = h.finalize_reset();
+        let expected = &work[4 + stored_len..digest_end];
+        let mut diff = 0u8;
+        for (a, b) in actual.iter().zip(expected.iter()) {
+            diff |= a ^ b;
+        }
+        if diff != 0 {
+            return Err("Vault スロット整合性ダイジェスト検証に失敗しました".to_string());
         }
         Ok(Zeroizing::new(work[4..4 + stored_len].to_vec()))
     }
@@ -221,8 +258,61 @@ pub struct VaultStats {
     pub wiped_generation: u64,
 }
 
+struct WorkMemLockGuard {
+    ptr: *const core::ffi::c_void,
+    len: usize,
+    locked: bool,
+}
+
+impl WorkMemLockGuard {
+    fn empty() -> Self {
+        Self {
+            ptr: std::ptr::null(),
+            len: 0,
+            locked: false,
+        }
+    }
+
+    fn lock(&mut self, ptr: *const core::ffi::c_void, len: usize) -> Result<(), String> {
+        if len == 0 {
+            return Ok(());
+        }
+        #[cfg(windows)]
+        {
+            let ok = unsafe { try_virtual_lock_with_working_set_expand(ptr, len) };
+            if !ok {
+                return Err("Vault 一時復号バッファの VirtualLock に失敗したため復号を拒否しました".to_string());
+            }
+            self.ptr = ptr;
+            self.len = len;
+            self.locked = true;
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (ptr, len);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for WorkMemLockGuard {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        if self.locked && !self.ptr.is_null() && self.len > 0 {
+            unsafe {
+                let _ = VirtualUnlock(self.ptr, self.len);
+            }
+        }
+        self.ptr = std::ptr::null();
+        self.len = 0;
+        self.locked = false;
+    }
+}
+
 const MAX_VAULT_ENTRIES: usize = 8_192;
 const MAX_VAULT_TOTAL_BYTES: usize = 32 * 1024 * 1024;
+const PAGE_SIZE_BYTES: usize = 4096;
+const MAX_VAULT_LOCKED_BYTES: usize = 64 * 1024 * 1024;
 const MAX_UNMASK_INPUT_BYTES: usize = 20 * 1024 * 1024;
 const MAX_UNMASK_OUTPUT_BYTES: usize = 20 * 1024 * 1024;
 const MAX_TOKEN_RETRIES: usize = 128;
@@ -233,6 +323,7 @@ pub struct UnmaskVault {
     digest_to_token: HashMap<[u8; 32], String>,
     token_to_slot: HashMap<String, ProtectedMemorySlot>,
     total_plain_bytes: usize,
+    total_locked_bytes: usize,
     ttl: Duration,
     last_activity: Instant,
     wiped_generation: u64,
@@ -254,6 +345,7 @@ impl UnmaskVault {
             digest_to_token: HashMap::new(),
             token_to_slot: HashMap::new(),
             total_plain_bytes: 0,
+            total_locked_bytes: 0,
             ttl: Duration::from_secs(ttl_secs.max(1)),
             last_activity: Instant::now(),
             wiped_generation: 0,
@@ -262,13 +354,14 @@ impl UnmaskVault {
 
     pub fn set_ttl_secs(&mut self, ttl_secs: u64) {
         self.ttl = Duration::from_secs(ttl_secs.max(1));
+        self.purge_if_expired();
     }
 
     fn keyed_digest(&self, plain: &[u8]) -> [u8; 32] {
         let mut hasher = Sha256::new();
         hasher.update(&*self.session_hmac_key);
         hasher.update(plain);
-        let res = hasher.finalize();
+        let res = hasher.finalize_reset();
         let mut out = [0u8; 32];
         out.copy_from_slice(&res);
         out
@@ -339,9 +432,23 @@ impl UnmaskVault {
             "トークン生成の衝突が上限に達しました。Vault をクリアしてください".to_string()
         })?;
 
+        let slot_locked_bytes = ProtectedMemorySlot::locked_page_bytes_for_plain(secret_plain.len())
+            .ok_or_else(|| "Vault ページロックサイズ計算がオーバーフローしました".to_string())?;
+        let next_locked = self
+            .total_locked_bytes
+            .checked_add(slot_locked_bytes)
+            .filter(|&n| n <= MAX_VAULT_LOCKED_BYTES)
+            .ok_or_else(|| {
+                format!(
+                    "Vault の累積 VirtualLock 容量が上限 ({} MB) を超えます。クリアしてから再実行してください",
+                    MAX_VAULT_LOCKED_BYTES / (1024 * 1024)
+                )
+            })?;
+
         let slot = ProtectedMemorySlot::seal(secret_plain.as_bytes())?;
         self.last_activity = now;
         self.total_plain_bytes = next_total;
+        self.total_locked_bytes = next_locked;
         self.digest_to_token.insert(digest, token.clone());
         self.token_to_slot.insert(token.clone(), slot);
         Ok(token)
@@ -451,11 +558,14 @@ impl UnmaskVault {
             tok_key.zeroize();
             slot.secure_wipe_and_free();
         }
+        self.token_to_slot = HashMap::new();
         for (mut digest_key, mut tok_val) in self.digest_to_token.drain() {
             digest_key.zeroize();
             tok_val.zeroize();
         }
+        self.digest_to_token = HashMap::new();
         self.total_plain_bytes = 0;
+        self.total_locked_bytes = 0;
         // セッション鍵も更新して過去のダイジェストを無効化
         self.session_hmac_key.zeroize();
         OsRng.fill_bytes(&mut *self.session_hmac_key);
@@ -687,5 +797,38 @@ mod tests {
                 .remaining_ttl_secs,
             0
         );
+    }
+
+    #[test]
+    fn r25_aud_vault_integrity_digest_locked_bytes_and_set_ttl_purge() {
+        let mut vault = UnmaskVault::new(600);
+        let tok = vault
+            .store_or_get_token("VaultIntegritySecret-01")
+            .expect("store secret");
+        assert!(vault.total_locked_bytes >= PAGE_SIZE_BYTES);
+
+        // 改ざんされた暗号化領域では長さが一致しても復号/整合性検証が拒否されること
+        if let Some(slot) = vault.token_to_slot.get_mut(&tok) {
+            unsafe {
+                let first = std::ptr::read_volatile(slot.ptr);
+                std::ptr::write_volatile(slot.ptr, first ^ 0xFF);
+            }
+        }
+        assert!(
+            vault.unmask_text(&tok).is_err(),
+            "tampered slot must fail integrity verification"
+        );
+        vault.clear();
+        assert_eq!(vault.total_locked_bytes, 0);
+
+        // set_ttl_secs(1) を期限経過後に呼ぶと即時 purge されること
+        let old = Instant::now() - Duration::from_secs(5);
+        let _t2 = vault
+            .store_or_get_token_at("ExpiredAfterShrink", old)
+            .expect("store at old time");
+        vault.last_activity = old;
+        vault.set_ttl_secs(1);
+        assert_eq!(vault.stats().entry_count, 0);
+        assert_eq!(vault.total_locked_bytes, 0);
     }
 }

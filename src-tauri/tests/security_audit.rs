@@ -53,11 +53,19 @@ fn t08_security_audit_passes_all_static_checks() {
     ];
 
     // 1. Cargo.toml に禁止ネットワーク・外部LLMクレートが 0件であること
+    let active_cargo_toml: String = cargo_toml
+        .lines()
+        .map(|l| l.split('#').next().unwrap_or(""))
+        .collect::<Vec<_>>()
+        .join("\n");
     for crate_name in forbidden_crates {
         let toml_pat = format!("{crate_name} ");
         let toml_eq = format!("{crate_name}=");
+        let toml_tbl = format!("[dependencies.{crate_name}]");
         assert!(
-            !cargo_toml.contains(&toml_pat) && !cargo_toml.contains(&toml_eq),
+            !active_cargo_toml.contains(&toml_pat)
+                && !active_cargo_toml.contains(&toml_eq)
+                && !active_cargo_toml.contains(&toml_tbl),
             "Cargo.toml に禁止クレート '{crate_name}' が含まれています"
         );
     }
@@ -245,21 +253,31 @@ fn t08_security_audit_passes_all_static_checks() {
     // 6. Vault がディスク書き出し API を一切持たず、辞書が平文ファイル保存を行わないこと
     let vault_src = fs::read_to_string(manifest_dir.join("src/core/unmask_vault.rs"))
         .expect("read unmask_vault.rs");
-    for fs_api in ["std::fs", "File::create", "OpenOptions", "fs::write"] {
+    let vault_code = strip_comments_preserving_lines(&vault_src, false);
+    for fs_api in [
+        "std::fs",
+        "File::create",
+        "OpenOptions",
+        "fs::write",
+        "CreateFileW",
+        "CreateFileA",
+        "WriteFile",
+    ] {
         assert!(
-            !vault_src.contains(fs_api),
+            !vault_code.contains(fs_api),
             "unmask_vault.rs にディスク書き出し API '{fs_api}' が含まれています"
         );
     }
 
     let dict_src = fs::read_to_string(manifest_dir.join("src/storage/encrypted_dict.rs"))
         .expect("read encrypted_dict.rs");
+    let dict_code = strip_comments_preserving_lines(&dict_src, false);
     assert!(
-        dict_src.contains("CryptProtectData") && dict_src.contains("CryptUnprotectData"),
+        dict_code.contains("CryptProtectData") && dict_code.contains("CryptUnprotectData"),
         "encrypted_dict.rs で DPAPI が使用されていません"
     );
     assert!(
-        !dict_src.contains("dictionary.json") && !dict_src.contains("dictionary.txt"),
+        !dict_code.contains("dictionary.json") && !dict_code.contains("dictionary.txt"),
         "encrypted_dict.rs に平文辞書ファイル参照が含まれています"
     );
 
@@ -299,49 +317,96 @@ fn t08_security_audit_passes_all_static_checks() {
         csp.contains("frame-ancestors 'none'"),
         "tauri.conf.json の CSP に frame-ancestors 'none' が設定されていません"
     );
-    assert_ne!(
-        tauri_conf_json
-            .pointer("/app/security/dangerousDisableAssetCspModification")
-            .and_then(|v| v.as_bool()),
-        Some(true),
-        "tauri.conf.json で dangerousDisableAssetCspModification が有効化されています"
-    );
-    let visible = tauri_conf_json
-        .pointer("/app/windows/0/visible")
-        .and_then(|v| v.as_bool())
-        .expect("app.windows[0].visible present");
-    assert!(
-        !visible,
-        "tauri.conf.json のメインウィンドウ初期状態が visible: false になっていません"
-    );
+    for danger_key in [
+        "dangerousDisableAssetCspModification",
+        "dangerous-disable-asset-csp-modification",
+    ] {
+        if let Some(val) = tauri_conf_json.pointer(&format!("/app/security/{danger_key}")) {
+            assert_eq!(
+                val,
+                &serde_json::Value::Bool(false),
+                "tauri.conf.json の {danger_key} が false 以外で無効化されています: {val}"
+            );
+        }
+    }
+    if let Some(asset_enable) = tauri_conf_json.pointer("/app/security/assetProtocol/enable") {
+        assert_ne!(
+            asset_enable.as_bool(),
+            Some(true),
+            "tauri.conf.json で assetProtocol.enable が有効化されています"
+        );
+    }
+    if let Some(dev_csp) = tauri_conf_json
+        .pointer("/app/security/devCsp")
+        .and_then(|v| v.as_str())
+    {
+        assert!(
+            dev_csp.contains("connect-src 'none'")
+                && !dev_csp.contains("'unsafe-inline'")
+                && !dev_csp.contains("'unsafe-eval'")
+                && !dev_csp.contains("blob:"),
+            "tauri.conf.json の devCsp が厳格 CSP 要件を満たしていません"
+        );
+    }
+    let cap_list = tauri_conf_json
+        .pointer("/app/security/capabilities")
+        .and_then(|v| v.as_array())
+        .expect("app.security.capabilities present");
     assert_eq!(
-        tauri_conf_json
-            .pointer("/app/windows/0/incognito")
-            .and_then(|v| v.as_bool()),
-        Some(true),
-        "tauri.conf.json のメインウィンドウが incognito: true になっていません"
+        cap_list
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect::<Vec<_>>(),
+        vec!["default"],
+        "tauri.conf.json の capabilities は [\"default\"] のみに限定する必要があります"
     );
-    assert_eq!(
-        tauri_conf_json
-            .pointer("/app/windows/0/generalAutofillEnabled")
-            .and_then(|v| v.as_bool()),
-        Some(false),
-        "tauri.conf.json のメインウィンドウで generalAutofillEnabled: false が設定されていません"
-    );
-    assert_eq!(
-        tauri_conf_json
-            .pointer("/app/windows/0/create")
-            .and_then(|v| v.as_bool()),
-        Some(false),
-        "tauri.conf.json のメインウィンドウで create: false が設定されていません"
-    );
-    assert_eq!(
-        tauri_conf_json
-            .pointer("/app/windows/0/devtools")
-            .and_then(|v| v.as_bool()),
-        Some(false),
-        "tauri.conf.json のメインウィンドウで devtools: false が設定されていません"
-    );
+    let windows = tauri_conf_json
+        .pointer("/app/windows")
+        .and_then(|v| v.as_array())
+        .expect("app.windows array present");
+    assert!(!windows.is_empty(), "app.windows が空です");
+    for (idx, win) in windows.iter().enumerate() {
+        assert_eq!(
+            win.get("visible").and_then(|v| v.as_bool()),
+            Some(false),
+            "app.windows[{idx}].visible が false になっていません"
+        );
+        assert_eq!(
+            win.get("incognito").and_then(|v| v.as_bool()),
+            Some(true),
+            "app.windows[{idx}].incognito が true になっていません"
+        );
+        assert_eq!(
+            win.get("generalAutofillEnabled").and_then(|v| v.as_bool()),
+            Some(false),
+            "app.windows[{idx}].generalAutofillEnabled が false になっていません"
+        );
+        assert_eq!(
+            win.get("create").and_then(|v| v.as_bool()),
+            Some(false),
+            "app.windows[{idx}].create が false になっていません"
+        );
+        assert_eq!(
+            win.get("devtools").and_then(|v| v.as_bool()),
+            Some(false),
+            "app.windows[{idx}].devtools が false になっていません"
+        );
+        assert_eq!(
+            win.get("dragDropEnabled").and_then(|v| v.as_bool()),
+            Some(false),
+            "app.windows[{idx}].dragDropEnabled が false になっていません"
+        );
+        assert_eq!(
+            win.get("zoomHotkeysEnabled").and_then(|v| v.as_bool()),
+            Some(false),
+            "app.windows[{idx}].zoomHotkeysEnabled が false になっていません"
+        );
+        assert_eq!(
+            win.get("browserExtensionsEnabled").and_then(|v| v.as_bool()),
+            Some(false),
+            "app.windows[{idx}].browserExtensionsEnabled が false になっていません"
+        );
+    }
     let lib_rs = fs::read_to_string(manifest_dir.join("src/lib.rs")).expect("read lib.rs");
     assert!(
         lib_rs.contains(".browser_accelerator_keys(false)"),
@@ -353,22 +418,33 @@ fn t08_security_audit_passes_all_static_checks() {
         "styles.css に @media print による印刷遮断ルールが設定されていません"
     );
 
-    // 7b. capabilities/default.json 最小権限検証（core:default や外部アクセス権限禁止）
-    let cap_raw = fs::read_to_string(manifest_dir.join("capabilities/default.json"))
-        .expect("read capabilities/default.json");
-    let cap_json: serde_json::Value =
-        serde_json::from_str(&cap_raw).expect("parse capabilities/default.json");
-    let permissions = cap_json
-        .get("permissions")
-        .and_then(|v| v.as_array())
-        .expect("capabilities permissions array");
-    assert!(!permissions.is_empty(), "capabilities permissions が空です");
-    for perm in permissions {
-        let p = perm.as_str().expect("permission string");
-        assert!(
-            matches!(p, "core:event:allow-listen" | "core:event:allow-unlisten"),
-            "過剰または未許可の capability 権限 '{p}' が設定されています"
+    // 7b. capabilities/ 配下全ファイルの最小権限検証（core:default や未登録権限ファイル禁止）
+    let mut cap_files = Vec::new();
+    collect_files(&manifest_dir.join("capabilities"), &["json"], &mut cap_files);
+    assert!(!cap_files.is_empty(), "capabilities JSON が存在しません");
+    for cap_path in &cap_files {
+        assert_eq!(
+            cap_path.file_name().and_then(|n| n.to_str()),
+            Some("default.json"),
+            "未承認の capability ファイル {} が存在します",
+            cap_path.display()
         );
+        let cap_raw = fs::read_to_string(cap_path).expect("read capability json");
+        let cap_json: serde_json::Value =
+            serde_json::from_str(&cap_raw).expect("parse capability json");
+        let permissions = cap_json
+            .get("permissions")
+            .and_then(|v| v.as_array())
+            .expect("capabilities permissions array");
+        assert!(!permissions.is_empty(), "capabilities permissions が空です");
+        for perm in permissions {
+            let p = perm.as_str().expect("permission string");
+            assert!(
+                matches!(p, "core:event:allow-listen" | "core:event:allow-unlisten"),
+                "過剰または未許可の capability 権限 '{p}' が {} に設定されています",
+                cap_path.display()
+            );
+        }
     }
 
     // 8. UI (src/ および index.html) にインラインスタイル・外部URL読込が 0件であること (L-03 / R11)
@@ -404,17 +480,17 @@ fn t08_security_audit_passes_all_static_checks() {
 
     // 9. Vault の VirtualLock / zeroize 整合性および辞書のアトミック置換・DPAPI 検証
     assert!(
-        vault_src.contains("VirtualLock")
-            && vault_src.contains("Zeroizing")
-            && vault_src.contains("secure_zero_raw"),
+        vault_code.contains("VirtualLock")
+            && vault_code.contains("Zeroizing")
+            && vault_code.contains("secure_zero_raw"),
         "unmask_vault.rs に VirtualLock / zeroize の必須保護が不足しています"
     );
     assert!(
-        dict_src.contains("MoveFileExW") || dict_src.contains("atomic_replace_file"),
+        dict_code.contains("MoveFileExW") || dict_code.contains("atomic_replace_file"),
         "encrypted_dict.rs にアトミック置換保存が実装されていません"
     );
 
-    // 10. Rust ソース全体(build.rs含む)の通信 API・外部コマンド呼び出し・ブラー画像処理の完全禁止 (M-04 / R11)
+    // 10. Rust ソース全体(build.rs含む)の通信 API・外部コマンド呼び出し・自前FFI・ブラー画像処理の完全禁止 (M-04 / R11 / R25)
     let mut rust_files = Vec::new();
     collect_files(&manifest_dir.join("src"), &["rs"], &mut rust_files);
     let build_rs_path = manifest_dir.join("build.rs");
@@ -424,9 +500,10 @@ fn t08_security_audit_passes_all_static_checks() {
     assert!(!rust_files.is_empty(), "Rust ソースファイルが走査されていません");
     for path in &rust_files {
         let content = fs::read_to_string(path).expect("read rust source");
-        for (line_idx, raw_line) in content.lines().enumerate() {
-            let trimmed = raw_line.trim_start();
-            if trimmed.starts_with("//") {
+        let stripped = strip_comments_preserving_lines(&content, false);
+        for (line_idx, raw_line) in stripped.lines().enumerate() {
+            let trimmed = raw_line.trim();
+            if trimmed.is_empty() {
                 continue;
             }
             for forbidden_rust in [
@@ -448,7 +525,9 @@ fn t08_security_audit_passes_all_static_checks() {
                 "Networking::Sockets",
                 "CreateProcess",
                 "ShellExecute",
+                "WinExec",
                 "URLDownloadToFile",
+                "#[link",
             ] {
                 assert!(
                     !trimmed.contains(forbidden_rust),
@@ -469,18 +548,17 @@ fn t08_security_audit_passes_all_static_checks() {
         }
     }
 
-    // 11. TS/TSX/CSS ソースの通信・直接クリップボード API（fetch / XMLHttpRequest / WebSocket / sendBeacon / EventSource / navigator.clipboard）およびブラー描画禁止
+    // 11. TS/TSX/CSS ソースの通信・直接クリップボード API・動的スクリプト実行およびブラー描画禁止
     let mut web_files = Vec::new();
     collect_files(&repo_root.join("src"), &["ts", "tsx", "css"], &mut web_files);
     assert!(!web_files.is_empty(), "Web ソースファイルが走査されていません");
     for path in &web_files {
         let content = fs::read_to_string(path).expect("read web source");
         let is_css = path.extension().and_then(|e| e.to_str()) == Some("css");
-        for (line_idx, raw_line) in content.lines().enumerate() {
-            let trimmed = raw_line.trim_start();
-            let stripped = strip_inline_block_comments(trimmed);
-            let active = stripped.trim_start();
-            if active.is_empty() || active.starts_with("//") || active.starts_with('*') {
+        let stripped = strip_comments_preserving_lines(&content, true);
+        for (line_idx, raw_line) in stripped.lines().enumerate() {
+            let active = raw_line.trim();
+            if active.is_empty() {
                 continue;
             }
             if !is_css {
@@ -493,6 +571,12 @@ fn t08_security_audit_passes_all_static_checks() {
                     "navigator.clipboard",
                     "window.open",
                     "location.href",
+                    "location.assign",
+                    "location.replace",
+                    "document.write",
+                    "eval(",
+                    "new Function",
+                    "import(",
                     "globalThis.fetch",
                     "execCommand(\"copy\")",
                     "execCommand('copy')",
@@ -553,7 +637,7 @@ fn t08_ext_runtime_dict_and_vault_integrity() {
     let secret_term = "KuroNuriAuditSecretCorp2026";
 
     let mut dict = kuronuri_lib::storage::encrypted_dict::EncryptedDictionary::new();
-    dict.add_term(secret_term);
+    dict.try_add_term(secret_term).expect("add secret term");
     dict.save_encrypted(&dict_path).expect("save encrypted dict");
 
     // オンディスクに平文語句が含まれないこと
@@ -659,6 +743,139 @@ fn strip_inline_block_comments(line: &str) -> String {
     out
 }
 
+/// 文字列リテラル内を保護しつつ `//` および複数行 `/* ... */` コメントを除去（改行は維持）
+fn strip_comments_preserving_lines(src: &str, single_quote_strings: bool) -> String {
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0usize;
+    let mut in_block = false;
+    let mut in_line = false;
+    let mut quote: Option<u8> = None;
+
+    while i < len {
+        let b = bytes[i];
+        if in_line {
+            if b == b'\n' {
+                in_line = false;
+                out.push('\n');
+            }
+            i += 1;
+            continue;
+        }
+        if in_block {
+            if b == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
+                in_block = false;
+                i += 2;
+                continue;
+            }
+            if b == b'\n' {
+                out.push('\n');
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(q) = quote {
+            if b == b'\\' && i + 1 < len {
+                let ch_end = (i + 2).min(len);
+                out.push_str(&src[i..ch_end]);
+                i = ch_end;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            let ch = src[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+            in_line = true;
+            i += 2;
+            continue;
+        }
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            in_block = true;
+            i += 2;
+            continue;
+        }
+        if matches!(b, b'"' | b'`') {
+            quote = Some(b);
+            out.push(b as char);
+            i += 1;
+            continue;
+        }
+        if b == b'\'' {
+            // Rust のライフタイム ('a, 'de, 'static) を文字列誤認識しないよう、同一行内の短い文字リテラルのみ処理
+            if i + 2 < len && bytes[i + 1] != b'\n' {
+                if bytes[i + 1] == b'\\' {
+                    let mut scan = i + 2;
+                    if scan < len && bytes[scan] != b'\n' {
+                        scan += 1;
+                    }
+                    let limit = (i + 16).min(len);
+                    let mut end_q = None;
+                    while scan < limit && bytes[scan] != b'\n' {
+                        if bytes[scan] == b'\'' {
+                            end_q = Some(scan + 1);
+                            break;
+                        }
+                        scan += 1;
+                    }
+                    if let Some(eq) = end_q {
+                        out.push_str(&src[i..eq]);
+                        i = eq;
+                        continue;
+                    }
+                } else if let Some(ch) = src[i + 1..].chars().next() {
+                    let after_ch = i + 1 + ch.len_utf8();
+                    if after_ch < len && bytes[after_ch] == b'\'' {
+                        let eq = after_ch + 1;
+                        out.push_str(&src[i..eq]);
+                        i = eq;
+                        continue;
+                    }
+                }
+            }
+            if single_quote_strings {
+                if let Some(nl_rel) = src[i + 1..].find('\n') {
+                    let line_rest = &src[i + 1..i + 1 + nl_rel];
+                    if let Some(close_rel) = find_unescaped_single_quote(line_rest) {
+                        let eq = i + 1 + close_rel + 1;
+                        out.push_str(&src[i..eq]);
+                        i = eq;
+                        continue;
+                    }
+                }
+            }
+            out.push('\'');
+            i += 1;
+            continue;
+        }
+        let ch = src[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn find_unescaped_single_quote(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if bytes[i] == b'\'' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
 #[test]
 fn r17_40_static_audit_catches_windows_network_features_and_inline_comment_bypass() {
     assert_eq!(
@@ -681,4 +898,13 @@ fn r17_40_static_audit_catches_windows_network_features_and_inline_comment_bypas
     let bypass = strip_inline_block_comments("/* ok */ @import url('https://x');");
     assert!(bypass.trim().contains("@import url('https://x');"));
     assert!(strip_inline_block_comments("/* only comment */").trim().is_empty());
+}
+
+#[test]
+fn r25_aud_security_audit_strips_multiline_comments_preserving_strings() {
+    let sample = "/* ignored\nWinExec\n*/\nlet s = \"keep // ok\";\n// WinExec\nWinExec();";
+    let stripped = strip_comments_preserving_lines(sample, false);
+    assert!(!stripped.contains("// WinExec"));
+    assert!(stripped.contains("\"keep // ok\""));
+    assert!(stripped.contains("WinExec();"));
 }
