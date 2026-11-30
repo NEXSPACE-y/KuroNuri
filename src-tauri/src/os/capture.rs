@@ -72,6 +72,25 @@ pub fn map_rotated_pixel(
     }
 }
 
+/// テクスチャ寸法と出力論理寸法を比較し、WDDM 2.x 等で OS が既に回転済みの場合は二重回転を抑制する
+pub fn effective_rotation_code(
+    output_rot_code: u32,
+    tex_w: u32,
+    tex_h: u32,
+    desktop_w: u32,
+    desktop_h: u32,
+) -> u32 {
+    if matches!(output_rot_code, 2 | 4)
+        && desktop_w != desktop_h
+        && tex_w == desktop_w
+        && tex_h == desktop_h
+    {
+        1
+    } else {
+        output_rot_code
+    }
+}
+
 /// Per-Monitor V2 高 DPI スケーリングを有効化する
 pub fn enable_high_dpi_awareness() {
     #[cfg(windows)]
@@ -169,8 +188,19 @@ fn capture_via_dxgi(bounds: VirtualScreenRect) -> Result<RawRgbaImage, String> {
             let current_adapter = adapter_idx;
             adapter_idx += 1;
 
-            // 出力を持たないヘッドレス/基本アダプタはエラーにせずスキップする
-            if adapter.EnumOutputs(0).is_err() {
+            // デスクトップに接続された出力を持たないヘッドレス/基本アダプタはデバイス生成前にスキップする
+            let mut has_attached_output = false;
+            let mut pre_idx = 0u32;
+            while let Ok(out) = adapter.EnumOutputs(pre_idx) {
+                pre_idx += 1;
+                if let Ok(d) = out.GetDesc() {
+                    if d.AttachedToDesktop.as_bool() {
+                        has_attached_output = true;
+                        break;
+                    }
+                }
+            }
+            if !has_attached_output {
                 continue;
             }
 
@@ -235,18 +265,21 @@ fn capture_via_dxgi(bounds: VirtualScreenRect) -> Result<RawRgbaImage, String> {
 
                 let mut acquired_resource: Option<IDXGIResource> = None;
                 let mut frame_err: Option<String> = None;
-                for _ in 0..3 {
+                for _ in 0..5 {
                     let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
                     let mut resource: Option<IDXGIResource> = None;
                     match dupl.AcquireNextFrame(100, &mut frame_info, &mut resource) {
                         Ok(()) => {
-                            // AcquireNextFrame がフレームを返却した場合は LastPresentTime == 0 でも有効デスクトップフレームとして受け入れる
-                            if resource.is_some() {
+                            // LastPresentTime == 0 かつ AccumulatedFrames == 0 の空黒フレームは受け入れず再試行する
+                            if resource.is_some()
+                                && (frame_info.LastPresentTime > 0
+                                    || frame_info.AccumulatedFrames > 0)
+                            {
                                 acquired_resource = resource;
                                 break;
                             }
                             let _ = dupl.ReleaseFrame();
-                            std::thread::sleep(std::time::Duration::from_millis(20));
+                            std::thread::sleep(std::time::Duration::from_millis(25));
                         }
                         Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
                             continue;
@@ -269,6 +302,16 @@ fn capture_via_dxgi(bounds: VirtualScreenRect) -> Result<RawRgbaImage, String> {
                 };
 
                 let rot_code = rotation_to_code(desc.Rotation);
+                let desktop_w = desc
+                    .DesktopCoordinates
+                    .right
+                    .saturating_sub(desc.DesktopCoordinates.left)
+                    .unsigned_abs();
+                let desktop_h = desc
+                    .DesktopCoordinates
+                    .bottom
+                    .saturating_sub(desc.DesktopCoordinates.top)
+                    .unsigned_abs();
                 let copy_res = {
                     let res_inner = res;
                     (|| -> Result<(), String> {
@@ -307,6 +350,9 @@ fn capture_via_dxgi(bounds: VirtualScreenRect) -> Result<RawRgbaImage, String> {
                         let mon_y = desc.DesktopCoordinates.top;
                         let tex_w = tdesc.Width;
                         let tex_h = tdesc.Height;
+                        let effective_rot = effective_rotation_code(
+                            rot_code, tex_w, tex_h, desktop_w, desktop_h,
+                        );
                         let min_row_bytes = (tex_w as usize).checked_mul(4);
                         let map_res = if mapped.pData.is_null()
                             || min_row_bytes.is_none_or(|min_b| (mapped.RowPitch as usize) < min_b)
@@ -318,7 +364,7 @@ fn capture_via_dxgi(bounds: VirtualScreenRect) -> Result<RawRgbaImage, String> {
                                     .add((ty as usize) * (mapped.RowPitch as usize));
                                 for tx in 0..tex_w {
                                     let (rx, ry) =
-                                        map_rotated_pixel(tx, ty, tex_w, tex_h, rot_code);
+                                        map_rotated_pixel(tx, ty, tex_w, tex_h, effective_rot);
                                     let dst_x = mon_x + rx as i32 - bounds.x;
                                     let dst_y = mon_y + ry as i32 - bounds.y;
                                     if dst_x < 0
@@ -560,5 +606,14 @@ mod tests {
                 .is_err(),
             "Any partial DXGI adapter/output error must force GDI fallback"
         );
+    }
+
+    #[test]
+    fn r31_aud2_effective_rotation_prevents_double_rotation() {
+        assert_eq!(effective_rotation_code(2, 1080, 1920, 1080, 1920), 1);
+        assert_eq!(effective_rotation_code(4, 1080, 1920, 1080, 1920), 1);
+        assert_eq!(effective_rotation_code(2, 1920, 1080, 1080, 1920), 2);
+        assert_eq!(effective_rotation_code(4, 1920, 1080, 1080, 1920), 4);
+        assert_eq!(effective_rotation_code(3, 1920, 1080, 1920, 1080), 3);
     }
 }

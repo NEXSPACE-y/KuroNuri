@@ -223,7 +223,8 @@ pub struct PhysicalInputGuard {
     last_click_xy: AtomicU64,
     last_click_fg_hwnd: AtomicIsize,
     last_click_hit_hwnd: AtomicIsize,
-    last_click_has_hwnds: AtomicBool,
+    last_click_has_fg: AtomicBool,
+    last_click_has_hit: AtomicBool,
     click_seqlock: AtomicU64,
     physical_seq: AtomicU64,
     rejected_injected_count: AtomicU64,
@@ -243,7 +244,8 @@ impl PhysicalInputGuard {
             last_click_xy: AtomicU64::new(0),
             last_click_fg_hwnd: AtomicIsize::new(0),
             last_click_hit_hwnd: AtomicIsize::new(0),
-            last_click_has_hwnds: AtomicBool::new(false),
+            last_click_has_fg: AtomicBool::new(false),
+            last_click_has_hit: AtomicBool::new(false),
             click_seqlock: AtomicU64::new(0),
             physical_seq: AtomicU64::new(0),
             rejected_injected_count: AtomicU64::new(0),
@@ -285,21 +287,23 @@ impl PhysicalInputGuard {
             return InputValidation::RejectedInjected;
         }
         if msg == MOUSE_MSG_LBUTTONUP {
-            // Seqlock でタイムスタンプ・(x, y)・対象 HWND のティアリングを防止
-            self.click_seqlock.fetch_add(1, Ordering::Relaxed);
+            // Seqlock でタイムスタンプ・(x, y)・対象 HWND のティアリングを防止 (AcqRel / Release)
+            self.click_seqlock.fetch_add(1, Ordering::AcqRel);
             std::sync::atomic::fence(Ordering::Release);
             self.last_click_xy.store(pack_xy(x, y), Ordering::Relaxed);
-            match (fg_hwnd, hit_hwnd) {
-                (Some(fg), Some(hit)) => {
-                    self.last_click_fg_hwnd.store(fg, Ordering::Relaxed);
-                    self.last_click_hit_hwnd.store(hit, Ordering::Relaxed);
-                    self.last_click_has_hwnds.store(true, Ordering::Relaxed);
-                }
-                _ => {
-                    self.last_click_fg_hwnd.store(0, Ordering::Relaxed);
-                    self.last_click_hit_hwnd.store(0, Ordering::Relaxed);
-                    self.last_click_has_hwnds.store(false, Ordering::Relaxed);
-                }
+            if let Some(fg) = fg_hwnd {
+                self.last_click_fg_hwnd.store(fg, Ordering::Relaxed);
+                self.last_click_has_fg.store(true, Ordering::Relaxed);
+            } else {
+                self.last_click_fg_hwnd.store(0, Ordering::Relaxed);
+                self.last_click_has_fg.store(false, Ordering::Relaxed);
+            }
+            if let Some(hit) = hit_hwnd {
+                self.last_click_hit_hwnd.store(hit, Ordering::Relaxed);
+                self.last_click_has_hit.store(true, Ordering::Relaxed);
+            } else {
+                self.last_click_hit_hwnd.store(0, Ordering::Relaxed);
+                self.last_click_has_hit.store(false, Ordering::Relaxed);
             }
             self.last_physical_click_ms
                 .store(now_millis(), Ordering::Relaxed);
@@ -377,7 +381,8 @@ impl PhysicalInputGuard {
         let mut click_xy = 0u64;
         let mut click_fg = 0isize;
         let mut click_hit = 0isize;
-        let mut click_has_hwnds = false;
+        let mut click_has_fg = false;
+        let mut click_has_hit = false;
         let mut consistent = false;
         for _ in 0..8 {
             let seq1 = self.click_seqlock.load(Ordering::Acquire);
@@ -388,10 +393,11 @@ impl PhysicalInputGuard {
             click_xy = self.last_click_xy.load(Ordering::Relaxed);
             click_fg = self.last_click_fg_hwnd.load(Ordering::Relaxed);
             click_hit = self.last_click_hit_hwnd.load(Ordering::Relaxed);
-            click_has_hwnds = self.last_click_has_hwnds.load(Ordering::Relaxed);
+            click_has_fg = self.last_click_has_fg.load(Ordering::Relaxed);
+            click_has_hit = self.last_click_has_hit.load(Ordering::Relaxed);
             recorded = self.last_physical_click_ms.load(Ordering::Relaxed);
             std::sync::atomic::fence(Ordering::Acquire);
-            let seq2 = self.click_seqlock.load(Ordering::Relaxed);
+            let seq2 = self.click_seqlock.load(Ordering::Acquire);
             if seq1 == seq2 {
                 consistent = true;
                 break;
@@ -418,12 +424,15 @@ impl PhysicalInputGuard {
         if let Some((hwnd_raw, button_rect)) = hwnd_check {
             #[cfg(windows)]
             {
-                if click_has_hwnds
-                    && (!hwnd_matches_target(click_fg, hwnd_raw)
-                        || !hwnd_matches_target(click_hit, hwnd_raw))
-                {
+                if click_has_fg && !hwnd_matches_target(click_fg, hwnd_raw) {
                     return Err(
-                        "クリック時点のフォアグラウンドまたはヒットウィンドウが KuroNuri と一致しないため拒否しました"
+                        "クリック時点のフォアグラウンドウィンドウが KuroNuri と一致しないため拒否しました"
+                            .to_string(),
+                    );
+                }
+                if click_has_hit && !hwnd_matches_target(click_hit, hwnd_raw) {
+                    return Err(
+                        "クリック時点のヒットウィンドウが KuroNuri と一致しないため拒否しました"
                             .to_string(),
                     );
                 }
@@ -436,7 +445,15 @@ impl PhysicalInputGuard {
                 }
             }
             #[cfg(not(windows))]
-            let _ = (hwnd_raw, button_rect, click_xy, click_fg, click_hit, click_has_hwnds);
+            let _ = (
+                hwnd_raw,
+                button_rect,
+                click_xy,
+                click_fg,
+                click_hit,
+                click_has_fg,
+                click_has_hit,
+            );
         }
         Ok(())
     }
@@ -479,13 +496,12 @@ unsafe extern "system" fn ll_mouse_proc(code: i32, wparam: WPARAM, lparam: LPARA
         if code >= 0 && lparam.0 != 0 {
             let info = &*(lparam.0 as *const MSLLHOOKSTRUCT);
             let msg = wparam.0 as u32;
-            let (fg, hit) = if msg == MOUSE_MSG_LBUTTONUP {
-                (
-                    Some(GetForegroundWindow().0 as isize),
-                    Some(WindowFromPoint(info.pt).0 as isize),
-                )
+            // LowLevelHooksTimeout 回避のため WH_MOUSE_LL 内では WindowFromPoint を呼ばず、
+            // ノンブロッキングの GetForegroundWindow のみを記録（Zオーダー検証は IPC 側 is_point_in_window_rect で維持）
+            let fg = if msg == MOUSE_MSG_LBUTTONUP {
+                Some(GetForegroundWindow().0 as isize)
             } else {
-                (None, None)
+                None
             };
             let _ = global_physical_guard().record_mouse_event_with_targets(
                 msg,
@@ -493,7 +509,7 @@ unsafe extern "system" fn ll_mouse_proc(code: i32, wparam: WPARAM, lparam: LPARA
                 info.pt.x,
                 info.pt.y,
                 fg,
-                hit,
+                None,
             );
         }
     }));
@@ -569,7 +585,7 @@ fn is_point_in_window_rect(
         }
         if let Some(rect) = button_rect {
             let win_dpi = GetDpiForWindow(target);
-            if win_dpi > 0 && !verify_dpr_against_dpi(rect.device_pixel_ratio, win_dpi) {
+            if win_dpi == 0 || !verify_dpr_against_dpi(rect.device_pixel_ratio, win_dpi) {
                 return false;
             }
             if !is_point_in_client_rect_bounded(
@@ -812,7 +828,7 @@ pub fn apply_process_hardening_once(
                 .push(format!("ImageLoadPolicy 未適用(環境互換): {e}")),
         }
 
-        // 3. 未署名DLL拒否（MicrosoftSignedOnly）
+        // 3. 未署名DLL拒否（MicrosoftSignedOnly・環境依存で一部サードパーティDLLロード失敗時は診断ノートへ記録）
         let sig_policy = MitigationPolicyFlags { flags: 1 };
         match SetProcessMitigationPolicy(
             ProcessSignaturePolicy,
@@ -820,9 +836,9 @@ pub fn apply_process_hardening_once(
             std::mem::size_of::<MitigationPolicyFlags>(),
         ) {
             Ok(_) => report.signature_policy = true,
-            Err(e) => report
-                .notes
-                .push(format!("SignaturePolicy 未適用(環境互換): {e}")),
+            Err(e) => report.notes.push(format!(
+                "SignaturePolicy(MicrosoftSignedOnly) 未適用（サードパーティ署名/ドライバ環境互換）: {e}"
+            )),
         }
 
         // 4. 動的コード生成禁止 (ACG)
@@ -957,12 +973,13 @@ unsafe fn build_user_and_system_dacl(access_rights: u32) -> Result<*mut ACL, Str
     Ok(new_dacl)
 }
 
+const PROTECTED_PROCESS_DACL_RIGHTS: u32 = 0x1000 | 0x0010_0000 | 0x0001; // PROCESS_QUERY_LIMITED_INFO | SYNCHRONIZE | PROCESS_TERMINATE
+
 #[cfg(windows)]
 unsafe fn harden_current_process_dacl(proc_handle: HANDLE) -> Result<(), String> {
-    // 現在ユーザー・SYSTEM・OWNER RIGHTS にのみ限定権限（WRITE_DAC / WRITE_OWNER / PROCESS_TERMINATE 除去）を付与
-    const PROCESS_QUERY_LIMITED_INFO: u32 = 0x1000;
-    const SYNCHRONIZE_RIGHT: u32 = 0x0010_0000;
-    let restricted_rights = PROCESS_QUERY_LIMITED_INFO | SYNCHRONIZE_RIGHT;
+    // 現在ユーザー・SYSTEM・OWNER RIGHTS に最小権利（QUERY_LIMITED_INFO | SYNCHRONIZE | PROCESS_TERMINATE）を付与し、
+    // WRITE_DAC / WRITE_OWNER / PROCESS_VM_READ / PROCESS_VM_WRITE / PROCESS_CREATE_THREAD / DUP_HANDLE は拒否維持
+    let restricted_rights = PROTECTED_PROCESS_DACL_RIGHTS;
 
     let new_dacl = build_user_and_system_dacl(restricted_rights)?;
 
@@ -1189,6 +1206,9 @@ where
                     None,
                     None,
                 ) else {
+                    if let Ok(mut cb_slot) = ACTIVATION_CALLBACK.lock() {
+                        *cb_slot = None;
+                    }
                     let _ = ready_tx.send(());
                     return;
                 };
@@ -1297,7 +1317,8 @@ impl SingleInstanceGuard {
 
         #[cfg(windows)]
         let lock_file = {
-            use std::os::windows::fs::OpenOptionsExt;
+            use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+            use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
             const FILE_FLAG_OPEN_REPARSE_POINT_FLAG: u32 = 0x0020_0000;
             let mut acquired = None;
             for attempt in 0..4 {
@@ -1310,6 +1331,12 @@ impl SingleInstanceGuard {
                     .open(&lock_path)
                 {
                     Ok(f) => match f.metadata() {
+                        Ok(m) if (m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 => {
+                            return Err(SingleInstanceError::OsError(
+                                "instance.lock がリパースポイントのため起動排他を拒否しました"
+                                    .to_string(),
+                            ));
+                        }
                         Ok(m) if m.is_file() => {
                             acquired = Some(f);
                             break;
@@ -1333,19 +1360,25 @@ impl SingleInstanceGuard {
                         }
                         unsafe {
                             let class_pcwstr = PCWSTR(activation_window_class_wide().as_ptr());
-                            if let Ok(existing_host) = FindWindowExW(
-                                HWND_MESSAGE,
-                                HWND::default(),
-                                class_pcwstr,
-                                PCWSTR::null(),
-                            ) {
-                                if !existing_host.0.is_null() {
-                                    let _ = PostMessageW(
-                                        existing_host,
-                                        WM_KURONURI_ACTIVATE,
-                                        WPARAM(0),
-                                        LPARAM(0),
-                                    );
+                            for act_try in 0..4 {
+                                if let Ok(existing_host) = FindWindowExW(
+                                    HWND_MESSAGE,
+                                    HWND::default(),
+                                    class_pcwstr,
+                                    PCWSTR::null(),
+                                ) {
+                                    if !existing_host.0.is_null() {
+                                        let _ = PostMessageW(
+                                            existing_host,
+                                            WM_KURONURI_ACTIVATE,
+                                            WPARAM(0),
+                                            LPARAM(0),
+                                        );
+                                        break;
+                                    }
+                                }
+                                if act_try < 3 {
+                                    std::thread::sleep(std::time::Duration::from_millis(50));
                                 }
                             }
                         }
@@ -1744,6 +1777,40 @@ mod tests {
                 err.contains("一致しない") || err.contains("拒否"),
                 "err={err}"
             );
+        }
+    }
+
+    #[test]
+    fn r31_aud2_dacl_includes_terminate_and_fg_only_validation() {
+        // [C-HIGH-1]: PROCESS_TERMINATE(0x0001) 許可・メモリ読取/書込/権限改変は依然禁止
+        assert_ne!(PROTECTED_PROCESS_DACL_RIGHTS & 0x0001, 0);
+        assert_ne!(PROTECTED_PROCESS_DACL_RIGHTS & 0x1000, 0);
+        assert_ne!(PROTECTED_PROCESS_DACL_RIGHTS & 0x0010_0000, 0);
+        assert_eq!(PROTECTED_PROCESS_DACL_RIGHTS & 0x0004_0000, 0); // WRITE_DAC
+        assert_eq!(PROTECTED_PROCESS_DACL_RIGHTS & 0x0008_0000, 0); // WRITE_OWNER
+        assert_eq!(PROTECTED_PROCESS_DACL_RIGHTS & 0x0010, 0); // PROCESS_VM_READ
+        assert_eq!(PROTECTED_PROCESS_DACL_RIGHTS & 0x0020, 0); // PROCESS_VM_WRITE
+
+        // [C-HIGH-3]: hit_hwnd=None (ll_mouse_proc 経路) でも fg_hwnd のみで検証されること
+        let guard = PhysicalInputGuard::new();
+        guard.set_hooks_active(true);
+        assert_eq!(
+            guard.record_mouse_event_with_targets(
+                MOUSE_MSG_LBUTTONUP,
+                0,
+                100,
+                100,
+                Some(12345),
+                None,
+            ),
+            InputValidation::PhysicalAllowed
+        );
+        #[cfg(windows)]
+        {
+            let err = guard
+                .consume_physical_click_in_window(800, true, 99999)
+                .expect_err("fg_hwnd mismatch without hit_hwnd must still fail");
+            assert!(err.contains("一致しない"), "err={err}");
         }
     }
 }

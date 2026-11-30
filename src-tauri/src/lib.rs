@@ -245,7 +245,10 @@ fn register_app_hotkeys(app_handle: &AppHandle, cfg: &AppConfig) -> HotkeyHandle
                 }
                 HotkeyAction::OpenUnmaskViewer => {
                     tauri::async_runtime::spawn(async move {
-                        bring_main_window_to_front(&app, "unmask");
+                        let _ = tauri::async_runtime::spawn_blocking(move || {
+                            bring_main_window_to_front(&app, "unmask");
+                        })
+                        .await;
                     });
                 }
             }
@@ -279,13 +282,82 @@ fn prune_config_corrupt_warning(warnings: &mut Vec<String>) {
     warnings.retain(|w| !w.contains("config.toml"));
 }
 
+fn quarantine_oversized_corrupted_file(
+    path: &std::path::Path,
+    label: &str,
+) -> Result<Option<std::path::PathBuf>, String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(format!("{label} がシンボリックリンクのため隔離を拒否しました"));
+        }
+        Ok(meta) if !meta.is_file() => {
+            return Err(format!("{label} パスが通常ファイルではありません"));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{label} のメタデータ確認に失敗しました: {e}")),
+    }
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0);
+    }
+    let handle = match opts.open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{label} のオープンに失敗しました: {e}")),
+    };
+    let meta = handle
+        .metadata()
+        .map_err(|e| format!("{label} の属性確認に失敗しました: {e}"))?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
+            return Err(format!("{label} がリパースポイントのため隔離を拒否しました"));
+        }
+    }
+    if !meta.is_file() {
+        return Err(format!("{label} が通常ファイルではありません"));
+    }
+    drop(handle);
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = DICT_BACKUP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(label);
+    let quarantine_path = path.with_file_name(format!(
+        "{file_name}.corrupt.{nanos}.{}.{seq}.oversized.bak",
+        std::process::id()
+    ));
+    std::fs::rename(path, &quarantine_path)
+        .map_err(|e| format!("過大破損 {label} のリネーム隔離に失敗しました: {e}"))?;
+    Ok(Some(quarantine_path))
+}
+
 fn save_config_with_corrupt_backup(state: &AppState, cfg: &AppConfig) -> Result<(), String> {
     let mut corrupted = state
         .config_corrupted
         .lock()
         .map_err(|_| "設定破損状態ロック失敗".to_string())?;
     if *corrupted {
-        config::backup_corrupted_config(&state.config_path)?;
+        if let Err(err) = config::backup_corrupted_config(&state.config_path) {
+            if err.contains("上限") {
+                quarantine_oversized_corrupted_file(&state.config_path, "config.toml")?;
+            } else {
+                return Err(err);
+            }
+        }
     }
     cfg.save_to(&state.config_path)?;
     *corrupted = false;
@@ -489,6 +561,10 @@ fn cleanup_on_exit(app_handle: &AppHandle) {
     {
         let mut img = st.active_image.lock().unwrap_or_else(|e| e.into_inner());
         *img = None;
+    }
+    {
+        let mut dict = st.dict.lock().unwrap_or_else(|e| e.into_inner());
+        dict.clear();
     }
 }
 
@@ -785,7 +861,13 @@ async fn reset_corrupted_dict(app: AppHandle) -> Result<Vec<String>, String> {
         }
         let mut dict_guard = state.dict.lock().map_err(|_| "辞書ロック失敗".to_string())?;
 
-        let _backup_path = backup_corrupted_dict_safely(&state.dict_path)?;
+        if let Err(err) = backup_corrupted_dict_safely(&state.dict_path) {
+            if err.contains("上限") {
+                quarantine_oversized_corrupted_file(&state.dict_path, "dictionary.enc")?;
+            } else {
+                return Err(err);
+            }
+        }
 
         let fresh = EncryptedDictionary::new();
         fresh.save_encrypted(&state.dict_path)?;
@@ -1031,28 +1113,27 @@ async fn start_native_capture(app: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn get_active_image_preview(
-    state: tauri::State<'_, AppState>,
-) -> Result<Option<ImagePreviewResponse>, String> {
-    let snap = {
-        let slot = state
-            .active_image
-            .lock()
-            .map_err(|_| "画像セッションロック失敗".to_string())?;
-        slot.as_ref().map(|session| {
-            (
-                session.image.width,
-                session.image.height,
-                session.source.clone(),
-                session.generation,
-                Zeroizing::new(session.image.pixels.as_slice().to_vec()),
-            )
-        })
-    };
-    let Some((width, height, source, generation, pixels)) = snap else {
-        return Ok(None);
-    };
+async fn get_active_image_preview(app: AppHandle) -> Result<Option<ImagePreviewResponse>, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let snap = {
+            let slot = state
+                .active_image
+                .lock()
+                .map_err(|_| "画像セッションロック失敗".to_string())?;
+            slot.as_ref().map(|session| {
+                (
+                    session.image.width,
+                    session.image.height,
+                    session.source.clone(),
+                    session.generation,
+                    Zeroizing::new(session.image.pixels.as_slice().to_vec()),
+                )
+            })
+        };
+        let Some((width, height, source, generation, pixels)) = snap else {
+            return Ok(None);
+        };
         let img = RawRgbaImage::from_rgba_zeroizing(width, height, pixels)?;
         let clean_png = Zeroizing::new(img.encode_clean_png()?);
         let b64 = Zeroizing::new(encode_base64(&clean_png));
@@ -1073,69 +1154,70 @@ async fn get_active_image_preview(
 
 #[tauri::command]
 async fn run_local_ocr_suggestions(
-    state: tauri::State<'_, AppState>,
+    app: AppHandle,
     crop_rect: Option<RedactRect>,
     expected_generation: u64,
 ) -> Result<Vec<OcrSuggestion>, String> {
-    ensure_dict_not_corrupted(&state)?;
-    let cfg = state
-        .config
-        .lock()
-        .map_err(|_| "設定ロック失敗".to_string())?
-        .clone();
-    let d_cfg = detector_cfg_from(&cfg);
-    let dict_snap = {
-        let dict = state.dict.lock().map_err(|_| "辞書ロック失敗".to_string())?;
-        dict.clone_protected()
-    };
-    let (session_gen, target_image) = {
-        let slot = state
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        ensure_dict_not_corrupted(&state)?;
+        let cfg = state
+            .config
+            .lock()
+            .map_err(|_| "設定ロック失敗".to_string())?
+            .clone();
+        let d_cfg = detector_cfg_from(&cfg);
+        let dict_snap = {
+            let dict = state.dict.lock().map_err(|_| "辞書ロック失敗".to_string())?;
+            dict.clone_protected()
+        };
+        let (session_gen, target_image) = {
+            let slot = state
+                .active_image
+                .lock()
+                .map_err(|_| "画像セッションロック失敗".to_string())?;
+            let Some(session) = slot.as_ref() else {
+                return Err("編集中の画像セッションがありません".to_string());
+            };
+            if session.generation != expected_generation {
+                return Err(format!(
+                    "画像セッションの世代が不一致のため OCR を中止しました (expected={expected_generation}, current={})",
+                    session.generation
+                ));
+            }
+            let img = if let Some(crop) = crop_rect {
+                session.image.crop(crop)?
+            } else {
+                RawRgbaImage::from_rgba_zeroizing(
+                    session.image.width,
+                    session.image.height,
+                    Zeroizing::new(session.image.pixels.as_slice().to_vec()),
+                )?
+            };
+            (session.generation, img)
+        };
+
+        let suggestions = detect_ocr_suggestions(&target_image, &dict_snap, &d_cfg)?;
+
+        // OCR 完了後にセッション世代が維持されているか再確認（別画像への誤重畳防止）
+        let current_gen = state
             .active_image
             .lock()
-            .map_err(|_| "画像セッションロック失敗".to_string())?;
-        let Some(session) = slot.as_ref() else {
-            return Err("編集中の画像セッションがありません".to_string());
-        };
-        if session.generation != expected_generation {
-            return Err(format!(
-                "画像セッションの世代が不一致のため OCR を中止しました (expected={expected_generation}, current={})",
-                session.generation
-            ));
+            .map_err(|_| "画像セッションロック失敗".to_string())?
+            .as_ref()
+            .map(|s| s.generation);
+        if current_gen != Some(session_gen) {
+            return Err("OCR 実行中に画像セッションが変更または破棄されたため結果を破棄しました".to_string());
         }
-        let img = if let Some(crop) = crop_rect {
-            session.image.crop(crop)?
-        } else {
-            RawRgbaImage::from_rgba_zeroizing(
-                session.image.width,
-                session.image.height,
-                Zeroizing::new(session.image.pixels.as_slice().to_vec()),
-            )?
-        };
-        (session.generation, img)
-    };
-
-    let suggestions = tauri::async_runtime::spawn_blocking(move || {
-        detect_ocr_suggestions(&target_image, &dict_snap, &d_cfg)
+        Ok(suggestions)
     })
     .await
-    .map_err(|e| format!("ローカル OCR タスク実行に失敗しました: {e}"))??;
-
-    // OCR 完了後にセッション世代が維持されているか再確認（別画像への誤重畳防止）
-    let current_gen = state
-        .active_image
-        .lock()
-        .map_err(|_| "画像セッションロック失敗".to_string())?
-        .as_ref()
-        .map(|s| s.generation);
-    if current_gen != Some(session_gen) {
-        return Err("OCR 実行中に画像セッションが変更または破棄されたため結果を破棄しました".to_string());
-    }
-    Ok(suggestions)
+    .map_err(|e| format!("ローカル OCR タスク実行に失敗しました: {e}"))?
 }
 
 #[tauri::command]
 async fn commit_image_redaction(
-    state: tauri::State<'_, AppState>,
+    app: AppHandle,
     payload: CommitRedactionPayload,
 ) -> Result<(), String> {
     if let Some(bs) = payload.block_size {
@@ -1146,73 +1228,70 @@ async fn commit_image_redaction(
         }
     }
 
-    let cfg = state
-        .config
-        .lock()
-        .map_err(|_| "設定ロック失敗".to_string())?
-        .clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let cfg = state
+            .config
+            .lock()
+            .map_err(|_| "設定ロック失敗".to_string())?
+            .clone();
 
-    let mut target_img = {
-        let slot = state
+        let mut target_img = {
+            let slot = state
+                .active_image
+                .lock()
+                .map_err(|_| "画像セッションロック失敗".to_string())?;
+            let Some(session) = slot.as_ref() else {
+                return Err("編集中の画像セッションがありません".to_string());
+            };
+            if session.generation != payload.expected_generation {
+                return Err(format!(
+                    "対象画像の世代が更新されているため確定を拒否しました (expected={}, current={})",
+                    payload.expected_generation, session.generation
+                ));
+            }
+            if let Some(crop) = payload.crop_rect {
+                session.image.crop(crop)?
+            } else {
+                RawRgbaImage::from_rgba_zeroizing(
+                    session.image.width,
+                    session.image.height,
+                    Zeroizing::new(session.image.pixels.as_slice().to_vec()),
+                )?
+            }
+        };
+
+        let method = match payload.mode {
+            ImageMaskMode::Solid => {
+                let rgba = payload.solid_rgba.unwrap_or(cfg.solid_fill_rgba);
+                if rgba[3] != 255 {
+                    return Err(
+                        "塗りつぶし色のアルファ値は 255（完全不透明）である必要があります".to_string(),
+                    );
+                }
+                RedactMethod::SolidFill { rgba }
+            }
+            ImageMaskMode::DummyMosaic => RedactMethod::DestructiveDummyMosaic {
+                block_size: payload.block_size.unwrap_or(cfg.dummy_mosaic_block_size),
+                seed: None,
+            },
+        };
+
+        target_img.apply_redactions(&payload.rects, method)?;
+        write_clean_image(&target_img, &state.loop_guard)?;
+
+        // 処理と書き込みがすべて成功した後にのみ、世代が一致する場合に限りセッションを破棄・zeroize する
+        let mut slot = state
             .active_image
             .lock()
             .map_err(|_| "画像セッションロック失敗".to_string())?;
-        let Some(session) = slot.as_ref() else {
-            return Err("編集中の画像セッションがありません".to_string());
-        };
-        if session.generation != payload.expected_generation {
-            return Err(format!(
-                "対象画像の世代が更新されているため確定を拒否しました (expected={}, current={})",
-                payload.expected_generation, session.generation
-            ));
+        if slot.as_ref().is_some_and(|s| s.generation == payload.expected_generation) {
+            *slot = None;
         }
-        if let Some(crop) = payload.crop_rect {
-            session.image.crop(crop)?
-        } else {
-            RawRgbaImage::from_rgba_zeroizing(
-                session.image.width,
-                session.image.height,
-                Zeroizing::new(session.image.pixels.as_slice().to_vec()),
-            )?
-        }
-    };
-
-    let method = match payload.mode {
-        ImageMaskMode::Solid => {
-            let rgba = payload.solid_rgba.unwrap_or(cfg.solid_fill_rgba);
-            if rgba[3] != 255 {
-                return Err(
-                    "塗りつぶし色のアルファ値は 255（完全不透明）である必要があります".to_string(),
-                );
-            }
-            RedactMethod::SolidFill { rgba }
-        }
-        ImageMaskMode::DummyMosaic => RedactMethod::DestructiveDummyMosaic {
-            block_size: payload.block_size.unwrap_or(cfg.dummy_mosaic_block_size),
-            seed: None,
-        },
-    };
-
-    let expected_gen = payload.expected_generation;
-    let rects = payload.rects;
-    let loop_guard = state.loop_guard.clone();
-
-    tauri::async_runtime::spawn_blocking(move || {
-        target_img.apply_redactions(&rects, method)?;
-        write_clean_image(&target_img, &loop_guard)
+        Ok(())
     })
     .await
-    .map_err(|e| format!("画像編集確定タスク実行に失敗しました: {e}"))??;
-
-    // 処理と書き込みがすべて成功した後にのみ、世代が一致する場合に限りセッションを破棄・zeroize する
-    let mut slot = state
-        .active_image
-        .lock()
-        .map_err(|_| "画像セッションロック失敗".to_string())?;
-    if slot.as_ref().is_some_and(|s| s.generation == expected_gen) {
-        *slot = None;
-    }
-    Ok(())
+    .map_err(|e| format!("画像編集確定タスク実行に失敗しました: {e}"))?
 }
 
 #[tauri::command]
@@ -1250,24 +1329,25 @@ async fn toggle_snipping_watch(
         .map_err(|e| format!("Snipping 監視切替タスク実行に失敗しました: {e}"))?
 }
 
-fn toggle_snipping_watch_inner(
+fn toggle_snipping_watch_apply(
     app: &AppHandle,
-    enabled: bool,
+    requested: Option<bool>,
 ) -> Result<ToggleSnippingResponse, String> {
     let state = app.state::<AppState>();
     let listener_active = match state.watch_handle.lock() {
         Ok(g) => g.as_ref().is_some_and(|w| w.is_listener_active()),
         Err(_) => return Err("クリップボード監視ロック失敗".to_string()),
     };
-    validate_snipping_watch_enable(enabled, listener_active)?;
 
-    let (show_warning, updated_cfg) = {
+    let (enabled, show_warning, updated_cfg) = {
         let mut cfg = state.config.lock().map_err(|_| "設定ロック失敗".to_string())?;
+        let next_enabled = requested.unwrap_or(!cfg.snipping_watch_enabled);
+        validate_snipping_watch_enable(next_enabled, listener_active)?;
         let mut next_cfg = cfg.clone();
-        next_cfg.snipping_watch_enabled = enabled;
+        next_cfg.snipping_watch_enabled = next_enabled;
         save_config_with_corrupt_backup(&state, &next_cfg)?;
         *cfg = next_cfg.clone();
-        (enabled && !cfg.snipping_autosave_warned, next_cfg)
+        (next_enabled, next_enabled && !cfg.snipping_autosave_warned, next_cfg)
     };
     if let Ok(watch_opt) = state.watch_handle.lock() {
         if let Some(w) = watch_opt.as_ref() {
@@ -1280,6 +1360,17 @@ fn toggle_snipping_watch_inner(
         enabled,
         show_autosave_warning: show_warning,
     })
+}
+
+fn toggle_snipping_watch_inner(
+    app: &AppHandle,
+    enabled: bool,
+) -> Result<ToggleSnippingResponse, String> {
+    toggle_snipping_watch_apply(app, Some(enabled))
+}
+
+fn toggle_snipping_watch_atomic_flip(app: &AppHandle) -> Result<ToggleSnippingResponse, String> {
+    toggle_snipping_watch_apply(app, None)
 }
 
 #[tauri::command]
@@ -1305,13 +1396,18 @@ pub fn attach_parent_console_if_needed() {
     #[cfg(windows)]
     unsafe {
         use windows::Win32::System::Console::{
-            ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_OUTPUT_HANDLE,
+            ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_ERROR_HANDLE,
+            STD_OUTPUT_HANDLE,
         };
-        let need_attach = match GetStdHandle(STD_OUTPUT_HANDLE) {
+        let missing_stdout = match GetStdHandle(STD_OUTPUT_HANDLE) {
             Ok(h) => h.is_invalid() || h.0.is_null(),
             Err(_) => true,
         };
-        if need_attach {
+        let missing_stderr = match GetStdHandle(STD_ERROR_HANDLE) {
+            Ok(h) => h.is_invalid() || h.0.is_null(),
+            Err(_) => true,
+        };
+        if missing_stdout || missing_stderr {
             let _ = AttachConsole(ATTACH_PARENT_PROCESS);
         }
     }
@@ -1536,18 +1632,21 @@ pub fn run() {
                 *rep = full_report;
             }
 
-            // クリップボード自動消去失敗時アラート通知を接続
+            // クリップボード自動消去失敗時アラート通知を接続（AB-BA デッドロック回避のため非同期タスクへ退避）
             let handle_clear_alert = handle.clone();
             loop_guard.set_auto_clear_failure_handler(move |err| {
-                emit_operation_alert(
-                    &handle_clear_alert,
-                    true,
-                    format!("保護クリップボードの自動消去に失敗しました: {err}"),
-                    true,
-                );
+                let app = handle_clear_alert.clone();
+                tauri::async_runtime::spawn(async move {
+                    emit_operation_alert(
+                        &app,
+                        true,
+                        format!("保護クリップボードの自動消去に失敗しました: {err}"),
+                        true,
+                    );
+                });
             });
 
-            // Snipping Tool 連携クリップボード監視起動（AB-BA デッドロック防止のため非同期タスクへ即オフロード）
+            // Snipping Tool 連携クリップボード監視起動（AB-BA デッドロック防止のため非同期・ブロッキング退避）
             let handle_clip = handle.clone();
             let watch = start_clipboard_watcher(
                 config.snipping_watch_enabled,
@@ -1555,7 +1654,10 @@ pub fn run() {
                 move |img| {
                     let app = handle_clip.clone();
                     tauri::async_runtime::spawn(async move {
-                        store_new_image_session(&app, img, "clipboard");
+                        let _ = tauri::async_runtime::spawn_blocking(move || {
+                            store_new_image_session(&app, img, "clipboard");
+                        })
+                        .await;
                     });
                 },
             );
@@ -1584,7 +1686,10 @@ pub fn run() {
             let act_handle = start_activation_listener(move || {
                 let app = handle_act.clone();
                 tauri::async_runtime::spawn(async move {
-                    show_main_window_protected(&app, None);
+                    let _ = tauri::async_runtime::spawn_blocking(move || {
+                        show_main_window_protected(&app, None);
+                    })
+                    .await;
                 });
             });
             if let Ok(mut slot) = handle.state::<AppState>().activation_handle.lock() {
@@ -1617,36 +1722,34 @@ pub fn run() {
                 effective_snipping_enabled,
                 move |app_h, menu_id| match menu_id {
                     MENU_TOGGLE_SNIPPING => {
-                        let st = app_h.state::<AppState>();
-                        let next_enabled = st
-                            .config
-                            .lock()
-                            .is_ok_and(|c| !c.snipping_watch_enabled);
-                        match toggle_snipping_watch_inner(app_h, next_enabled) {
-                            Ok(res) => {
-                                if res.show_autosave_warning {
-                                    bring_main_window_to_front(app_h, "settings");
-                                    let _ = app_h.emit("kuronuri://snipping-warning", true);
+                        let app_toggle = app_h.clone();
+                        tauri::async_runtime::spawn_blocking(move || {
+                            match toggle_snipping_watch_atomic_flip(&app_toggle) {
+                                Ok(res) => {
+                                    if res.show_autosave_warning {
+                                        bring_main_window_to_front(&app_toggle, "settings");
+                                        let _ = app_toggle.emit("kuronuri://snipping-warning", true);
+                                    }
+                                }
+                                Err(err) => {
+                                    let tray_sync = app_toggle
+                                        .state::<AppState>()
+                                        .config
+                                        .lock()
+                                        .ok()
+                                        .map(|c| (c.language, c.snipping_watch_enabled));
+                                    if let Some((lang, enabled)) = tray_sync {
+                                        refresh_tray_menu(&app_toggle, lang, enabled);
+                                    }
+                                    emit_operation_alert(
+                                        &app_toggle,
+                                        true,
+                                        format!("Snipping 監視設定の切替に失敗しました: {err}"),
+                                        true,
+                                    );
                                 }
                             }
-                            Err(err) => {
-                                let tray_sync = app_h
-                                    .state::<AppState>()
-                                    .config
-                                    .lock()
-                                    .ok()
-                                    .map(|c| (c.language, c.snipping_watch_enabled));
-                                if let Some((lang, enabled)) = tray_sync {
-                                    refresh_tray_menu(app_h, lang, enabled);
-                                }
-                                emit_operation_alert(
-                                    app_h,
-                                    true,
-                                    format!("Snipping 監視設定の切替に失敗しました: {err}"),
-                                    true,
-                                );
-                            }
-                        }
+                        });
                     }
                     MENU_NATIVE_CAPTURE => {
                         let app_cap = app_h.clone();
@@ -1883,5 +1986,38 @@ mod tests {
             vault_error: None,
         };
         assert!(validate_self_check_report(&rep).is_err());
+    }
+
+    #[test]
+    fn r31_aud2_quarantine_oversized_corrupted_file_unblocks_recovery() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "kuronuri_lib_r31_oversized_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let dict_path = dir.join("dictionary.enc");
+        let oversized = vec![0xAAu8; (MAX_CORRUPT_DICT_BACKUP_BYTES as usize) + 128];
+        std::fs::write(&dict_path, &oversized).expect("write oversized corrupt file");
+
+        assert!(backup_corrupted_dict_safely(&dict_path).is_err());
+        let quarantined = quarantine_oversized_corrupted_file(&dict_path, "dictionary.enc")
+            .expect("quarantine rename succeeds")
+            .expect("quarantine path returned");
+        assert!(!dict_path.exists());
+        assert!(quarantined.exists());
+        assert!(quarantined
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.ends_with(".oversized.bak")));
+
+        let fresh = EncryptedDictionary::new();
+        fresh.save_encrypted(&dict_path).expect("save fresh dict after quarantine");
+        assert!(dict_path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
