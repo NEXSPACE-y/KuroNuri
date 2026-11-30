@@ -93,6 +93,9 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
       ) {
         return;
       }
+      if (data && activeGenerationRef.current === data.generation) {
+        return;
+      }
       activeGenerationRef.current = data?.generation ?? null;
       cropVersionRef.current += 1;
       dragStartClientRef.current = null;
@@ -130,6 +133,9 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
     const unlistenHidden = listen<boolean>("kuronuri://window-hidden", () => {
       releasePreviewImage();
     });
+    const unlistenShown = listen<boolean>("kuronuri://window-shown", () => {
+      void loadActivePreview();
+    });
     const onVisibilityChange = () => {
       if (document.visibilityState === "hidden") {
         releasePreviewImage();
@@ -143,6 +149,7 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
       document.removeEventListener("visibilitychange", onVisibilityChange);
       void unlistenReady.then((fn) => fn());
       void unlistenHidden.then((fn) => fn());
+      void unlistenShown.then((fn) => fn());
       releasePreviewImage();
     };
   }, [loadActivePreview, releasePreviewImage]);

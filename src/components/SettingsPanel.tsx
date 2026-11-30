@@ -79,11 +79,15 @@ export default function SettingsPanel({
     const unlistenHidden = listen<boolean>("kuronuri://window-hidden", () => {
       clearDictView();
     });
+    const unlistenShown = listen<boolean>("kuronuri://window-shown", () => {
+      void refreshDict();
+    });
     return () => {
       mountedRef.current = false;
       dictEpochRef.current += 1;
       document.removeEventListener("visibilitychange", onVisibilityChange);
       void unlistenHidden.then((fn) => fn());
+      void unlistenShown.then((fn) => fn());
       setDictTerms([]);
       setNewTerm("");
     };

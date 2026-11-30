@@ -51,6 +51,7 @@ pub struct AppState {
     pub active_image: Mutex<Option<ActiveImageSession>>,
     pub image_generation: std::sync::atomic::AtomicU64,
     pub capture_in_progress: std::sync::atomic::AtomicBool,
+    pub window_was_hidden: std::sync::atomic::AtomicBool,
     pub loop_guard: Arc<ClipboardLoopGuard>,
     pub watch_handle: Mutex<Option<ClipboardWatchHandle>>,
     pub hotkey_handle: Mutex<Option<HotkeyHandle>>,
@@ -158,6 +159,10 @@ fn show_main_window_protected(app: &AppHandle, route: Option<&str>) {
         let _ = win.show();
         let _ = win.unminimize();
         let _ = win.set_focus();
+        app.state::<AppState>()
+            .window_was_hidden
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let _ = app.emit("kuronuri://window-shown", true);
         if let Some(r) = route {
             let _ = app.emit("kuronuri://navigate", r);
         }
@@ -1281,6 +1286,7 @@ pub fn run() {
         active_image: Mutex::new(None),
         image_generation: std::sync::atomic::AtomicU64::new(0),
         capture_in_progress: std::sync::atomic::AtomicBool::new(false),
+        window_was_hidden: std::sync::atomic::AtomicBool::new(true),
         loop_guard: loop_guard.clone(),
         watch_handle: Mutex::new(None),
         hotkey_handle: Mutex::new(None),
@@ -1468,12 +1474,30 @@ pub fn run() {
             WindowEvent::CloseRequested { api, .. } => {
                 // ×ボタン押下時は常駐を維持してトレイへ格納し、画面上の一時機密表示を消去通知
                 api.prevent_close();
+                window
+                    .app_handle()
+                    .state::<AppState>()
+                    .window_was_hidden
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
                 let _ = window.app_handle().emit("kuronuri://window-hidden", true);
                 let _ = window.hide();
             }
             WindowEvent::Resized(_) => {
-                if window.is_minimized().unwrap_or(false) {
+                if matches!(window.is_minimized(), Ok(true)) {
+                    window
+                        .app_handle()
+                        .state::<AppState>()
+                        .window_was_hidden
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
                     let _ = window.app_handle().emit("kuronuri://window-hidden", true);
+                } else if matches!(window.is_minimized(), Ok(false))
+                    && window
+                        .app_handle()
+                        .state::<AppState>()
+                        .window_was_hidden
+                        .swap(false, std::sync::atomic::Ordering::SeqCst)
+                {
+                    let _ = window.app_handle().emit("kuronuri://window-shown", true);
                 }
             }
             _ => {}
