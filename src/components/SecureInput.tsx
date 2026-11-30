@@ -140,8 +140,10 @@ export default function SecureInput({ t, vaultClearSeq, onStatusMessage, onVault
       <textarea
         className="text-box"
         rows={7}
+        disabled={busy}
         value={rawInput}
         onChange={(e) => {
+          clearEpochRef.current += 1;
           setRawInput(e.target.value);
           setResult(null);
         }}
