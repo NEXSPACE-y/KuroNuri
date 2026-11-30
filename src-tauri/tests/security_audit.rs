@@ -306,6 +306,44 @@ fn t08_security_audit_passes_all_static_checks() {
         !visible,
         "tauri.conf.json のメインウィンドウ初期状態が visible: false になっていません"
     );
+    assert_eq!(
+        tauri_conf_json
+            .pointer("/app/windows/0/incognito")
+            .and_then(|v| v.as_bool()),
+        Some(true),
+        "tauri.conf.json のメインウィンドウが incognito: true になっていません"
+    );
+    assert_eq!(
+        tauri_conf_json
+            .pointer("/app/windows/0/generalAutofillEnabled")
+            .and_then(|v| v.as_bool()),
+        Some(false),
+        "tauri.conf.json のメインウィンドウで generalAutofillEnabled: false が設定されていません"
+    );
+    assert_eq!(
+        tauri_conf_json
+            .pointer("/app/windows/0/create")
+            .and_then(|v| v.as_bool()),
+        Some(false),
+        "tauri.conf.json のメインウィンドウで create: false が設定されていません"
+    );
+    assert_eq!(
+        tauri_conf_json
+            .pointer("/app/windows/0/devtools")
+            .and_then(|v| v.as_bool()),
+        Some(false),
+        "tauri.conf.json のメインウィンドウで devtools: false が設定されていません"
+    );
+    let lib_rs = fs::read_to_string(manifest_dir.join("src/lib.rs")).expect("read lib.rs");
+    assert!(
+        lib_rs.contains(".browser_accelerator_keys(false)"),
+        "lib.rs で WebviewWindowBuilder::browser_accelerator_keys(false) が有効化されていません"
+    );
+    let styles_css = fs::read_to_string(repo_root.join("src/styles.css")).expect("read styles.css");
+    assert!(
+        styles_css.contains("@media print") && styles_css.contains("display: none"),
+        "styles.css に @media print による印刷遮断ルールが設定されていません"
+    );
 
     // 7b. capabilities/default.json 最小権限検証（core:default や外部アクセス権限禁止）
     let cap_raw = fs::read_to_string(manifest_dir.join("capabilities/default.json"))

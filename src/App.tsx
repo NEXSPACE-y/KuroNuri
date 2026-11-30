@@ -114,6 +114,31 @@ export default function App() {
   }, [refreshVaultStats, refreshStartupWarnings, showStatus]);
 
   useEffect(() => {
+    const onKeyDownCapture = (e: KeyboardEvent) => {
+      const mod = e.ctrlKey || e.metaKey;
+      const key = e.key.toLowerCase();
+      if (
+        (mod && !e.altKey && (key === "p" || key === "s" || key === "f")) ||
+        (mod && e.shiftKey && (key === "i" || key === "j")) ||
+        e.key === "F3" ||
+        e.key === "F12"
+      ) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+    };
+    const onBeforePrint = (e: Event) => {
+      e.preventDefault();
+    };
+    window.addEventListener("keydown", onKeyDownCapture, true);
+    window.addEventListener("beforeprint", onBeforePrint);
+    return () => {
+      window.removeEventListener("keydown", onKeyDownCapture, true);
+      window.removeEventListener("beforeprint", onBeforePrint);
+    };
+  }, []);
+
+  useEffect(() => {
     if (activeTab === "settings") {
       void invoke<AppConfig>("get_config").then(setConfig).catch(() => {});
       void invoke<HardeningReport>("get_hardening_report").then(setHardening).catch(() => {});

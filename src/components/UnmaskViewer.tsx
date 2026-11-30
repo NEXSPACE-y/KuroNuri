@@ -99,7 +99,9 @@ export default function UnmaskViewer({
         clearViewer(true);
       }
     };
+    const onBeforePrint = () => clearViewer(true);
     window.addEventListener("blur", onBlur);
+    window.addEventListener("beforeprint", onBeforePrint);
     document.addEventListener("visibilitychange", onVisibilityChange);
     const unlistenHidden = listen<boolean>("kuronuri://window-hidden", () => {
       clearViewer(true);
@@ -110,6 +112,7 @@ export default function UnmaskViewer({
     return () => {
       clearEpochRef.current += 1;
       window.removeEventListener("blur", onBlur);
+      window.removeEventListener("beforeprint", onBeforePrint);
       document.removeEventListener("visibilitychange", onVisibilityChange);
       void unlistenHidden.then((fn) => fn());
       void unlistenVaultCleared.then((fn) => fn());

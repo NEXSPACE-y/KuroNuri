@@ -430,3 +430,16 @@ input[type="number"],
   margin: 0;
   color: #fbbf24;
 }
+
+@media print {
+  body,
+  .app-shell,
+  .panel,
+  .fortified-viewer,
+  .viewer-pre,
+  .text-box,
+  .redactor-canvas {
+    display: none !important;
+    visibility: hidden !important;
+  }
+}

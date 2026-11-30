@@ -1295,7 +1295,18 @@ pub fn run() {
             let handle = app.handle().clone();
 
             let mut window_capture_excluded = false;
-            if let Some(win) = app.get_webview_window("main") {
+            let main_win = match app.get_webview_window("main") {
+                Some(w) => Some(w),
+                None => match app.config().app.windows.first() {
+                    Some(win_cfg) => Some(
+                        tauri::WebviewWindowBuilder::from_config(app.handle(), win_cfg)?
+                            .browser_accelerator_keys(false)
+                            .build()?,
+                    ),
+                    None => None,
+                },
+            };
+            if let Some(win) = main_win {
                 #[cfg(windows)]
                 if let Ok(hwnd) = win.hwnd() {
                     window_capture_excluded = apply_exclude_from_capture(hwnd.0 as isize).is_ok();

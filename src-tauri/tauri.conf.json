@@ -17,7 +17,14 @@
         "width": 1080,
         "height": 760,
         "resizable": true,
-        "visible": false
+        "visible": false,
+        "create": false,
+        "incognito": true,
+        "generalAutofillEnabled": false,
+        "zoomHotkeysEnabled": false,
+        "browserExtensionsEnabled": false,
+        "dragDropEnabled": false,
+        "devtools": false
       }
     ],
     "security": {
