@@ -12,7 +12,7 @@
 
 ---
 
-## 進捗状況（Phase 0〜Phase 5 ＋ 外部監査改修 Phase R1〜R19 ＋ 機能拡張 Phase R20〜R22 完了）
+## 進捗状況（Phase 0〜Phase 5 ＋ 外部監査改修 Phase R1〜R19 ＋ 機能拡張 Phase R20〜R23 完了）
 
 | Phase | 内容 | 状態 | 主な成果物・実測検証 |
 | :--- | :--- | :--- | :--- |
@@ -44,12 +44,13 @@
 | **Phase R20** | 画像OCR 3層候補データモデル＆第2層（番号・金額系）線形検出 | 完了 | `OcrSuggestion.tier` 追加・第2層線形検出（金額/カンマ数値/ハイフン番号/4桁以上連続数字・時刻/日付除外）・上位層優先重複排除（`cargo test` 単体85件＋統合4件＝計89件 PASS・警告0） |
 | **Phase R21** | 画像OCR 第3層（表見出し直下セル＋日付表記）検出エンジン | 完了 | 2次元視覚行グルーピング・見出し列境界算出・直下文字セル抽出（フッター打切り）・日付表記抽出・タイムアウトフェイルクローズ（`cargo test` 単体87件＋統合4件＝計91件 PASS・警告0） |
 | **Phase R22** | フロントエンドUI 3層色分け描画＆層別ON/OFF・一括/個別選択 | 完了 | `types.ts`, `messages.ts`(JP/EN), `ImageEditor.tsx`, `styles.css` 更新（赤/橙/青枠描画・層別トグル/一括適用・表示中一括適用・0件通知、`npm.cmd run build` 成功・`INLINE_STYLE_COUNT=0`・T-08 4件 PASS） |
+| **Phase R23** | 3層OCR拡張 総合検証・単一リリースビルド・自己診断確定 | 完了 | 禁止パターン新規混入0件、`cargo test` 計91件 PASS（警告0）、`npm.cmd run build` 成功、`tauri build --no-bundle`（`11,808,256 bytes`）、`--self-check-hardening` 終了コード `0`・残存プロセス `0` |
 
 ---
 
 ## 検収テスト実測結果（T-01〜T-08）
 
-`cargo test --manifest-path src-tauri\Cargo.toml -- --nocapture` 実行結果：**88 passed / 0 failed / 0 ignored**（ライブラリ単体 84件 ＋ 統合監査 4件・警告 0 件）
+`cargo test --manifest-path src-tauri\Cargo.toml -- --nocapture` 実行結果：**91 passed / 0 failed / 0 ignored**（ライブラリ単体 87件 ＋ 統合監査 4件・警告 0 件）
 
 | テストID | 対象 | 検証内容と実測結果 |
 | :--- | :--- | :--- |
@@ -135,7 +136,7 @@ src-tauri/src/
 │   ├── text_masker.rs      # NFKC正規化・正規表現・辞書・AIのOR統合＆[KN:xxxxxx]置換
 │   ├── unmask_vault.rs     # RAM常時暗号化Vault（CryptProtectMemory・VirtualLock・zeroize・TTL）
 │   ├── image_redactor.rs   # 生RGBA破壊・ダミーモザイク・メタデータ剥離クリーンPNG/DIB再エンコード
-│   └── ocr_detector.rs     # Windows.Media.Ocr ローカルOCR座標抽出（提案専用）
+│   └── ocr_detector.rs     # Windows.Media.Ocr ローカルOCR 3層候補抽出（第1層高確度機密・第2層番号/金額・第3層表セル/日付・提案専用）
 ├── os/
 │   ├── hardening.rs        # CPU 80%アフィニティ制御・Mitigation・DACL・WDA・LLKHF_INJECTED検証
 │   ├── clipboard.rs        # AddClipboardFormatListener・無限ループ防止・履歴/クラウド同期遮断
@@ -169,7 +170,7 @@ $env:UV_THREADPOOL_SIZE = "4"
 npx.cmd tauri build --no-bundle
 ```
 
-* 生成バイナリ実測：`src-tauri\target\release\kuronuri.exe`（`11,762,688 bytes`）
+* 生成バイナリ実測：`src-tauri\target\release\kuronuri.exe`（`11,808,256 bytes`）
 * 要塞化自己診断（`--self-check-hardening`）：`cpu_affinity_applied: true`（`4/6 cores`）、`dynamic_code_acg: true`、`signature_policy: true`、`extension_point_disable: true`、`image_load_policy: true`、`process_dacl_hardened: true`、`d3d11_after_hardening_ok: true`（2アダプタ）、`ocr_after_hardening_ok: true`、`vault_lock_after_hardening_ok: true`、`notes: []`（終了コード `0`・残存プロセス `0`）
   * ※ `capture_after_hardening_ok` は非対話シェル環境ではデスクトップセッション権限により DXGI `DuplicateOutput` / GDI `BitBlt` ともに `0x80070005`（アクセス拒否）となる制約を確認済み（通常デスクトップセッションでの起動・キャプチャ・UI操作は対話 E2E 確認対象）。
 * 実機確認：単一リリースバイナリの `--self-check-hardening` 実行後の残存プロセス `0` 件およびハードニング全項目適用を確認済み。
