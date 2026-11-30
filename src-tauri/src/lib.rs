@@ -51,6 +51,7 @@ pub struct AppState {
     pub active_image: Mutex<Option<ActiveImageSession>>,
     pub image_generation: std::sync::atomic::AtomicU64,
     pub capture_in_progress: std::sync::atomic::AtomicBool,
+    pub window_was_hidden: std::sync::atomic::AtomicBool,
     pub loop_guard: Arc<ClipboardLoopGuard>,
     pub watch_handle: Mutex<Option<ClipboardWatchHandle>>,
     pub hotkey_handle: Mutex<Option<HotkeyHandle>>,
@@ -124,6 +125,18 @@ fn detector_cfg_from(cfg: &AppConfig) -> DetectorConfig {
     }
 }
 
+fn should_emit_window_shown_on_resize(
+    is_visible: bool,
+    is_minimized: bool,
+    was_hidden: &std::sync::atomic::AtomicBool,
+) -> bool {
+    if is_minimized {
+        was_hidden.store(true, std::sync::atomic::Ordering::SeqCst);
+        return false;
+    }
+    is_visible && was_hidden.swap(false, std::sync::atomic::Ordering::SeqCst)
+}
+
 fn show_main_window_protected(app: &AppHandle, route: Option<&str>) {
     if let Some(win) = app.get_webview_window("main") {
         #[cfg(windows)]
@@ -158,6 +171,10 @@ fn show_main_window_protected(app: &AppHandle, route: Option<&str>) {
         let _ = win.show();
         let _ = win.unminimize();
         let _ = win.set_focus();
+        app.state::<AppState>()
+            .window_was_hidden
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let _ = app.emit("kuronuri://window-shown", true);
         if let Some(r) = route {
             let _ = app.emit("kuronuri://navigate", r);
         }
@@ -258,6 +275,10 @@ fn ensure_dict_not_corrupted(state: &AppState) -> Result<(), String> {
     Ok(())
 }
 
+fn prune_config_corrupt_warning(warnings: &mut Vec<String>) {
+    warnings.retain(|w| !w.contains("config.toml"));
+}
+
 fn save_config_with_corrupt_backup(state: &AppState, cfg: &AppConfig) -> Result<(), String> {
     let mut corrupted = state
         .config_corrupted
@@ -268,6 +289,9 @@ fn save_config_with_corrupt_backup(state: &AppState, cfg: &AppConfig) -> Result<
     }
     cfg.save_to(&state.config_path)?;
     *corrupted = false;
+    if let Ok(mut warnings) = state.startup_warnings.lock() {
+        prune_config_corrupt_warning(&mut warnings);
+    }
     Ok(())
 }
 
@@ -1281,6 +1305,7 @@ pub fn run() {
         active_image: Mutex::new(None),
         image_generation: std::sync::atomic::AtomicU64::new(0),
         capture_in_progress: std::sync::atomic::AtomicBool::new(false),
+        window_was_hidden: std::sync::atomic::AtomicBool::new(true),
         loop_guard: loop_guard.clone(),
         watch_handle: Mutex::new(None),
         hotkey_handle: Mutex::new(None),
@@ -1295,7 +1320,18 @@ pub fn run() {
             let handle = app.handle().clone();
 
             let mut window_capture_excluded = false;
-            if let Some(win) = app.get_webview_window("main") {
+            let main_win = match app.get_webview_window("main") {
+                Some(w) => Some(w),
+                None => match app.config().app.windows.first() {
+                    Some(win_cfg) => Some(
+                        tauri::WebviewWindowBuilder::from_config(app.handle(), win_cfg)?
+                            .browser_accelerator_keys(false)
+                            .build()?,
+                    ),
+                    None => None,
+                },
+            };
+            if let Some(win) = main_win {
                 #[cfg(windows)]
                 if let Ok(hwnd) = win.hwnd() {
                     window_capture_excluded = apply_exclude_from_capture(hwnd.0 as isize).is_ok();
@@ -1457,12 +1493,33 @@ pub fn run() {
             WindowEvent::CloseRequested { api, .. } => {
                 // ×ボタン押下時は常駐を維持してトレイへ格納し、画面上の一時機密表示を消去通知
                 api.prevent_close();
+                window
+                    .app_handle()
+                    .state::<AppState>()
+                    .window_was_hidden
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
                 let _ = window.app_handle().emit("kuronuri://window-hidden", true);
                 let _ = window.hide();
             }
             WindowEvent::Resized(_) => {
-                if window.is_minimized().unwrap_or(false) {
+                let is_minimized = matches!(window.is_minimized(), Ok(true));
+                let is_visible = matches!(window.is_visible(), Ok(true));
+                let state = window.app_handle().state::<AppState>();
+                if is_minimized {
+                    let _ = should_emit_window_shown_on_resize(
+                        is_visible,
+                        true,
+                        &state.window_was_hidden,
+                    );
                     let _ = window.app_handle().emit("kuronuri://window-hidden", true);
+                } else if matches!(window.is_minimized(), Ok(false))
+                    && should_emit_window_shown_on_resize(
+                        is_visible,
+                        false,
+                        &state.window_was_hidden,
+                    )
+                {
+                    let _ = window.app_handle().emit("kuronuri://window-shown", true);
                 }
             }
             _ => {}
@@ -1542,5 +1599,32 @@ mod tests {
         assert!(validate_snipping_watch_enable(true, false).is_err());
         assert!(validate_snipping_watch_enable(false, false).is_ok());
         assert!(validate_snipping_watch_enable(true, true).is_ok());
+    }
+
+    #[test]
+    fn r18_49_corrupt_config_recovery_clears_only_config_warning() {
+        let mut warnings = vec![
+            "config.toml 読み込み失敗のため既定値で起動しました: parse err".to_string(),
+            "dictionary.enc 復号/検証失敗のため変更を保護ロックしています: mac err".to_string(),
+            "一部のグローバルホットキー登録に失敗しました: Ctrl+Shift+S".to_string(),
+        ];
+        prune_config_corrupt_warning(&mut warnings);
+        assert_eq!(warnings.len(), 2);
+        assert!(warnings.iter().any(|w| w.contains("dictionary.enc")));
+        assert!(warnings.iter().any(|w| w.contains("ホットキー")));
+    }
+
+    #[test]
+    fn r18_44_hidden_window_resize_does_not_emit_window_shown() {
+        let was_hidden = AtomicBool::new(true);
+
+        // 非表示のままリサイズされても window-shown を発火せず、was_hidden=true を維持すること
+        assert!(!should_emit_window_shown_on_resize(false, false, &was_hidden));
+        assert!(was_hidden.load(Ordering::SeqCst));
+
+        // 実際に可視化された後の復帰時のみ 1 回だけ true を返し、以降のリサイズでは重複発火しないこと
+        assert!(should_emit_window_shown_on_resize(true, false, &was_hidden));
+        assert!(!was_hidden.load(Ordering::SeqCst));
+        assert!(!should_emit_window_shown_on_resize(true, false, &was_hidden));
     }
 }

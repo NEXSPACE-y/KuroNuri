@@ -29,6 +29,8 @@ export interface UiMessages {
   editorShortcuts: string;
   editorOcrHint: string;
   editorCommittedMsg: string;
+  editorPreviewDecodeFailed: string;
+  editorFillColorLabel: string;
   // Secure Input
   secureTitle: string;
   secureDesc: string;
@@ -57,6 +59,7 @@ export interface UiMessages {
   settingsVaultTtl: string;
   settingsClipAutoClear: string;
   settingsDefaultMaskMode: string;
+  settingsSolidFillColor: string;
   settingsBlockSize: string;
   settingsSnippingWatch: string;
   settingsCaptureHotkey: string;
@@ -118,6 +121,8 @@ const JP: UiMessages = {
   editorShortcuts: "操作: ドラッグで矩形指定 / 赤枠クリックで個別採用 / Enter 確定 / Ctrl+Z 取消 / Esc 破棄",
   editorOcrHint: "OCR提案は読み落とし防止のため自動確定されません。必ず目視確認の上クリックしてください。",
   editorCommittedMsg: "不可逆マスキングとメタデータ剥離を完了し、履歴除外フラグ付きでクリップボードへ書き込みました。",
+  editorPreviewDecodeFailed: "画像プレビューのデコードに失敗しました",
+  editorFillColorLabel: "塗りつぶし色",
   secureTitle: "セキュア入力欄（クリップボード非経由）",
   secureDesc: "生テキストをクリップボードへ置かずに直接 Rust 要塞コアへ渡し、[KN:xxxxxx] 形式へ不可逆置換します。",
   securePlaceholder: "AIやチャットへ送りたい機密含むテキストを直接入力してください...",
@@ -144,6 +149,7 @@ const JP: UiMessages = {
   settingsVaultTtl: "RAM Vault 有効期限 (秒)",
   settingsClipAutoClear: "明示コピー自動消去 (秒)",
   settingsDefaultMaskMode: "デフォルト画像マスク方式",
+  settingsSolidFillColor: "デフォルト黒塗り色 (完全不透明)",
   settingsBlockSize: "ダミーモザイク ブロックサイズ",
   settingsSnippingWatch: "クリップボード画像監視 (Snipping Tool連携)",
   settingsCaptureHotkey: "自前キャプチャ ホットキー",
@@ -207,6 +213,8 @@ const EN: UiMessages = {
   editorShortcuts: "Drag to draw / Click red box to adopt / Enter commit / Ctrl+Z undo / Esc discard",
   editorOcrHint: "OCR suggestions are never auto-committed. Inspect and click manually.",
   editorCommittedMsg: "Irreversible redaction and metadata stripping completed. Written to clipboard with history exclusion.",
+  editorPreviewDecodeFailed: "Failed to decode image preview",
+  editorFillColorLabel: "Fill Color",
   secureTitle: "Secure Input Box (Clipboard-Bypassing)",
   secureDesc: "Masks sensitive spans directly in Rust core without exposing raw text to the OS clipboard.",
   securePlaceholder: "Enter raw text containing secrets directly here...",
@@ -233,6 +241,7 @@ const EN: UiMessages = {
   settingsVaultTtl: "RAM Vault TTL (secs)",
   settingsClipAutoClear: "Unmask Copy Auto-Clear (secs)",
   settingsDefaultMaskMode: "Default Image Redaction Mode",
+  settingsSolidFillColor: "Default Solid Fill Color (Opaque)",
   settingsBlockSize: "Dummy Mosaic Block Size",
   settingsSnippingWatch: "Clipboard Image Watch (Snipping Tool)",
   settingsCaptureHotkey: "Native Capture Hotkey",

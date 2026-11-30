@@ -38,6 +38,7 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
   const [dragCurrent, setDragCurrent] = useState<{ x: number; y: number } | null>(null);
   const [imgLoadedTick, setImgLoadedTick] = useState(0);
   const [busy, setBusy] = useState(false);
+  const [captureBusy, setCaptureBusy] = useState(false);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const loadedImgRef = useRef<HTMLImageElement | null>(null);
@@ -93,6 +94,9 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
       ) {
         return;
       }
+      if (data && activeGenerationRef.current === data.generation) {
+        return;
+      }
       activeGenerationRef.current = data?.generation ?? null;
       cropVersionRef.current += 1;
       dragStartClientRef.current = null;
@@ -130,6 +134,9 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
     const unlistenHidden = listen<boolean>("kuronuri://window-hidden", () => {
       releasePreviewImage();
     });
+    const unlistenShown = listen<boolean>("kuronuri://window-shown", () => {
+      void loadActivePreview();
+    });
     const onVisibilityChange = () => {
       if (document.visibilityState === "hidden") {
         releasePreviewImage();
@@ -143,6 +150,7 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
       document.removeEventListener("visibilitychange", onVisibilityChange);
       void unlistenReady.then((fn) => fn());
       void unlistenHidden.then((fn) => fn());
+      void unlistenShown.then((fn) => fn());
       releasePreviewImage();
     };
   }, [loadActivePreview, releasePreviewImage]);
@@ -159,8 +167,12 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
     const ox = cropRect ? cropRect.x : 0;
     const oy = cropRect ? cropRect.y : 0;
 
-    canvas.width = viewW;
-    canvas.height = viewH;
+    if (canvas.width !== viewW) {
+      canvas.width = viewW;
+    }
+    if (canvas.height !== viewH) {
+      canvas.height = viewH;
+    }
     ctx.clearRect(0, 0, viewW, viewH);
     ctx.drawImage(img, ox, oy, viewW, viewH, 0, 0, viewW, viewH);
 
@@ -235,7 +247,7 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
       }
       loadedImgRef.current = null;
       clearCanvasBacking();
-      onStatusMessage("画像プレビューのデコードに失敗しました", true);
+      onStatusMessage(t.editorPreviewDecodeFailed, true);
     };
     img.src = preview.png_data_url;
     return () => {
@@ -247,7 +259,7 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
         loadedImgRef.current = null;
       }
     };
-  }, [preview, clearCanvasBacking, onStatusMessage]);
+  }, [preview, clearCanvasBacking, onStatusMessage, t.editorPreviewDecodeFailed]);
 
   useEffect(() => {
     drawCanvas();
@@ -265,8 +277,14 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
     };
   };
 
+  const focusCanvas = () => {
+    canvasRef.current?.focus({ preventScroll: true });
+  };
+
   const handleMouseDown = (e: React.MouseEvent<HTMLCanvasElement>) => {
     if (!preview || busy || e.button !== 0) return;
+    e.preventDefault();
+    focusCanvas();
     const pt = toCanvasCoordsFromClient(e.clientX, e.clientY);
     dragStartClientRef.current = { x: e.clientX, y: e.clientY };
     dragCurrentClientRef.current = { x: e.clientX, y: e.clientY };
@@ -331,11 +349,19 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
     if (!isDragging) return;
     const onWindowMouseMove = (e: MouseEvent) => handleMouseMoveRef.current(e);
     const onWindowMouseUp = () => handleMouseUpRef.current();
+    const onWindowBlur = () => {
+      dragStartClientRef.current = null;
+      dragCurrentClientRef.current = null;
+      setDragStart(null);
+      setDragCurrent(null);
+    };
     window.addEventListener("mousemove", onWindowMouseMove);
     window.addEventListener("mouseup", onWindowMouseUp);
+    window.addEventListener("blur", onWindowBlur);
     return () => {
       window.removeEventListener("mousemove", onWindowMouseMove);
       window.removeEventListener("mouseup", onWindowMouseUp);
+      window.removeEventListener("blur", onWindowBlur);
     };
   }, [isDragging]);
 
@@ -347,13 +373,20 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
   const handleDiscard = useCallback(async () => {
     if (!preview || busy) return;
     const targetGen = preview.generation;
+    setBusy(true);
     try {
       await invoke("discard_image_session", { expectedGeneration: targetGen });
       if (mountedRef.current && activeGenerationRef.current === targetGen) {
         releasePreviewImage();
       }
     } catch (e) {
-      onStatusMessage(String(e), true);
+      if (mountedRef.current) {
+        onStatusMessage(String(e), true);
+      }
+    } finally {
+      if (mountedRef.current) {
+        setBusy(false);
+      }
     }
   }, [preview, busy, onStatusMessage, releasePreviewImage]);
 
@@ -386,9 +419,13 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
       }
       onStatusMessage(t.editorCommittedMsg);
     } catch (e) {
-      onStatusMessage(String(e), true);
+      if (mountedRef.current) {
+        onStatusMessage(String(e), true);
+      }
     } finally {
-      setBusy(false);
+      if (mountedRef.current) {
+        setBusy(false);
+      }
     }
   }, [
     preview,
@@ -446,16 +483,21 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
       if (!preview || busy) return;
       if (document.querySelector(".modal-backdrop")) return;
       const targetEl = e.target as HTMLElement | null;
-      if (targetEl?.closest("input, textarea, select, button, a, [contenteditable='true']")) {
-        return;
-      }
-      if (e.key === "Enter") {
+      const isTextEntry = Boolean(
+        targetEl?.closest(
+          "input:not([type='button']):not([type='submit']):not([type='checkbox']):not([type='color']), textarea, [contenteditable='true']"
+        )
+      );
+      const isInteractive = Boolean(
+        targetEl?.closest("input, textarea, select, button, a, [contenteditable='true']")
+      );
+      if (e.key === "Enter" && !isInteractive) {
         e.preventDefault();
         void handleCommit();
-      } else if (e.key === "Escape") {
+      } else if (e.key === "Escape" && !isTextEntry && !targetEl?.closest("select")) {
         e.preventDefault();
         void handleDiscard();
-      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z" && !isTextEntry) {
         e.preventDefault();
         handleUndo();
       }
@@ -463,6 +505,22 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [preview, busy, handleCommit, handleDiscard, handleUndo]);
+
+  const handleStartCapture = async () => {
+    if (captureBusy) return;
+    setCaptureBusy(true);
+    try {
+      await invoke("start_native_capture");
+    } catch (e) {
+      if (mountedRef.current) {
+        onStatusMessage(String(e), true);
+      }
+    } finally {
+      if (mountedRef.current) {
+        setCaptureBusy(false);
+      }
+    }
+  };
 
   return (
     <section className="panel">
@@ -476,7 +534,8 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
           <p>{t.editorEmpty}</p>
           <button
             className="btn btn-primary"
-            onClick={() => void invoke("start_native_capture").catch((e) => onStatusMessage(String(e), true))}
+            disabled={captureBusy}
+            onClick={() => void handleStartCapture()}
           >
             {t.editorStartCapture}
           </button>
@@ -484,7 +543,14 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
       ) : (
         <div className="editor-workspace">
           <div className="toolbar">
-            <select disabled={busy} value={mode} onChange={(e) => setMode(e.target.value as ImageMaskMode)}>
+            <select
+              disabled={busy}
+              value={mode}
+              onChange={(e) => {
+                setMode(e.target.value as ImageMaskMode);
+                focusCanvas();
+              }}
+            >
               <option value="solid">{t.editorModeSolid}</option>
               <option value="dummy_mosaic">{t.editorModeMosaic}</option>
             </select>
@@ -494,20 +560,26 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
                 disabled={busy}
                 value={solidColorHex}
                 onChange={(e) => setSolidColorHex(e.target.value)}
-                aria-label="Fill Color"
+                aria-label={t.editorFillColorLabel}
               />
             )}
             <button
               className={`btn ${tool === "redact" ? "btn-primary" : "btn-secondary"}`}
               disabled={busy}
-              onClick={() => setTool("redact")}
+              onClick={() => {
+                setTool("redact");
+                focusCanvas();
+              }}
             >
               {t.editorToolRedact}
             </button>
             <button
               className={`btn ${tool === "crop" ? "btn-primary" : "btn-secondary"}`}
               disabled={busy}
-              onClick={() => setTool("crop")}
+              onClick={() => {
+                setTool("crop");
+                focusCanvas();
+              }}
             >
               {t.editorToolCrop}
             </button>
@@ -520,20 +592,42 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
                   setCropRect(null);
                   setRects([]);
                   setOcrSuggestions([]);
+                  focusCanvas();
                 }}
               >
                 {t.editorResetCrop}
               </button>
             )}
-            <button className="btn btn-secondary" disabled={busy} onClick={() => void handleRunOcr()}>
+            <button
+              className="btn btn-secondary"
+              disabled={busy}
+              onClick={() => {
+                focusCanvas();
+                void handleRunOcr();
+              }}
+            >
               {t.editorRunOcr}
             </button>
             {ocrSuggestions.length > 0 && (
-              <button className="btn btn-warning" disabled={busy} onClick={handleApplyAllOcr}>
+              <button
+                className="btn btn-warning"
+                disabled={busy}
+                onClick={() => {
+                  handleApplyAllOcr();
+                  focusCanvas();
+                }}
+              >
                 {t.editorApplyAllOcr} ({ocrSuggestions.length})
               </button>
             )}
-            <button className="btn btn-secondary" disabled={busy || rects.length === 0} onClick={handleUndo}>
+            <button
+              className="btn btn-secondary"
+              disabled={busy || rects.length === 0}
+              onClick={() => {
+                handleUndo();
+                focusCanvas();
+              }}
+            >
               {t.editorUndo}
             </button>
             <button className="btn btn-primary" disabled={busy} onClick={() => void handleCommit()}>
@@ -551,6 +645,7 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
           <div className="canvas-scroll">
             <canvas
               ref={canvasRef}
+              tabIndex={-1}
               className="redactor-canvas"
               onMouseDown={handleMouseDown}
             />

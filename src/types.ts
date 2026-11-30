@@ -77,8 +77,3 @@ export interface OcrSuggestion {
   height: number;
   category: string;
 }
-
-export interface ToggleSnippingResponse {
-  enabled: boolean;
-  show_autosave_warning: boolean;
-}

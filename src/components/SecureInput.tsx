@@ -4,42 +4,95 @@ import { listen } from "@tauri-apps/api/event";
 import { UiMessages } from "../i18n/messages";
 import { TextMaskResponse } from "../types";
 
+const SECURE_INPUT_IDLE_CLEAR_MS = 60_000;
+
 interface Props {
   t: UiMessages;
+  vaultClearSeq: number;
   onStatusMessage: (msg: string, isError?: boolean) => void;
   onVaultUpdated: () => void;
 }
 
-export default function SecureInput({ t, onStatusMessage, onVaultUpdated }: Props) {
+export default function SecureInput({ t, vaultClearSeq, onStatusMessage, onVaultUpdated }: Props) {
   const [rawInput, setRawInput] = useState("");
   const [result, setResult] = useState<TextMaskResponse | null>(null);
   const [busy, setBusy] = useState(false);
   const clearEpochRef = useRef(0);
+  const mountedRef = useRef(true);
+  const prevClearSeqRef = useRef(vaultClearSeq);
+  const idleDeadlineRef = useRef<number | null>(null);
 
   const clearInputs = useCallback(() => {
     clearEpochRef.current += 1;
+    idleDeadlineRef.current = null;
     setRawInput("");
     setResult(null);
   }, []);
 
   useEffect(() => {
+    if (vaultClearSeq !== prevClearSeqRef.current) {
+      prevClearSeqRef.current = vaultClearSeq;
+      clearInputs();
+    }
+  }, [vaultClearSeq, clearInputs]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    const onBlur = () => {
+      clearInputs();
+    };
     const onVisibilityChange = () => {
       if (document.visibilityState === "hidden") {
         clearInputs();
       }
     };
+    window.addEventListener("blur", onBlur);
     document.addEventListener("visibilitychange", onVisibilityChange);
     const unlistenHidden = listen<boolean>("kuronuri://window-hidden", () => {
       clearInputs();
     });
+    const unlistenVaultCleared = listen<boolean>("kuronuri://vault-cleared", () => {
+      clearInputs();
+    });
     return () => {
+      mountedRef.current = false;
       clearEpochRef.current += 1;
+      idleDeadlineRef.current = null;
+      window.removeEventListener("blur", onBlur);
       document.removeEventListener("visibilitychange", onVisibilityChange);
       void unlistenHidden.then((fn) => fn());
+      void unlistenVaultCleared.then((fn) => fn());
       setRawInput("");
       setResult(null);
     };
   }, [clearInputs]);
+
+  const hasSensitiveContent = Boolean(rawInput || result);
+  useEffect(() => {
+    if (!hasSensitiveContent) {
+      idleDeadlineRef.current = null;
+      return;
+    }
+    idleDeadlineRef.current = Date.now() + SECURE_INPUT_IDLE_CLEAR_MS;
+    const checkIdle = () => {
+      if (idleDeadlineRef.current !== null && Date.now() >= idleDeadlineRef.current) {
+        clearInputs();
+      }
+    };
+    const onResume = () => {
+      if (document.visibilityState === "visible") {
+        checkIdle();
+      }
+    };
+    const timer = window.setInterval(checkIdle, 1000);
+    window.addEventListener("focus", onResume);
+    document.addEventListener("visibilitychange", onResume);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener("focus", onResume);
+      document.removeEventListener("visibilitychange", onResume);
+    };
+  }, [hasSensitiveContent, rawInput, result, clearInputs]);
 
   const runMask = async (copyToClipboard: boolean) => {
     if (!rawInput.trim() || busy) return;
@@ -50,20 +103,30 @@ export default function SecureInput({ t, onStatusMessage, onVaultUpdated }: Prop
         rawText: rawInput,
         copyToClipboard,
       });
-      if (clearEpochRef.current !== epoch || document.visibilityState === "hidden") {
+      if (
+        !mountedRef.current ||
+        clearEpochRef.current !== epoch ||
+        document.visibilityState === "hidden"
+      ) {
         return;
       }
       setResult(res);
+      if (copyToClipboard) {
+        setRawInput("");
+      }
       onVaultUpdated();
       if (copyToClipboard) {
         onStatusMessage(`${t.secureMaskedCount}: ${res.masked_count}`);
       }
     } catch (e) {
-      if (clearEpochRef.current === epoch) {
+      if (mountedRef.current && clearEpochRef.current === epoch) {
+        setResult(null);
         onStatusMessage(String(e), true);
       }
     } finally {
-      setBusy(false);
+      if (mountedRef.current) {
+        setBusy(false);
+      }
     }
   };
 
@@ -77,8 +140,13 @@ export default function SecureInput({ t, onStatusMessage, onVaultUpdated }: Prop
       <textarea
         className="text-box"
         rows={7}
+        disabled={busy}
         value={rawInput}
-        onChange={(e) => setRawInput(e.target.value)}
+        onChange={(e) => {
+          clearEpochRef.current += 1;
+          setRawInput(e.target.value);
+          setResult(null);
+        }}
         placeholder={t.securePlaceholder}
         spellCheck={false}
         autoComplete="off"

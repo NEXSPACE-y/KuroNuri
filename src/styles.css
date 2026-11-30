@@ -237,6 +237,11 @@ input[type="number"],
   max-width: 100%;
   height: auto;
   cursor: crosshair;
+  user-select: none;
+}
+
+.redactor-canvas:focus {
+  outline: none;
 }
 
 .hint-line {
@@ -429,4 +434,17 @@ input[type="number"],
 .modal-box h3 {
   margin: 0;
   color: #fbbf24;
+}
+
+@media print {
+  body,
+  .app-shell,
+  .panel,
+  .fortified-viewer,
+  .viewer-pre,
+  .text-box,
+  .redactor-canvas {
+    display: none !important;
+    visibility: hidden !important;
+  }
 }

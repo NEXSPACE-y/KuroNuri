@@ -463,8 +463,20 @@ impl UnmaskVault {
     }
 
     pub fn stats(&self) -> VaultStats {
-        let elapsed = self.last_activity.elapsed();
-        let remaining = self.ttl.saturating_sub(elapsed).as_secs();
+        self.stats_at(Instant::now())
+    }
+
+    /// 検証用・時刻注入対応の Vault 統計取得（1秒未満の残存時間は切り上げて 1 秒と扱う）
+    pub fn stats_at(&self, now: Instant) -> VaultStats {
+        let elapsed = now.saturating_duration_since(self.last_activity);
+        let rem_dur = self.ttl.saturating_sub(elapsed);
+        let remaining = if rem_dur.is_zero() {
+            0
+        } else {
+            rem_dur
+                .as_secs()
+                .saturating_add(u64::from(rem_dur.subsec_nanos() > 0))
+        };
         let virtual_locked_count = self
             .token_to_slot
             .values()
@@ -643,5 +655,37 @@ mod tests {
             .unmask_text_at(&tok, t2)
             .expect_err("failed store must not extend Vault TTL");
         assert!(err.contains("TTL"), "err={err}");
+    }
+
+    #[test]
+    fn r18_43_remaining_ttl_secs_rounds_up_subsecond_remainder() {
+        let mut vault = UnmaskVault::new(1);
+        let t0 = Instant::now();
+        vault
+            .store_or_get_token_at("short-lived-secret", t0)
+            .expect("store secret");
+
+        assert_eq!(
+            vault.stats_at(t0 + Duration::from_millis(5)).remaining_ttl_secs,
+            1
+        );
+        assert_eq!(
+            vault
+                .stats_at(t0 + Duration::from_millis(999))
+                .remaining_ttl_secs,
+            1
+        );
+        assert_eq!(
+            vault
+                .stats_at(t0 + Duration::from_millis(1000))
+                .remaining_ttl_secs,
+            0
+        );
+        assert_eq!(
+            vault
+                .stats_at(t0 + Duration::from_millis(1001))
+                .remaining_ttl_secs,
+            0
+        );
     }
 }

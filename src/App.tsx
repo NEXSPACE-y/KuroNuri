@@ -40,6 +40,7 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<RouteTab>("editor");
   const [banner, setBanner] = useState<{ text: string; isError: boolean } | null>(null);
   const [showSnippingModal, setShowSnippingModal] = useState(false);
+  const [quickBusy, setQuickBusy] = useState(false);
 
   const t = getMessages(config.language);
 
@@ -97,6 +98,7 @@ export default function App() {
     );
     const u5 = listen<AppConfig>("kuronuri://config-updated", (e) => {
       setConfig(e.payload);
+      void refreshStartupWarnings();
     });
 
     const interval = window.setInterval(() => {
@@ -114,6 +116,31 @@ export default function App() {
   }, [refreshVaultStats, refreshStartupWarnings, showStatus]);
 
   useEffect(() => {
+    const onKeyDownCapture = (e: KeyboardEvent) => {
+      const mod = e.ctrlKey || e.metaKey;
+      const key = e.key.toLowerCase();
+      if (
+        (mod && !e.altKey && (key === "p" || key === "s" || key === "f")) ||
+        (mod && e.shiftKey && (key === "i" || key === "j")) ||
+        e.key === "F3" ||
+        e.key === "F12"
+      ) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+    };
+    const onBeforePrint = (e: Event) => {
+      e.preventDefault();
+    };
+    window.addEventListener("keydown", onKeyDownCapture, true);
+    window.addEventListener("beforeprint", onBeforePrint);
+    return () => {
+      window.removeEventListener("keydown", onKeyDownCapture, true);
+      window.removeEventListener("beforeprint", onBeforePrint);
+    };
+  }, []);
+
+  useEffect(() => {
     if (activeTab === "settings") {
       void invoke<AppConfig>("get_config").then(setConfig).catch(() => {});
       void invoke<HardeningReport>("get_hardening_report").then(setHardening).catch(() => {});
@@ -122,34 +149,59 @@ export default function App() {
   }, [activeTab, refreshStartupWarnings]);
 
   const handleQuickToggleLang = async () => {
+    if (quickBusy) return;
     const nextLang = config.language === "jp" ? "en" : "jp";
+    setQuickBusy(true);
     try {
       const saved = await invoke<AppConfig>("update_config", {
         newConfig: { ...config, language: nextLang },
       });
       setConfig(saved);
+      void refreshStartupWarnings();
     } catch (e) {
       showStatus(String(e), true);
+    } finally {
+      setQuickBusy(false);
     }
   };
 
   const handleQuickMaskClipboard = async () => {
+    if (quickBusy) return;
+    setQuickBusy(true);
     try {
       const res = await invoke<TextMaskResponse>("mask_clipboard_text_now");
       await refreshVaultStats();
       showStatus(`${t.secureMaskedCount}: ${res.masked_count}`);
     } catch (e) {
       showStatus(String(e), true);
+    } finally {
+      setQuickBusy(false);
+    }
+  };
+
+  const handleQuickNativeCapture = async () => {
+    if (quickBusy) return;
+    setQuickBusy(true);
+    try {
+      await invoke("start_native_capture");
+    } catch (e) {
+      showStatus(String(e), true);
+    } finally {
+      setQuickBusy(false);
     }
   };
 
   const handleClearVault = async () => {
+    if (quickBusy) return;
+    setQuickBusy(true);
     try {
       await invoke("clear_vault_now");
       setVaultClearSeq((s) => s + 1);
       await refreshVaultStats();
     } catch (e) {
       showStatus(String(e), true);
+    } finally {
+      setQuickBusy(false);
     }
   };
 
@@ -158,6 +210,7 @@ export default function App() {
       await invoke("acknowledge_snipping_warning");
       setConfig((prev) => ({ ...prev, snipping_autosave_warned: true }));
       setShowSnippingModal(false);
+      void refreshStartupWarnings();
     } catch (e) {
       showStatus(String(e), true);
     }
@@ -174,19 +227,32 @@ export default function App() {
           <span className="vault-pill">
             {t.vaultEntriesLabel}: {vaultStats?.entry_count ?? 0}
           </span>
-          <button className="btn btn-danger btn-sm" onClick={() => void handleClearVault()}>
+          <button
+            className="btn btn-danger btn-sm"
+            disabled={quickBusy}
+            onClick={() => void handleClearVault()}
+          >
             {t.clearVaultBtn}
           </button>
-          <button className="btn btn-secondary btn-sm" onClick={() => void handleQuickMaskClipboard()}>
+          <button
+            className="btn btn-secondary btn-sm"
+            disabled={quickBusy}
+            onClick={() => void handleQuickMaskClipboard()}
+          >
             {t.quickMaskClipBtn}
           </button>
           <button
             className="btn btn-primary btn-sm"
-            onClick={() => void invoke("start_native_capture").catch((e) => showStatus(String(e), true))}
+            disabled={quickBusy}
+            onClick={() => void handleQuickNativeCapture()}
           >
             {t.quickCaptureBtn}
           </button>
-          <button className="btn btn-secondary btn-sm" onClick={() => void handleQuickToggleLang()}>
+          <button
+            className="btn btn-secondary btn-sm"
+            disabled={quickBusy}
+            onClick={() => void handleQuickToggleLang()}
+          >
             {t.langToggle}
           </button>
         </div>
@@ -246,6 +312,7 @@ export default function App() {
         {activeTab === "secure_input" && (
           <SecureInput
             t={t}
+            vaultClearSeq={vaultClearSeq}
             onStatusMessage={showStatus}
             onVaultUpdated={() => void refreshVaultStats()}
           />
