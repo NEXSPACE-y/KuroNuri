@@ -47,6 +47,19 @@ fn push_str_zeroizing(buf: &mut Zeroizing<String>, s: &str) {
     }
 }
 
+fn push_u32_zeroizing(buf: &mut Zeroizing<Vec<u32>>, val: u32) {
+    if buf.len() == buf.capacity() {
+        let new_cap = (buf.capacity().saturating_mul(2)).max(buf.len() + 1).max(64);
+        let mut next = Zeroizing::new(Vec::with_capacity(new_cap));
+        next.extend_from_slice(buf);
+        next.push(val);
+        // 旧 Vec<u32> は Zeroizing の Drop により解放前にゼロ化される
+        *buf = next;
+    } else {
+        buf.push(val);
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MaskError {
     AiFailClosed(DetectorError),
@@ -99,7 +112,7 @@ impl NormalizedMapping {
             if is_invisible_or_zero_width(ch) {
                 continue;
             }
-            codes.push(ch as u32);
+            push_u32_zeroizing(&mut codes, ch as u32);
             ranges.push((orig_start, orig_start + ch.len_utf8()));
         }
 
@@ -107,6 +120,7 @@ impl NormalizedMapping {
             Zeroizing::new(Vec::with_capacity(codes.len()));
         let mut expanded_ranges: Vec<(usize, usize)> = Vec::with_capacity(codes.len());
         let mut cluster = Zeroizing::new(String::with_capacity(16));
+        let mut expanded_utf8_bytes = 0usize;
 
         let mut i = 0usize;
         while i < codes.len() {
@@ -136,7 +150,14 @@ impl NormalizedMapping {
                 } else {
                     norm_ch
                 };
-                expanded_chars.push(norm_mapped as u32);
+                expanded_utf8_bytes = expanded_utf8_bytes.saturating_add(norm_mapped.len_utf8());
+                if expanded_utf8_bytes > max_bytes {
+                    return Err(DetectorError::InputTooLarge {
+                        bytes: expanded_utf8_bytes,
+                        limit: max_bytes,
+                    });
+                }
+                push_u32_zeroizing(&mut expanded_chars, norm_mapped as u32);
                 expanded_ranges.push((cluster_orig_start, cluster_orig_end));
             }
         }
@@ -264,6 +285,21 @@ fn is_ascii_alnum_boundary(text: &str, start: usize, end: usize) -> bool {
     !has_prev_ascii_alnum(text, start) && !has_next_ascii_alnum(text, end)
 }
 
+fn check_regex_timeout(
+    start_time: std::time::Instant,
+    timeout: std::time::Duration,
+) -> Result<(), DetectorError> {
+    let elapsed = start_time.elapsed();
+    if timeout.is_zero() || elapsed > timeout {
+        Err(DetectorError::TimeoutFailClosed {
+            elapsed_ms: elapsed.as_millis(),
+            limit_ms: timeout.as_millis() as u64,
+        })
+    } else {
+        Ok(())
+    }
+}
+
 fn collect_find_at_matches<F>(
     text: &str,
     regex: &Regex,
@@ -272,11 +308,19 @@ fn collect_find_at_matches<F>(
     max_valid_match_bytes: Option<usize>,
     predicate: F,
     spans: &mut Vec<DetectedSpan>,
-) where
+    start_time: std::time::Instant,
+    timeout: std::time::Duration,
+) -> Result<(), DetectorError>
+where
     F: Fn(&str, usize, usize) -> bool,
 {
     let mut pos = 0usize;
+    let mut steps = 0usize;
     while pos < text.len() {
+        steps += 1;
+        if steps & 255 == 0 {
+            check_regex_timeout(start_time, timeout)?;
+        }
         let Some(m) = regex.find_at(text, pos) else {
             break;
         };
@@ -309,6 +353,52 @@ fn collect_find_at_matches<F>(
             pos = next_pos;
         }
     }
+    Ok(())
+}
+
+fn is_uniform_or_plain_card(s: &str) -> bool {
+    let mut sep_dash = false;
+    let mut sep_space = false;
+    let mut groups: Vec<usize> = Vec::new();
+    let mut cur_digits = 0usize;
+    for b in s.bytes() {
+        if b.is_ascii_digit() {
+            cur_digits += 1;
+        } else if b == b'-' {
+            if cur_digits == 0 {
+                return false;
+            }
+            groups.push(cur_digits);
+            cur_digits = 0;
+            sep_dash = true;
+        } else if b == b' ' {
+            if cur_digits == 0 {
+                return false;
+            }
+            groups.push(cur_digits);
+            cur_digits = 0;
+            sep_space = true;
+        } else {
+            return false;
+        }
+    }
+    if cur_digits > 0 {
+        groups.push(cur_digits);
+    }
+    if sep_dash && sep_space {
+        return false;
+    }
+    let total_digits: usize = groups.iter().sum();
+    if groups.len() == 1 {
+        return (15..=16).contains(&total_digits);
+    }
+    if groups.len() == 4 && groups.iter().all(|&g| g == 4) {
+        return true;
+    }
+    if groups.as_slice() == [4, 6, 5] {
+        return true;
+    }
+    false
 }
 
 fn has_later_luhn_card(
@@ -317,6 +407,10 @@ fn has_later_luhn_card(
     m_start: usize,
     cand_end: usize,
 ) -> bool {
+    let cand_str = &text[m_start..cand_end];
+    let cand_digits = cand_str.bytes().filter(|b| b.is_ascii_digit()).count();
+    let cand_is_canonical = is_uniform_or_plain_card(cand_str);
+
     let search_limit = cand_end.min(text.len());
     for (rel, ch) in text[m_start..search_limit].char_indices() {
         let d_start = m_start + rel;
@@ -346,6 +440,12 @@ fn has_later_luhn_card(
                     && is_ascii_alnum_boundary(text, d_start, later_end)
                     && luhn_valid(&text[d_start..later_end])
                 {
+                    let later_str = &text[d_start..later_end];
+                    let later_digits = later_str.bytes().filter(|b| b.is_ascii_digit()).count();
+                    let later_is_canonical = is_uniform_or_plain_card(later_str);
+                    if cand_is_canonical && (!later_is_canonical || later_digits <= cand_digits) {
+                        continue;
+                    }
                     return true;
                 }
             }
@@ -513,7 +613,23 @@ fn valid_basic_auth_b64(token: &str) -> bool {
     !user.is_empty() || !pass.is_empty()
 }
 
-fn valid_phone(candidate: &str) -> bool {
+fn valid_phone(candidate: &str, full_text: &str, end: usize) -> bool {
+    // 電話番号マッチ直後が `-\d` で分断されている場合は別番号やID誤結合の途中一致として棄却
+    let followed_by_dash_digit = full_text[end..]
+        .strip_prefix('-')
+        .and_then(|r| r.as_bytes().first())
+        .is_some_and(|b| b.is_ascii_digit());
+    if followed_by_dash_digit {
+        return false;
+    }
+    // 括弧・国際番号なしの国内形式ではハイフンと空白/タブの混在（例: "001 090-1234"）を拒否
+    if !candidate.starts_with('+') && !candidate.contains('(') {
+        let has_dash = candidate.contains('-');
+        let has_space_or_tab = candidate.contains(' ') || candidate.contains('\t');
+        if has_dash && has_space_or_tab {
+            return false;
+        }
+    }
     let digits = candidate.bytes().filter(|b| b.is_ascii_digit()).count();
     if candidate.starts_with('+') {
         (10..=15).contains(&digits)
@@ -574,12 +690,22 @@ fn valid_ipv6(candidate: &str) -> bool {
         .all(|g| !g.is_empty() && g.len() <= 4 && g.chars().all(|c| c.is_ascii_hexdigit()))
 }
 
-/// 1. 正規表現層（NFKC正規化済みテキストに対して実行・日本語密着境界対応）
-pub fn detect_regex_spans(normalized_text: &str) -> Vec<DetectedSpan> {
+/// 1. 正規表現層（NFKC正規化済みテキストに対して実行・日本語密着境界・期限監視対応）
+pub fn detect_regex_spans_checked(
+    normalized_text: &str,
+    timeout_ms: u64,
+) -> Result<Vec<DetectedSpan>, DetectorError> {
+    let start_time = std::time::Instant::now();
+    let timeout = std::time::Duration::from_millis(timeout_ms);
+    check_regex_timeout(start_time, timeout)?;
+
     let bank = regex_bank();
     let mut spans = Vec::new();
 
-    for m in bank.pem_key.find_iter(normalized_text) {
+    for (idx, m) in bank.pem_key.find_iter(normalized_text).enumerate() {
+        if idx & 255 == 0 {
+            check_regex_timeout(start_time, timeout)?;
+        }
         spans.push(DetectedSpan {
             start: m.start(),
             end: m.end(),
@@ -591,21 +717,30 @@ pub fn detect_regex_spans(normalized_text: &str) -> Vec<DetectedSpan> {
         &bank.jwt,
         "regex_jwt",
         false,
-        None,
+        Some(4096),
         |_, _, _| true,
         &mut spans,
-    );
+        start_time,
+        timeout,
+    )?;
     collect_find_at_matches(
         normalized_text,
         &bank.api_secret,
         "regex_api_secret",
         false,
-        None,
+        Some(512),
         |_, _, _| true,
         &mut spans,
-    );
+        start_time,
+        timeout,
+    )?;
     let mut basic_pos = 0usize;
+    let mut basic_steps = 0usize;
     while basic_pos < normalized_text.len() {
+        basic_steps += 1;
+        if basic_steps & 255 == 0 {
+            check_regex_timeout(start_time, timeout)?;
+        }
         let Some(caps) = bank.basic_auth.captures_at(normalized_text, basic_pos) else {
             break;
         };
@@ -631,7 +766,10 @@ pub fn detect_regex_spans(normalized_text: &str) -> Vec<DetectedSpan> {
             .map_or(1, char::len_utf8);
         basic_pos = full.start() + step;
     }
-    for m in bank.email.find_iter(normalized_text) {
+    for (idx, m) in bank.email.find_iter(normalized_text).enumerate() {
+        if idx & 255 == 0 {
+            check_regex_timeout(start_time, timeout)?;
+        }
         spans.push(DetectedSpan {
             start: m.start(),
             end: m.end(),
@@ -652,7 +790,9 @@ pub fn detect_regex_spans(normalized_text: &str) -> Vec<DetectedSpan> {
             !followed_by_hex_group && valid_ipv6(cand)
         },
         &mut spans,
-    );
+        start_time,
+        timeout,
+    )?;
     collect_find_at_matches(
         normalized_text,
         &bank.ipv4,
@@ -661,18 +801,27 @@ pub fn detect_regex_spans(normalized_text: &str) -> Vec<DetectedSpan> {
         None,
         |cand, _, _| valid_ipv4(cand),
         &mut spans,
-    );
+        start_time,
+        timeout,
+    )?;
     collect_find_at_matches(
         normalized_text,
         &bank.phone,
         "regex_phone",
         true,
-        None,
-        |cand, _, _| valid_phone(cand),
+        Some(32),
+        |cand, _, end| valid_phone(cand, normalized_text, end),
         &mut spans,
-    );
+        start_time,
+        timeout,
+    )?;
     let mut card_pos = 0usize;
+    let mut card_steps = 0usize;
     while card_pos < normalized_text.len() {
+        card_steps += 1;
+        if card_steps & 255 == 0 {
+            check_regex_timeout(start_time, timeout)?;
+        }
         let Some(m) = bank.card_candidate.find_at(normalized_text, card_pos) else {
             break;
         };
@@ -725,7 +874,12 @@ pub fn detect_regex_spans(normalized_text: &str) -> Vec<DetectedSpan> {
         }
     }
     let mut my_pos = 0usize;
+    let mut my_steps = 0usize;
     while my_pos < normalized_text.len() {
+        my_steps += 1;
+        if my_steps & 255 == 0 {
+            check_regex_timeout(start_time, timeout)?;
+        }
         let Some(m) = bank.mynumber_candidate.find_at(normalized_text, my_pos) else {
             break;
         };
@@ -754,7 +908,13 @@ pub fn detect_regex_spans(normalized_text: &str) -> Vec<DetectedSpan> {
         }
     }
 
-    spans
+    Ok(spans)
+}
+
+/// 1. 正規表現層（テスト・既定タイムアウト向け互換ラッパー）
+#[cfg(test)]
+pub fn detect_regex_spans(normalized_text: &str) -> Vec<DetectedSpan> {
+    detect_regex_spans_checked(normalized_text, 5_000).unwrap_or_default()
 }
 
 /// 3層 OR 統合マスキングを実行（判定AIは加点専用、フェイルクローズ時はエラー返却）
@@ -786,7 +946,8 @@ pub fn mask_text_with_detector<D: AdditiveSpanDetector>(
     let norm = mapping.normalized.as_str();
 
     // 3層を独立実行し、和集合（OR）で統合する（AIに解除権限は存在しない）
-    let regex_spans = detect_regex_spans(norm);
+    let regex_spans = detect_regex_spans_checked(norm, detector_cfg.timeout_ms)
+        .map_err(MaskError::AiFailClosed)?;
     let dict_spans = dict
         .find_matches_checked(norm, std::time::Duration::from_millis(detector_cfg.timeout_ms))
         .map_err(MaskError::AiFailClosed)?;
@@ -1262,5 +1423,73 @@ mod tests {
         let multiline_safe = "0012\n345\n678";
         let res_ml = mask_text(multiline_safe, &dict, &cfg, &mut vault).expect("multiline safe");
         assert_eq!(res_ml.masked_count, 0, "Multiline false positive: {}", res_ml.masked_text);
+    }
+
+    #[test]
+    fn r29_aud2_text_masker_fixes_jwt_luhn_nfkc_and_phone() {
+        let dict = EncryptedDictionary::new();
+        let mut vault = UnmaskVault::new(600);
+        let cfg = DetectorConfig::default();
+
+        // [A-C1]: JWT / API シークレットの連結攻撃で線形時間完了 & timeout_ms=0 フェイルクローズ
+        let mut huge_jwt = String::from("x");
+        huge_jwt.push_str(&"eyJ123456.abcdef.".repeat(4_000));
+        huge_jwt.push_str("123456");
+        let t0 = std::time::Instant::now();
+        let _ = detect_regex_spans_checked(&huge_jwt, 5_000).expect("linear jwt scan");
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(1),
+            "JWT O(N^2) regression: {:?}",
+            t0.elapsed()
+        );
+        let zero_cfg = DetectorConfig {
+            timeout_ms: 0,
+            ..DetectorConfig::default()
+        };
+        assert!(matches!(
+            mask_text("4111-1111-1111-1111", &dict, &zero_cfg, &mut vault),
+            Err(MaskError::AiFailClosed(DetectorError::TimeoutFailClosed { .. }))
+        ));
+
+        // [A-H2]: 有効カード + 有効期限 / CVV で先頭 BIN ("4111") が漏れないこと
+        for input in [
+            "4111-1111-1111-1111 0929",
+            "4111-1111-1111-1111-09-29",
+            "4111-1111-1111-1111 150",
+        ] {
+            let res = mask_text(input, &dict, &cfg, &mut vault).expect("card with exp/cvv");
+            assert!(
+                !res.masked_text.contains("4111"),
+                "Card BIN leaked ({input}): {}",
+                res.masked_text
+            );
+            assert!(
+                !res.masked_text.contains("1111"),
+                "Card body leaked ({input}): {}",
+                res.masked_text
+            );
+        }
+
+        // [A-H3]: 巨大な NFKC 膨張が事前出力上限前に展開中で即遮断されること
+        let massive_nfkc = "\u{FDFA}".repeat(20_000);
+        let small_cfg = DetectorConfig {
+            timeout_ms: 500,
+            caution_threshold: 0.65,
+            max_input_bytes: 100_000,
+        };
+        assert!(matches!(
+            mask_text(&massive_nfkc, &dict, &small_cfg, &mut vault),
+            Err(MaskError::AiFailClosed(DetectorError::InputTooLarge { .. }))
+        ));
+
+        // [A-H4]: 0 始まり ID 直後の電話番号で末尾 "-5678" が漏れないこと
+        for input in ["001 090-1234-5678", "0001\t090-1234-5678"] {
+            let res = mask_text(input, &dict, &cfg, &mut vault).expect("id + phone");
+            assert!(
+                !res.masked_text.contains("5678") && !res.masked_text.contains("1234"),
+                "Phone suffix leaked ({input}): {}",
+                res.masked_text
+            );
+        }
     }
 }

@@ -191,4 +191,14 @@ npx.cmd tauri build --no-bundle
 | **Phase R25** | `feature/r25-audit-vault-dict-config-t08` | `f32dbb4` | `unmask_vault.rs`, `encrypted_dict.rs`, `config.rs`, `tauri.conf.json`, `security_audit.rs`（19 件） |
 | **Phase R26** | `feature/r26-audit-os-clipboard-ipc` | `d809952` | `Cargo.toml`, `hardening.rs`, `clipboard.rs`, `capture.rs`, `hotkey.rs`, `lib.rs`, `main.rs`（20 件） |
 | **Phase R27** | `feature/r27-audit-frontend-ui` | `f0eb77c` | `App.tsx`, `ImageEditor.tsx`, `SettingsPanel.tsx`, `UnmaskViewer.tsx`, `SecureInput.tsx`, `messages.ts`, `styles.css`（18 件） |
-| **Phase R28** | `feature/r28-audit-90-release-evidence` | 本コミット | 全体静的・単体・統合テスト再検証、単一リリースバイナリ生成、`--self-check-hardening` 実測、証跡記録 |
+| **Phase R28** | `feature/r28-audit-90-release-evidence` | `15a41ce` | 全体静的・単体・統合テスト再検証、単一リリースバイナリ生成、`--self-check-hardening` 実測、証跡記録 |
+
+---
+
+## 第2次全コード不具合監査 65 件是正サマリ（Phase R29〜R33）
+
+第 2 次敵対的監査で検出した 65 件の是正を順次実施しています。
+
+| Phase | ブランチ | 統合コミット | 対象ファイル・是正件数 |
+| :--- | :--- | :--- | :--- |
+| **Phase R29** | `feature/r29-audit2-core-detection-ocr-image` | 本コミット | `text_masker.rs`, `detector_ai.rs`, `ocr_detector.rs`, `image_redactor.rs`（14 件 / Rust 自動テスト 101 + 5 件 PASS） |
