@@ -106,9 +106,17 @@ export default function UnmaskViewer({
 
   useEffect(() => {
     if (!vaultStats) return;
-    const wipedIncreased =
-      lastWipedGenRef.current !== null &&
-      vaultStats.wiped_generation > lastWipedGenRef.current;
+    if (lastWipedGenRef.current === null) {
+      lastWipedGenRef.current = vaultStats.wiped_generation;
+      if (
+        hasUnmaskedRef.current &&
+        (vaultStats.entry_count === 0 || vaultStats.remaining_ttl_secs === 0)
+      ) {
+        clearViewer(false);
+      }
+      return;
+    }
+    const wipedIncreased = vaultStats.wiped_generation > lastWipedGenRef.current;
     lastWipedGenRef.current = vaultStats.wiped_generation;
 
     if (
@@ -157,12 +165,22 @@ export default function UnmaskViewer({
 
   const extractButtonRect = (e: MouseEvent<HTMLButtonElement>) => {
     const r = e.currentTarget.getBoundingClientRect();
-    const vw = Math.max(1, window.innerWidth);
-    const vh = Math.max(1, window.innerHeight);
-    const left = Math.max(0, Math.min(vw - 1, r.left));
-    const top = Math.max(0, Math.min(vh - 1, r.top));
-    const right = Math.max(left + 1, Math.min(vw, r.right));
-    const bottom = Math.max(top + 1, Math.min(vh, r.bottom));
+    if (
+      !Number.isFinite(r.left) ||
+      !Number.isFinite(r.top) ||
+      !Number.isFinite(r.width) ||
+      !Number.isFinite(r.height) ||
+      r.width < 4 ||
+      r.height < 4
+    ) {
+      return null;
+    }
+    const vw = Math.max(4, window.innerWidth);
+    const vh = Math.max(4, window.innerHeight);
+    const left = Math.max(0, Math.min(vw - 4, r.left));
+    const top = Math.max(0, Math.min(vh - 4, r.top));
+    const right = Math.max(left + 4, Math.min(vw, r.right));
+    const bottom = Math.max(top + 4, Math.min(vh, r.bottom));
     return {
       left,
       top,
@@ -175,6 +193,7 @@ export default function UnmaskViewer({
   const handleReveal = async (e: MouseEvent<HTMLButtonElement>) => {
     if (!maskedInput.trim() || !oneTimeConfirmed || busy) return;
     const buttonRect = extractButtonRect(e);
+    if (!buttonRect) return;
     const epoch = clearEpochRef.current;
     setBusy(true);
     try {
@@ -183,19 +202,22 @@ export default function UnmaskViewer({
         oneTimeConfirmed,
         buttonRect,
       });
+      onVaultUpdated();
       if (
         !mountedRef.current ||
         clearEpochRef.current !== epoch ||
         document.visibilityState === "hidden" ||
         !document.hasFocus()
       ) {
+        if (mountedRef.current) {
+          setOneTimeConfirmed(false);
+        }
         return;
       }
       viewerDeadlineRef.current = Date.now() + VIEWER_AUTO_CLEAR_SECS * 1000;
       setUnmaskedText(restored);
       setViewerCountdown(VIEWER_AUTO_CLEAR_SECS);
       setOneTimeConfirmed(false);
-      onVaultUpdated();
     } catch (err) {
       if (mountedRef.current) {
         clearViewer(false);
@@ -211,6 +233,7 @@ export default function UnmaskViewer({
   const handleCopy = async (e: MouseEvent<HTMLButtonElement>) => {
     if (!maskedInput.trim() || !oneTimeConfirmed || busy) return;
     const buttonRect = extractButtonRect(e);
+    if (!buttonRect) return;
     const epoch = clearEpochRef.current;
     setBusy(true);
     try {
@@ -278,14 +301,14 @@ export default function UnmaskViewer({
       <div className="action-row">
         <button
           className="btn btn-primary"
-          disabled={busy || !oneTimeConfirmed}
+          disabled={busy || !oneTimeConfirmed || !maskedInput.trim()}
           onClick={(e) => void handleReveal(e)}
         >
           {t.unmaskRevealBtn}
         </button>
         <button
           className="btn btn-warning"
-          disabled={busy || !oneTimeConfirmed}
+          disabled={busy || !oneTimeConfirmed || !maskedInput.trim()}
           onClick={(e) => void handleCopy(e)}
         >
           {t.unmaskCopyBtn}

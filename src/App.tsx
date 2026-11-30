@@ -34,6 +34,7 @@ const DEFAULT_CONFIG: AppConfig = {
 export default function App() {
   const [config, setConfig] = useState<AppConfig>(DEFAULT_CONFIG);
   const [configLoaded, setConfigLoaded] = useState(false);
+  const [configLoadError, setConfigLoadError] = useState<string | null>(null);
   const [hardening, setHardening] = useState<HardeningReport | null>(null);
   const [vaultStats, setVaultStats] = useState<VaultStatsInfo | null>(null);
   const [vaultClearSeq, setVaultClearSeq] = useState(0);
@@ -47,6 +48,8 @@ export default function App() {
 
   const configReqSeqRef = useRef(0);
   const vaultStatsSeqRef = useRef(0);
+  const modalBoxRef = useRef<HTMLDivElement | null>(null);
+  const modalAckBtnRef = useRef<HTMLButtonElement | null>(null);
   const t = getMessages(config.language);
 
   useEffect(() => {
@@ -57,6 +60,13 @@ export default function App() {
     setBanner({ text, isError });
   }, []);
 
+  const handleConfigUpdated = useCallback((cfg: AppConfig) => {
+    configReqSeqRef.current += 1;
+    setConfig(cfg);
+    setConfigLoaded(true);
+    setConfigLoadError(null);
+  }, []);
+
   const fetchLatestConfig = useCallback(async () => {
     const seq = ++configReqSeqRef.current;
     try {
@@ -64,9 +74,12 @@ export default function App() {
       if (seq === configReqSeqRef.current) {
         setConfig(cfg);
         setConfigLoaded(true);
+        setConfigLoadError(null);
       }
-    } catch {
-      // 初期化中・取得失敗時は次回更新で同期
+    } catch (e) {
+      if (seq === configReqSeqRef.current) {
+        setConfigLoadError(String(e));
+      }
     }
   }, []);
 
@@ -123,9 +136,7 @@ export default function App() {
       }
     );
     const u5 = listen<AppConfig>("kuronuri://config-updated", (e) => {
-      configReqSeqRef.current += 1;
-      setConfig(e.payload);
-      setConfigLoaded(true);
+      handleConfigUpdated(e.payload);
       void refreshStartupWarnings();
     });
 
@@ -141,7 +152,7 @@ export default function App() {
       void u5.then((f) => f());
       window.clearInterval(interval);
     };
-  }, [fetchLatestConfig, refreshVaultStats, refreshStartupWarnings, showStatus]);
+  }, [fetchLatestConfig, handleConfigUpdated, refreshVaultStats, refreshStartupWarnings, showStatus]);
 
   useEffect(() => {
     const onKeyDownCapture = (e: KeyboardEvent) => {
@@ -178,11 +189,37 @@ export default function App() {
 
   useEffect(() => {
     if (!showSnippingModal) return;
+    modalAckBtnRef.current?.focus();
     const onModalKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape" && !snippingModalBusy) {
         e.preventDefault();
         setSnippingModalError(null);
         setShowSnippingModal(false);
+        return;
+      }
+      if (e.key === "Tab" && modalBoxRef.current) {
+        const focusables = Array.from(
+          modalBoxRef.current.querySelectorAll<HTMLElement>(
+            "button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex='-1'])"
+          )
+        );
+        if (focusables.length === 0) {
+          e.preventDefault();
+          return;
+        }
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        const active = document.activeElement as HTMLElement | null;
+        if (!active || !modalBoxRef.current.contains(active)) {
+          e.preventDefault();
+          (e.shiftKey ? last : first).focus();
+        } else if (e.shiftKey && active === first) {
+          e.preventDefault();
+          last.focus();
+        } else if (!e.shiftKey && active === last) {
+          e.preventDefault();
+          first.focus();
+        }
       }
     };
     window.addEventListener("keydown", onModalKeyDown);
@@ -197,9 +234,7 @@ export default function App() {
       const saved = await invoke<AppConfig>("update_config", {
         newConfig: { ...config, language: nextLang },
       });
-      configReqSeqRef.current += 1;
-      setConfig(saved);
-      setConfigLoaded(true);
+      handleConfigUpdated(saved);
       void refreshStartupWarnings();
     } catch (e) {
       showStatus(String(e), true);
@@ -239,7 +274,6 @@ export default function App() {
     setQuickBusy(true);
     try {
       await invoke("clear_vault_now");
-      setVaultClearSeq((s) => s + 1);
       await refreshVaultStats();
     } catch (e) {
       showStatus(String(e), true);
@@ -309,26 +343,34 @@ export default function App() {
         </div>
       </header>
 
-      <nav className="tab-nav">
+      <nav className="tab-nav" role="tablist">
         <button
+          role="tab"
+          aria-selected={activeTab === "editor"}
           className={`tab-btn ${activeTab === "editor" ? "active" : ""}`}
           onClick={() => setActiveTab("editor")}
         >
           {t.navEditor}
         </button>
         <button
+          role="tab"
+          aria-selected={activeTab === "secure_input"}
           className={`tab-btn ${activeTab === "secure_input" ? "active" : ""}`}
           onClick={() => setActiveTab("secure_input")}
         >
           {t.navSecureInput}
         </button>
         <button
+          role="tab"
+          aria-selected={activeTab === "unmask"}
           className={`tab-btn ${activeTab === "unmask" ? "active" : ""}`}
           onClick={() => setActiveTab("unmask")}
         >
           {t.navUnmask}
         </button>
         <button
+          role="tab"
+          aria-selected={activeTab === "settings"}
           className={`tab-btn ${activeTab === "settings" ? "active" : ""}`}
           onClick={() => setActiveTab("settings")}
         >
@@ -337,9 +379,16 @@ export default function App() {
       </nav>
 
       {banner && (
-        <div className={`status-banner ${banner.isError ? "error" : "ok"}`}>
+        <div
+          className={`status-banner ${banner.isError ? "error" : "ok"}`}
+          role={banner.isError ? "alert" : "status"}
+        >
           <span>{banner.text}</span>
-          <button className="btn-close" onClick={() => setBanner(null)}>
+          <button
+            className="btn-close"
+            aria-label={t.closeBannerLabel}
+            onClick={() => setBanner(null)}
+          >
             ×
           </button>
         </div>
@@ -358,7 +407,13 @@ export default function App() {
 
       <main className="main-content">
         {activeTab === "editor" && (
-          <ImageEditor t={t} config={config} onStatusMessage={showStatus} />
+          <ImageEditor
+            t={t}
+            config={config}
+            captureBusy={quickBusy}
+            onStartCapture={() => void handleQuickNativeCapture()}
+            onStatusMessage={showStatus}
+          />
         )}
         {activeTab === "secure_input" && (
           <SecureInput
@@ -381,8 +436,12 @@ export default function App() {
           <SettingsPanel
             t={t}
             config={config}
+            configLoaded={configLoaded}
+            configLoadError={configLoadError}
+            quickBusy={quickBusy}
             hardening={hardening}
-            onConfigUpdated={setConfig}
+            onConfigUpdated={handleConfigUpdated}
+            onRetryLoadConfig={() => void fetchLatestConfig()}
             onStatusMessage={showStatus}
             onShowSnippingWarning={() => {
               setSnippingModalError(null);
@@ -395,8 +454,14 @@ export default function App() {
 
       {showSnippingModal && (
         <div className="modal-backdrop">
-          <div className="modal-box">
-            <h3>{t.snippingModalTitle}</h3>
+          <div
+            ref={modalBoxRef}
+            className="modal-box"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="snipping-modal-title"
+          >
+            <h3 id="snipping-modal-title">{t.snippingModalTitle}</h3>
             <p>{t.snippingModalBody.replace("Ctrl+Shift+S", config.capture_hotkey)}</p>
             {snippingModalError && <div className="modal-error">{snippingModalError}</div>}
             <div className="modal-actions">
@@ -411,6 +476,7 @@ export default function App() {
                 {t.snippingModalClose}
               </button>
               <button
+                ref={modalAckBtnRef}
                 className="btn btn-primary"
                 disabled={snippingModalBusy}
                 onClick={() => void handleAckSnippingWarning()}
