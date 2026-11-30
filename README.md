@@ -202,4 +202,5 @@ npx.cmd tauri build --no-bundle
 | Phase | ブランチ | 統合コミット | 対象ファイル・是正件数 |
 | :--- | :--- | :--- | :--- |
 | **Phase R29** | `feature/r29-audit2-core-detection-ocr-image` | `d026e78` | `text_masker.rs`, `detector_ai.rs`, `ocr_detector.rs`, `image_redactor.rs`（14 件 / Rust テスト 101 + 5 件 PASS） |
-| **Phase R30** | `feature/r30-audit2-vault-dict-config-t08` | 本コミット | `unmask_vault.rs`, `encrypted_dict.rs`, `config.rs`, `Cargo.toml`, `tauri.conf.json`, `security_audit.rs`（17 件 / Rust テスト 104 + 6 件 PASS） |
+| **Phase R30** | `feature/r30-audit2-vault-dict-config-t08` | `39c8dc5` | `unmask_vault.rs`, `encrypted_dict.rs`, `config.rs`, `Cargo.toml`, `tauri.conf.json`, `security_audit.rs`（17 件 / Rust テスト 104 + 6 件 PASS） |
+| **Phase R31** | `feature/r31-audit2-os-clipboard-capture-ipc` | 本コミット | `clipboard.rs`, `capture.rs`, `hardening.rs`, `lib.rs`（17 件 + B-M06 / Rust テスト 108 + 6 件 PASS） |
