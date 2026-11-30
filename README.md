@@ -226,4 +226,5 @@ npx.cmd tauri build --no-bundle
 
 | Phase | ブランチ | 統合コミット | 対象ファイル・是正件数 |
 | :--- | :--- | :--- | :--- |
-| **Phase R35** | `feature/r35-audit3-core-detection-ocr-image` | 本コミット | `text_masker.rs`, `detector_ai.rs`, `ocr_detector.rs`（13 件 / Rust テスト `112 + 6` 件 PASS） |
+| **Phase R35** | `feature/r35-audit3-core-detection-ocr-image` | `e661f10` | `text_masker.rs`, `detector_ai.rs`, `ocr_detector.rs`（13 件 / Rust テスト `112 + 6` 件 PASS） |
+| **Phase R36** | `feature/r36-audit3-vault-dict-config-t08` | 本コミット | `unmask_vault.rs`, `encrypted_dict.rs`, `config.rs`, `security_audit.rs`（10 件 / Rust テスト `114 + 7` 件 PASS） |

@@ -225,6 +225,22 @@ fn open_regular_file_for_read_or_missing(
         use windows::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
         opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0);
     }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(0o400000);
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(0x0100);
+    }
     let file = match opts.open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -322,6 +338,39 @@ pub fn backup_corrupted_config(path: &Path) -> Result<Option<PathBuf>, String> {
     Ok(Some(backup_path))
 }
 
+fn join_homedrive_homepath(hd: &std::ffi::OsStr, hp: &std::ffi::OsStr) -> PathBuf {
+    let hd_s = hd.to_string_lossy();
+    let hp_s = hp.to_string_lossy();
+    let trimmed_hd = hd_s.trim_end_matches(['\\', '/']);
+    let trimmed_hp = hp_s.trim_start_matches(['\\', '/']);
+    if trimmed_hp.is_empty() {
+        PathBuf::from(format!("{trimmed_hd}\\"))
+    } else {
+        PathBuf::from(format!("{trimmed_hd}\\{trimmed_hp}"))
+    }
+}
+
+fn is_safe_fallback_config_dir(dir: &Path) -> bool {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return false;
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+                if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
+                    return false;
+                }
+            }
+            true
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Err(_) => false,
+    }
+}
+
 pub fn default_config_dir() -> PathBuf {
     if let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
         return PathBuf::from(appdata).join("KuroNuri");
@@ -339,8 +388,7 @@ pub fn default_config_dir() -> PathBuf {
         std::env::var_os("HOMEDRIVE").filter(|v| !v.is_empty()),
         std::env::var_os("HOMEPATH").filter(|v| !v.is_empty()),
     ) {
-        return PathBuf::from(hd)
-            .join(hp)
+        return join_homedrive_homepath(&hd, &hp)
             .join("AppData")
             .join("Roaming")
             .join("KuroNuri");
@@ -355,8 +403,14 @@ pub fn default_config_dir() -> PathBuf {
     } else {
         safe_user
     };
-    // 共有フォルダ(%ProgramData%)や任意カレントディレクトリへのフォールバックを禁止し、ユーザー領域の一時配下のみを使う
-    std::env::temp_dir().join(format!("kuronuri-cfg-{suffix}"))
+    // 共有フォルダ(%ProgramData%)や任意カレントディレクトリへのフォールバックを禁止し、リパースポイント検証を通過した一時配下のみを使う
+    let base_tmp = std::env::temp_dir();
+    let candidate = base_tmp.join(format!("kuronuri-cfg-{suffix}"));
+    if is_safe_fallback_config_dir(&base_tmp) && is_safe_fallback_config_dir(&candidate) {
+        candidate
+    } else {
+        base_tmp.join(format!("kuronuri-cfg-pid-{}", std::process::id()))
+    }
 }
 
 #[cfg(test)]
@@ -585,6 +639,26 @@ mod tests {
             dir_resolved
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r36_aud3_homedrive_homepath_normalization_and_fallback_check() {
+        use std::ffi::OsStr;
+        assert_eq!(
+            join_homedrive_homepath(OsStr::new("C:"), OsStr::new("Users\\tester")),
+            PathBuf::from("C:\\Users\\tester")
+        );
+        assert_eq!(
+            join_homedrive_homepath(OsStr::new("C:\\"), OsStr::new("\\Users\\tester")),
+            PathBuf::from("C:\\Users\\tester")
+        );
+        let dir = std::env::temp_dir().join(format!(
+            "kuronuri_cfg_r36_fb_{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        assert!(is_safe_fallback_config_dir(&dir));
         let _ = fs::remove_dir_all(&dir);
     }
 }
