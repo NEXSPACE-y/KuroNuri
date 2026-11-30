@@ -874,11 +874,17 @@ where
                     None,
                     None,
                 ) else {
+                    if let Ok(mut ctx_slot) = WATCH_CONTEXT.lock() {
+                        *ctx_slot = None;
+                    }
                     let _ = ready_tx.send(());
                     return;
                 };
                 if AddClipboardFormatListener(hwnd).is_err() {
                     let _ = DestroyWindow(hwnd);
+                    if let Ok(mut ctx_slot) = WATCH_CONTEXT.lock() {
+                        *ctx_slot = None;
+                    }
                     let _ = ready_tx.send(());
                     return;
                 }
@@ -904,6 +910,8 @@ where
             .ok();
         if jh.is_some() {
             let _ = ready_rx.recv_timeout(Duration::from_millis(500));
+        } else if let Ok(mut ctx_slot) = WATCH_CONTEXT.lock() {
+            *ctx_slot = None;
         }
         Mutex::new(jh)
     };

@@ -481,6 +481,13 @@ fn update_config(
     {
         let mut cfg = state.config.lock().map_err(|_| "設定ロック失敗".to_string())?;
         let prev_cfg = cfg.clone();
+        if new_config.snipping_watch_enabled && !prev_cfg.snipping_watch_enabled {
+            let listener_active = match state.watch_handle.lock() {
+                Ok(g) => g.as_ref().is_some_and(|w| w.is_listener_active()),
+                Err(_) => return Err("クリップボード監視ロック失敗".to_string()),
+            };
+            validate_snipping_watch_enable(true, listener_active)?;
+        }
         let hotkeys_changed = cfg.capture_hotkey != new_config.capture_hotkey
             || cfg.text_mask_hotkey != new_config.text_mask_hotkey
             || cfg.unmask_hotkey != new_config.unmask_hotkey;
@@ -1074,12 +1081,28 @@ fn discard_image_session(
     Ok(())
 }
 
+fn validate_snipping_watch_enable(enabled: bool, listener_active: bool) -> Result<(), String> {
+    if enabled && !listener_active {
+        return Err(
+            "クリップボード監視リスナーの登録に失敗しているため Snipping 連携を有効化できません"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
 #[tauri::command]
 fn toggle_snipping_watch(
     app: AppHandle,
     state: tauri::State<'_, AppState>,
     enabled: bool,
 ) -> Result<ToggleSnippingResponse, String> {
+    let listener_active = match state.watch_handle.lock() {
+        Ok(g) => g.as_ref().is_some_and(|w| w.is_listener_active()),
+        Err(_) => return Err("クリップボード監視ロック失敗".to_string()),
+    };
+    validate_snipping_watch_enable(enabled, listener_active)?;
+
     let (show_warning, updated_cfg) = {
         let mut cfg = state.config.lock().map_err(|_| "設定ロック失敗".to_string())?;
         let mut next_cfg = cfg.clone();
@@ -1310,6 +1333,14 @@ pub fn run() {
                     });
                 },
             );
+            if !watch.is_listener_active() {
+                if let Ok(mut warnings) = handle.state::<AppState>().startup_warnings.lock() {
+                    warnings.push(
+                        "クリップボード監視リスナー(AddClipboardFormatListener)の登録に失敗しました（Snipping Tool 連携が動作しません）"
+                            .to_string(),
+                    );
+                }
+            }
             if let Ok(mut slot) = handle.state::<AppState>().watch_handle.lock() {
                 *slot = Some(watch);
             }
@@ -1504,5 +1535,12 @@ mod tests {
 
         prune_startup_warnings_on_config_update(&mut warnings, true);
         assert!(warnings.is_empty());
+    }
+
+    #[test]
+    fn r17_39_snipping_watch_enable_rejects_inactive_listener() {
+        assert!(validate_snipping_watch_enable(true, false).is_err());
+        assert!(validate_snipping_watch_enable(false, false).is_ok());
+        assert!(validate_snipping_watch_enable(true, true).is_ok());
     }
 }
