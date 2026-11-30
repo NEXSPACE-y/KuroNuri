@@ -175,8 +175,8 @@ $env:UV_THREADPOOL_SIZE = "4"
 npx.cmd tauri build --no-bundle
 ```
 
-* 生成バイナリ実測：`src-tauri\target\release\kuronuri.exe`（`12,390,912 bytes`）
-* 自動テスト実測：Rust 単体・統合 `109` 件 PASS（警告 `0` 件）＋ 静的セキュリティ監査 `6` 件 PASS（計 `115` 件）、`npm.cmd run build` 0 エラー、禁止パターン（新規 `unwrap_or(false)`・`#[allow`・`style=`・`.blur(` 等）新規 `0` 件
+* 生成バイナリ実測：`src-tauri\target\release\kuronuri.exe`（`12,476,928 bytes`）
+* 自動テスト実測：Rust 単体・統合 `117` 件 PASS（警告 `0` 件）＋ 静的セキュリティ監査 `7` 件 PASS（計 `124` 件）、`npm.cmd run build` 0 エラー、禁止パターン（新規 `unwrap_or(false)`・`#[allow`・`style=`・`.blur(` 等）新規 `0` 件
 * 要塞化自己診断（`--self-check-hardening`）：`cpu_affinity_applied: true`（`4/6 cores`）、`dynamic_code_acg: true`、`signature_policy: true`、`extension_point_disable: true`、`image_load_policy: true`、`process_dacl_hardened: true`、`d3d11_after_hardening_ok: true`（`2` アダプタ）、`ocr_after_hardening_ok: true`、`vault_lock_after_hardening_ok: true`、`notes: []`（実行前後とも残存 `kuronuri` プロセス `0` 件）
   * ※ 非対話シェル環境ではデスクトップセッション権限制約により `capture_after_hardening_ok: false`（DXGI `DuplicateOutput` / GDI `BitBlt` ともに `0x80070005`、今回はマルチモニター `0/2` を検出）となり、`AUD-89` で厳格化した自己診断の終了コード判定により期待通り終了コード `1` を返却しました（通常デスクトップセッションでの起動・キャプチャ・UI 操作・自己診断再実行等の対話 GUI E2E は未検証です）。
 
@@ -222,11 +222,12 @@ npx.cmd tauri build --no-bundle
 
 ## 第3次全コード不具合監査 44 件是正サマリ（Phase R35〜R39）
 
-第 3 次敵対的監査で検出した 44 件（重大 0 / 高 13 / 中 17 / 低 14）の是正を順次実施しています。
+第 3 次敵対的監査で検出した 44 件（重大 0 / 高 13 / 中 17 / 低 14）の是正を全 5 フェーズで完了しています（自動テスト・静的監査・リリースビルド実測済み／実デスクトップ GUI E2E は未検証）。
 
 | Phase | ブランチ | 統合コミット | 対象ファイル・是正件数 |
 | :--- | :--- | :--- | :--- |
 | **Phase R35** | `feature/r35-audit3-core-detection-ocr-image` | `e661f10` | `text_masker.rs`, `detector_ai.rs`, `ocr_detector.rs`（13 件 / Rust テスト `112 + 6` 件 PASS） |
 | **Phase R36** | `feature/r36-audit3-vault-dict-config-t08` | `e89d155` | `unmask_vault.rs`, `encrypted_dict.rs`, `config.rs`, `security_audit.rs`（10 件 / Rust テスト `114 + 7` 件 PASS） |
 | **Phase R37** | `feature/r37-audit3-os-clipboard-capture-ipc` | `d547aa1` | `clipboard.rs`, `capture.rs`, `hardening.rs`, `main.rs`, `lib.rs`（12 件 / Rust テスト `117 + 7` 件 PASS） |
-| **Phase R38** | `feature/r38-audit3-frontend-ui` | 本コミット | `styles.css`, `messages.ts`, `App.tsx`, `SettingsPanel.tsx`, `ImageEditor.tsx`, `SecureInput.tsx`, `UnmaskViewer.tsx`（9 件 / `npm.cmd run build` + 静的監査 `7` 件 PASS） |
+| **Phase R38** | `feature/r38-audit3-frontend-ui` | `789cc8f` | `styles.css`, `messages.ts`, `App.tsx`, `SettingsPanel.tsx`, `ImageEditor.tsx`, `SecureInput.tsx`, `UnmaskViewer.tsx`（9 件 / `npm.cmd run build` + 静的監査 `7` 件 PASS） |
+| **Phase R39** | `feature/r39-audit3-44-release-evidence` | 本コミット | 最終検証（`117 + 7 = 124` 件 PASS / 禁止パターン新規 0 件）・`kuronuri.exe`（`12,476,928 bytes`）実測・`--self-check-hardening` 実測・証跡更新 |
