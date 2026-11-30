@@ -272,8 +272,16 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
     };
   };
 
+  const blurActiveButton = () => {
+    const active = document.activeElement;
+    if (active instanceof HTMLButtonElement || active instanceof HTMLSelectElement) {
+      active.blur();
+    }
+  };
+
   const handleMouseDown = (e: React.MouseEvent<HTMLCanvasElement>) => {
     if (!preview || busy || e.button !== 0) return;
+    blurActiveButton();
     const pt = toCanvasCoordsFromClient(e.clientX, e.clientY);
     dragStartClientRef.current = { x: e.clientX, y: e.clientY };
     dragCurrentClientRef.current = { x: e.clientX, y: e.clientY };
@@ -453,16 +461,21 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
       if (!preview || busy) return;
       if (document.querySelector(".modal-backdrop")) return;
       const targetEl = e.target as HTMLElement | null;
-      if (targetEl?.closest("input, textarea, select, button, a, [contenteditable='true']")) {
-        return;
-      }
-      if (e.key === "Enter") {
+      const isTextEntry = Boolean(
+        targetEl?.closest(
+          "input:not([type='button']):not([type='submit']):not([type='checkbox']):not([type='color']), textarea, [contenteditable='true']"
+        )
+      );
+      const isInteractive = Boolean(
+        targetEl?.closest("input, textarea, select, button, a, [contenteditable='true']")
+      );
+      if (e.key === "Enter" && !isInteractive) {
         e.preventDefault();
         void handleCommit();
-      } else if (e.key === "Escape") {
+      } else if (e.key === "Escape" && !isTextEntry && !targetEl?.closest("select")) {
         e.preventDefault();
         void handleDiscard();
-      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z" && !isTextEntry) {
         e.preventDefault();
         handleUndo();
       }
@@ -491,7 +504,14 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
       ) : (
         <div className="editor-workspace">
           <div className="toolbar">
-            <select disabled={busy} value={mode} onChange={(e) => setMode(e.target.value as ImageMaskMode)}>
+            <select
+              disabled={busy}
+              value={mode}
+              onChange={(e) => {
+                setMode(e.target.value as ImageMaskMode);
+                e.currentTarget.blur();
+              }}
+            >
               <option value="solid">{t.editorModeSolid}</option>
               <option value="dummy_mosaic">{t.editorModeMosaic}</option>
             </select>
@@ -507,14 +527,20 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
             <button
               className={`btn ${tool === "redact" ? "btn-primary" : "btn-secondary"}`}
               disabled={busy}
-              onClick={() => setTool("redact")}
+              onClick={(e) => {
+                setTool("redact");
+                e.currentTarget.blur();
+              }}
             >
               {t.editorToolRedact}
             </button>
             <button
               className={`btn ${tool === "crop" ? "btn-primary" : "btn-secondary"}`}
               disabled={busy}
-              onClick={() => setTool("crop")}
+              onClick={(e) => {
+                setTool("crop");
+                e.currentTarget.blur();
+              }}
             >
               {t.editorToolCrop}
             </button>
@@ -522,25 +548,47 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
               <button
                 className="btn btn-secondary"
                 disabled={busy}
-                onClick={() => {
+                onClick={(e) => {
                   cropVersionRef.current += 1;
                   setCropRect(null);
                   setRects([]);
                   setOcrSuggestions([]);
+                  e.currentTarget.blur();
                 }}
               >
                 {t.editorResetCrop}
               </button>
             )}
-            <button className="btn btn-secondary" disabled={busy} onClick={() => void handleRunOcr()}>
+            <button
+              className="btn btn-secondary"
+              disabled={busy}
+              onClick={(e) => {
+                e.currentTarget.blur();
+                void handleRunOcr();
+              }}
+            >
               {t.editorRunOcr}
             </button>
             {ocrSuggestions.length > 0 && (
-              <button className="btn btn-warning" disabled={busy} onClick={handleApplyAllOcr}>
+              <button
+                className="btn btn-warning"
+                disabled={busy}
+                onClick={(e) => {
+                  handleApplyAllOcr();
+                  e.currentTarget.blur();
+                }}
+              >
                 {t.editorApplyAllOcr} ({ocrSuggestions.length})
               </button>
             )}
-            <button className="btn btn-secondary" disabled={busy || rects.length === 0} onClick={handleUndo}>
+            <button
+              className="btn btn-secondary"
+              disabled={busy || rects.length === 0}
+              onClick={(e) => {
+                handleUndo();
+                e.currentTarget.blur();
+              }}
+            >
               {t.editorUndo}
             </button>
             <button className="btn btn-primary" disabled={busy} onClick={() => void handleCommit()}>
