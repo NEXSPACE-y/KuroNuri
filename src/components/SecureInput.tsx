@@ -120,6 +120,7 @@ export default function SecureInput({ t, vaultClearSeq, onStatusMessage, onVault
       }
     } catch (e) {
       if (mountedRef.current && clearEpochRef.current === epoch) {
+        setResult(null);
         onStatusMessage(String(e), true);
       }
     } finally {
@@ -140,7 +141,10 @@ export default function SecureInput({ t, vaultClearSeq, onStatusMessage, onVault
         className="text-box"
         rows={7}
         value={rawInput}
-        onChange={(e) => setRawInput(e.target.value)}
+        onChange={(e) => {
+          setRawInput(e.target.value);
+          setResult(null);
+        }}
         placeholder={t.securePlaceholder}
         spellCheck={false}
         autoComplete="off"
