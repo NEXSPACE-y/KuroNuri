@@ -216,4 +216,14 @@ npx.cmd tauri build --no-bundle
 
 | Phase | ブランチ | 統合コミット | 対象ファイル・内容 |
 | :--- | :--- | :--- | :--- |
-| **Phase R34** | `feature/r34-ocr-realworld-precision` | 本コミット | `ocr_detector.rs`（敬称付き氏名 Tier 1 検出、超近接数字連結、金融見出し拡充・空白/`.` 区切り金額許容、空白揺れ日付結合・日本語時刻除外、英字プレフィックスコード、`円` 単独セル・セクション区切り・タスクバー雑音抑止 / Rust テスト `109 + 6` 件 PASS、`npm run build` 0 エラー、`12,390,912 bytes`） |
+| **Phase R34** | `feature/r34-ocr-realworld-precision` | `9113193` | `ocr_detector.rs`（敬称付き氏名 Tier 1 検出、超近接数字連結、金融見出し拡充・空白/`.` 区切り金額許容、空白揺れ日付結合・日本語時刻除外、英字プレフィックスコード、`円` 単独セル・セクション区切り・タスクバー雑音抑止 / Rust テスト `109 + 6` 件 PASS、`npm run build` 0 エラー、`12,390,912 bytes`） |
+
+---
+
+## 第3次全コード不具合監査 44 件是正サマリ（Phase R35〜R39）
+
+第 3 次敵対的監査で検出した 44 件（重大 0 / 高 13 / 中 17 / 低 14）の是正を順次実施しています。
+
+| Phase | ブランチ | 統合コミット | 対象ファイル・是正件数 |
+| :--- | :--- | :--- | :--- |
+| **Phase R35** | `feature/r35-audit3-core-detection-ocr-image` | 本コミット | `text_masker.rs`, `detector_ai.rs`, `ocr_detector.rs`（13 件 / Rust テスト `112 + 6` 件 PASS） |
