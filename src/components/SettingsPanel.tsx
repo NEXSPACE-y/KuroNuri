@@ -31,6 +31,45 @@ function hexToOpaqueRgba(hex: string): [number, number, number, number] {
   return [r, g, b, 255];
 }
 
+function mergeExternalConfig(
+  prev: AppConfig,
+  next: AppConfig,
+  dirtyKeys: ReadonlySet<keyof AppConfig>
+): AppConfig {
+  return {
+    language: dirtyKeys.has("language") ? prev.language : next.language,
+    capture_hotkey: dirtyKeys.has("capture_hotkey") ? prev.capture_hotkey : next.capture_hotkey,
+    text_mask_hotkey: dirtyKeys.has("text_mask_hotkey")
+      ? prev.text_mask_hotkey
+      : next.text_mask_hotkey,
+    unmask_hotkey: dirtyKeys.has("unmask_hotkey") ? prev.unmask_hotkey : next.unmask_hotkey,
+    vault_ttl_secs: dirtyKeys.has("vault_ttl_secs") ? prev.vault_ttl_secs : next.vault_ttl_secs,
+    clipboard_auto_clear_secs: dirtyKeys.has("clipboard_auto_clear_secs")
+      ? prev.clipboard_auto_clear_secs
+      : next.clipboard_auto_clear_secs,
+    default_image_mask_mode: dirtyKeys.has("default_image_mask_mode")
+      ? prev.default_image_mask_mode
+      : next.default_image_mask_mode,
+    solid_fill_rgba: dirtyKeys.has("solid_fill_rgba") ? prev.solid_fill_rgba : next.solid_fill_rgba,
+    dummy_mosaic_block_size: dirtyKeys.has("dummy_mosaic_block_size")
+      ? prev.dummy_mosaic_block_size
+      : next.dummy_mosaic_block_size,
+    snipping_watch_enabled: dirtyKeys.has("snipping_watch_enabled")
+      ? prev.snipping_watch_enabled
+      : next.snipping_watch_enabled,
+    snipping_autosave_warned: dirtyKeys.has("snipping_autosave_warned")
+      ? prev.snipping_autosave_warned
+      : next.snipping_autosave_warned,
+    ai_timeout_ms: dirtyKeys.has("ai_timeout_ms") ? prev.ai_timeout_ms : next.ai_timeout_ms,
+    ai_caution_threshold: dirtyKeys.has("ai_caution_threshold")
+      ? prev.ai_caution_threshold
+      : next.ai_caution_threshold,
+    max_ai_input_bytes: dirtyKeys.has("max_ai_input_bytes")
+      ? prev.max_ai_input_bytes
+      : next.max_ai_input_bytes,
+  };
+}
+
 export default function SettingsPanel({
   t,
   config,
@@ -41,7 +80,6 @@ export default function SettingsPanel({
   onWarningsUpdated,
 }: Props) {
   const [draft, setDraft] = useState<AppConfig>(config);
-  const [dirty, setDirty] = useState(false);
   const [dictTerms, setDictTerms] = useState<string[]>([]);
   const [dictStatus, setDictStatus] = useState<DictStatusInfo | null>(null);
   const [newTerm, setNewTerm] = useState("");
@@ -49,18 +87,15 @@ export default function SettingsPanel({
 
   const mountedRef = useRef(true);
   const dictEpochRef = useRef(0);
-  const dirtyRef = useRef(false);
-  dirtyRef.current = dirty;
+  const dirtyKeysRef = useRef<Set<keyof AppConfig>>(new Set());
 
-  const updateDraft = (updater: (prev: AppConfig) => AppConfig) => {
-    setDraft(updater);
-    setDirty(true);
+  const patchDraft = <K extends keyof AppConfig>(key: K, value: AppConfig[K]) => {
+    dirtyKeysRef.current.add(key);
+    setDraft((prev) => ({ ...prev, [key]: value }));
   };
 
   useEffect(() => {
-    if (!dirtyRef.current) {
-      setDraft(config);
-    }
+    setDraft((prev) => mergeExternalConfig(prev, config, dirtyKeysRef.current));
   }, [config]);
 
   const refreshDict = useCallback(async () => {
@@ -192,9 +227,9 @@ export default function SettingsPanel({
     setBusy(true);
     try {
       const saved = await invoke<AppConfig>("update_config", { newConfig: draft });
+      dirtyKeysRef.current.clear();
       if (mountedRef.current) {
         setDraft(saved);
-        setDirty(false);
       }
       onConfigUpdated(saved);
       onWarningsUpdated();
@@ -262,9 +297,7 @@ export default function SettingsPanel({
             <select
               disabled={busy}
               value={draft.language}
-              onChange={(e) =>
-                updateDraft((prev) => ({ ...prev, language: e.target.value as Language }))
-              }
+              onChange={(e) => patchDraft("language", e.target.value as Language)}
             >
               <option value="jp">日本語 (JP)</option>
               <option value="en">English (EN)</option>
@@ -277,9 +310,7 @@ export default function SettingsPanel({
               className="hotkey-input"
               disabled={busy}
               value={draft.capture_hotkey}
-              onChange={(e) =>
-                updateDraft((prev) => ({ ...prev, capture_hotkey: e.target.value }))
-              }
+              onChange={(e) => patchDraft("capture_hotkey", e.target.value)}
               spellCheck={false}
               autoComplete="off"
               autoCorrect="off"
@@ -293,9 +324,7 @@ export default function SettingsPanel({
               className="hotkey-input"
               disabled={busy}
               value={draft.text_mask_hotkey}
-              onChange={(e) =>
-                updateDraft((prev) => ({ ...prev, text_mask_hotkey: e.target.value }))
-              }
+              onChange={(e) => patchDraft("text_mask_hotkey", e.target.value)}
               spellCheck={false}
               autoComplete="off"
               autoCorrect="off"
@@ -309,9 +338,7 @@ export default function SettingsPanel({
               className="hotkey-input"
               disabled={busy}
               value={draft.unmask_hotkey}
-              onChange={(e) =>
-                updateDraft((prev) => ({ ...prev, unmask_hotkey: e.target.value }))
-              }
+              onChange={(e) => patchDraft("unmask_hotkey", e.target.value)}
               spellCheck={false}
               autoComplete="off"
               autoCorrect="off"
@@ -328,10 +355,7 @@ export default function SettingsPanel({
               value={Number.isFinite(draft.vault_ttl_secs) ? draft.vault_ttl_secs : ""}
               onChange={(e) => {
                 const raw = e.target.value;
-                updateDraft((prev) => ({
-                  ...prev,
-                  vault_ttl_secs: raw === "" ? Number.NaN : Number(raw),
-                }));
+                patchDraft("vault_ttl_secs", raw === "" ? Number.NaN : Number(raw));
               }}
             />
           </label>
@@ -349,10 +373,7 @@ export default function SettingsPanel({
               }
               onChange={(e) => {
                 const raw = e.target.value;
-                updateDraft((prev) => ({
-                  ...prev,
-                  clipboard_auto_clear_secs: raw === "" ? Number.NaN : Number(raw),
-                }));
+                patchDraft("clipboard_auto_clear_secs", raw === "" ? Number.NaN : Number(raw));
               }}
             />
           </label>
@@ -366,10 +387,7 @@ export default function SettingsPanel({
               value={Number.isFinite(draft.ai_timeout_ms) ? draft.ai_timeout_ms : ""}
               onChange={(e) => {
                 const raw = e.target.value;
-                updateDraft((prev) => ({
-                  ...prev,
-                  ai_timeout_ms: raw === "" ? Number.NaN : Number(raw),
-                }));
+                patchDraft("ai_timeout_ms", raw === "" ? Number.NaN : Number(raw));
               }}
             />
           </label>
@@ -384,10 +402,7 @@ export default function SettingsPanel({
               value={Number.isFinite(draft.ai_caution_threshold) ? draft.ai_caution_threshold : ""}
               onChange={(e) => {
                 const raw = e.target.value;
-                updateDraft((prev) => ({
-                  ...prev,
-                  ai_caution_threshold: raw === "" ? Number.NaN : Number(raw),
-                }));
+                patchDraft("ai_caution_threshold", raw === "" ? Number.NaN : Number(raw));
               }}
             />
           </label>
@@ -397,10 +412,7 @@ export default function SettingsPanel({
               disabled={busy}
               value={draft.default_image_mask_mode}
               onChange={(e) =>
-                updateDraft((prev) => ({
-                  ...prev,
-                  default_image_mask_mode: e.target.value as ImageMaskMode,
-                }))
+                patchDraft("default_image_mask_mode", e.target.value as ImageMaskMode)
               }
             >
               <option value="solid">{t.editorModeSolid}</option>
@@ -413,12 +425,7 @@ export default function SettingsPanel({
               type="color"
               disabled={busy}
               value={rgbaToHex(draft.solid_fill_rgba)}
-              onChange={(e) =>
-                updateDraft((prev) => ({
-                  ...prev,
-                  solid_fill_rgba: hexToOpaqueRgba(e.target.value),
-                }))
-              }
+              onChange={(e) => patchDraft("solid_fill_rgba", hexToOpaqueRgba(e.target.value))}
               aria-label={t.settingsSolidFillColor}
             />
           </label>
@@ -434,10 +441,7 @@ export default function SettingsPanel({
               }
               onChange={(e) => {
                 const raw = e.target.value;
-                updateDraft((prev) => ({
-                  ...prev,
-                  dummy_mosaic_block_size: raw === "" ? Number.NaN : Number(raw),
-                }));
+                patchDraft("dummy_mosaic_block_size", raw === "" ? Number.NaN : Number(raw));
               }}
             />
           </label>
@@ -446,9 +450,7 @@ export default function SettingsPanel({
               type="checkbox"
               disabled={busy}
               checked={draft.snipping_watch_enabled}
-              onChange={(e) =>
-                updateDraft((prev) => ({ ...prev, snipping_watch_enabled: e.target.checked }))
-              }
+              onChange={(e) => patchDraft("snipping_watch_enabled", e.target.checked)}
             />
             <span>{t.settingsSnippingWatch}</span>
           </label>
