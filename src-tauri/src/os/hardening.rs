@@ -99,6 +99,10 @@ pub enum InputValidation {
     RejectedInjected,
 }
 
+const MIN_BUTTON_CSS_EXTENT: f64 = 4.0;
+const MAX_BUTTON_CSS_WIDTH: f64 = 1000.0;
+const MAX_BUTTON_CSS_HEIGHT: f64 = 200.0;
+
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
 pub struct ClientButtonRect {
     pub left: f64,
@@ -117,17 +121,57 @@ pub fn is_point_in_client_rect(client_x: i32, client_y: i32, rect: ClientButtonR
         || !rect.top.is_finite()
         || !rect.right.is_finite()
         || !rect.bottom.is_finite()
+        || rect.left < 0.0
+        || rect.top < 0.0
         || rect.right <= rect.left
         || rect.bottom <= rect.top
     {
         return false;
     }
+    let css_w = rect.right - rect.left;
+    let css_h = rect.bottom - rect.top;
+    if !css_w.is_finite()
+        || !css_h.is_finite()
+        || !(MIN_BUTTON_CSS_EXTENT..=MAX_BUTTON_CSS_WIDTH).contains(&css_w)
+        || !(MIN_BUTTON_CSS_EXTENT..=MAX_BUTTON_CSS_HEIGHT).contains(&css_h)
+    {
+        return false;
+    }
+    let left_px = rect.left * dpr;
+    let right_px = rect.right * dpr;
+    let top_px = rect.top * dpr;
+    let bottom_px = rect.bottom * dpr;
+    if !left_px.is_finite()
+        || !right_px.is_finite()
+        || !top_px.is_finite()
+        || !bottom_px.is_finite()
+        || right_px <= left_px
+        || bottom_px <= top_px
+    {
+        return false;
+    }
     let cx = client_x as f64;
     let cy = client_y as f64;
-    cx >= rect.left * dpr - 2.0
-        && cx <= rect.right * dpr + 2.0
-        && cy >= rect.top * dpr - 2.0
-        && cy <= rect.bottom * dpr + 2.0
+    cx >= left_px - 2.0 && cx <= right_px + 2.0 && cy >= top_px - 2.0 && cy <= bottom_px + 2.0
+}
+
+/// ボタン矩形が実クライアント領域内に収まっているかも含めて物理クリックを検証する
+pub fn is_point_in_client_rect_bounded(
+    client_x: i32,
+    client_y: i32,
+    rect: ClientButtonRect,
+    client_width: i32,
+    client_height: i32,
+) -> bool {
+    if client_width <= 0 || client_height <= 0 {
+        return false;
+    }
+    if !is_point_in_client_rect(client_x, client_y, rect) {
+        return false;
+    }
+    let right_px = rect.right * rect.device_pixel_ratio;
+    let bottom_px = rect.bottom * rect.device_pixel_ratio;
+    right_px <= (client_width as f64) + 4.0 && bottom_px <= (client_height as f64) + 4.0
 }
 
 /// 低レベルキーボードフックのフラグ検証（SendInput / keybd_event 等の注入入力を完全拒否）
@@ -435,7 +479,13 @@ fn is_point_in_window_rect(
             return false;
         }
         if let Some(rect) = button_rect {
-            if !is_point_in_client_rect(x - tl.x, y - tl.y, rect) {
+            if !is_point_in_client_rect_bounded(
+                x - tl.x,
+                y - tl.y,
+                rect,
+                br.x - tl.x,
+                br.y - tl.y,
+            ) {
                 return false;
             }
         }
@@ -1451,5 +1501,58 @@ mod tests {
             .consume_physical_confirmation(5, true)
             .expect_err("expired click outside time window must fail");
         assert!(err.contains("有効期限"), "err={err}");
+    }
+
+    #[test]
+    fn r17_34_rejects_overflowing_oversized_and_out_of_bounds_button_rects() {
+        // 1. f64 乗算オーバーフロー (±inf) バイパスを拒否すること
+        let overflow_rect = ClientButtonRect {
+            left: -1e308,
+            top: -1e308,
+            right: 1e308,
+            bottom: 1e308,
+            device_pixel_ratio: 2.0,
+        };
+        assert!(!is_point_in_client_rect(100, 100, overflow_rect));
+
+        // 2. 全画面覆い巨大矩形を拒否すること
+        let huge_rect = ClientButtonRect {
+            left: 0.0,
+            top: 0.0,
+            right: 100000.0,
+            bottom: 100000.0,
+            device_pixel_ratio: 1.0,
+        };
+        assert!(!is_point_in_client_rect(100, 100, huge_rect));
+
+        // 3. 負の始点を拒否すること
+        let negative_origin = ClientButtonRect {
+            left: -10.0,
+            top: 10.0,
+            right: 100.0,
+            bottom: 50.0,
+            device_pixel_ratio: 1.0,
+        };
+        assert!(!is_point_in_client_rect(50, 30, negative_origin));
+
+        // 4. クライアント領域内に収まる正常なボタン矩形は許可すること
+        let valid_rect = ClientButtonRect {
+            left: 20.0,
+            top: 40.0,
+            right: 220.0,
+            bottom: 80.0,
+            device_pixel_ratio: 1.5,
+        };
+        assert!(is_point_in_client_rect_bounded(150, 90, valid_rect, 1080, 760));
+
+        // 5. クライアント実サイズをはみ出す矩形を拒否すること
+        let out_of_bounds = ClientButtonRect {
+            left: 500.0,
+            top: 500.0,
+            right: 700.0,
+            bottom: 540.0,
+            device_pixel_ratio: 1.0,
+        };
+        assert!(!is_point_in_client_rect_bounded(550, 520, out_of_bounds, 600, 600));
     }
 }
