@@ -12,7 +12,7 @@
 
 ---
 
-## 進捗状況（Phase 0〜Phase 5 ＋ 外部監査改修 Phase R1〜R19 ＋ 機能拡張 Phase R20〜R23 ＋ 全コード不具合監査改修 Phase R24〜進行中）
+## 進捗状況（Phase 0〜Phase 5 ＋ 外部監査改修 Phase R1〜R19 ＋ 機能拡張 Phase R20〜R23 ＋ 全コード不具合監査改修 Phase R24〜R28 完了）
 
 | Phase | 内容 | 状態 | 主な成果物・実測検証 |
 | :--- | :--- | :--- | :--- |
@@ -49,6 +49,7 @@
 | **Phase R25** | 全コード監査改修第2段：Vault・辞書・設定・T-08監査 | 完了 | `unmask_vault.rs` / `encrypted_dict.rs` / `config.rs` / `tauri.conf.json` / `security_audit.rs` の19件是正（単体94件＋統合5件＝計99件 PASS・警告0） |
 | **Phase R26** | 全コード監査改修第3段：OS要塞化・クリップボード・IPC | 完了 | `Cargo.toml` / `hardening.rs` / `clipboard.rs` / `capture.rs` / `hotkey.rs` / `lib.rs` / `main.rs` の20件是正（単体97件＋統合5件＝計102件 PASS・警告0） |
 | **Phase R27** | 全コード監査改修第4段：フロントエンドUI・状態同期・入力保護 | 完了 | `App.tsx` / `ImageEditor.tsx` / `SettingsPanel.tsx` / `UnmaskViewer.tsx` / `SecureInput.tsx` / `messages.ts` / `styles.css` の18件是正（`npm.cmd run build` 成功・`INLINE_STYLE_COUNT=0`・T-08 5件 PASS） |
+| **Phase R28** | 全コード監査改修第5段：最終検証・リリースビルド・自己診断確定 | 完了 | 新規禁止パターン0件、`INLINE_STYLE_COUNT=0`、`cargo test` 計102件 PASS（警告0）、`npm.cmd run build` 成功、`tauri build --no-bundle`（`12,205,056 bytes`）、`--self-check-hardening` で要塞化/D3D11/OCR/Vault全PASS・非対話シェル制約によるキャプチャ `0x80070005` を `AUD-89` 厳格判定で終了コード `1` 検知・残存プロセス `0` |
 
 ---
 
@@ -174,7 +175,20 @@ $env:UV_THREADPOOL_SIZE = "4"
 npx.cmd tauri build --no-bundle
 ```
 
-* 生成バイナリ実測：`src-tauri\target\release\kuronuri.exe`（`11,808,256 bytes`）
-* 要塞化自己診断（`--self-check-hardening`）：`cpu_affinity_applied: true`（`4/6 cores`）、`dynamic_code_acg: true`、`signature_policy: true`、`extension_point_disable: true`、`image_load_policy: true`、`process_dacl_hardened: true`、`d3d11_after_hardening_ok: true`（2アダプタ）、`ocr_after_hardening_ok: true`、`vault_lock_after_hardening_ok: true`、`notes: []`（終了コード `0`・残存プロセス `0`）
-  * ※ `capture_after_hardening_ok` は非対話シェル環境ではデスクトップセッション権限により DXGI `DuplicateOutput` / GDI `BitBlt` ともに `0x80070005`（アクセス拒否）となる制約を確認済み（通常デスクトップセッションでの起動・キャプチャ・UI操作は対話 E2E 確認対象）。
-* 実機確認：単一リリースバイナリの `--self-check-hardening` 実行後の残存プロセス `0` 件およびハードニング全項目適用を確認済み。
+* 生成バイナリ実測：`src-tauri\target\release\kuronuri.exe`（`12,205,056 bytes`）
+* 要塞化自己診断（`--self-check-hardening`）：`cpu_affinity_applied: true`（`4/6 cores`）、`dynamic_code_acg: true`、`signature_policy: true`、`extension_point_disable: true`、`image_load_policy: true`、`process_dacl_hardened: true`、`d3d11_after_hardening_ok: true`（`2` アダプタ）、`ocr_after_hardening_ok: true`、`vault_lock_after_hardening_ok: true`、`notes: []`（残存プロセス `0` 件）
+  * ※ 非対話シェル環境ではデスクトップセッション権限制約により `capture_after_hardening_ok: false`（DXGI `DuplicateOutput` / GDI `BitBlt` ともに `0x80070005`）となり、`AUD-89` で厳格化した自己診断の終了コード判定により期待通り終了コード `1` を返却しました（通常デスクトップセッションでの起動・キャプチャ・UI 操作・自己診断再実行は対話 E2E 確認対象です）。
+
+---
+
+## 全コード不具合監査 90 件是正サマリ（Phase R24〜R28）
+
+全 28 ソースファイルに対する敵対的監査で検出した 90 件（`AUD-01`〜`AUD-90`）の是正を 5 フェーズで完了しています。
+
+| Phase | ブランチ | 統合コミット | 対象ファイル・是正件数 |
+| :--- | :--- | :--- | :--- |
+| **Phase R24** | `feature/r24-audit-core-detection-ocr-image` | `8fe9272` | `text_masker.rs`, `detector_ai.rs`, `ocr_detector.rs`, `image_redactor.rs`（33 件） |
+| **Phase R25** | `feature/r25-audit-vault-dict-config-t08` | `f32dbb4` | `unmask_vault.rs`, `encrypted_dict.rs`, `config.rs`, `tauri.conf.json`, `security_audit.rs`（19 件） |
+| **Phase R26** | `feature/r26-audit-os-clipboard-ipc` | `d809952` | `Cargo.toml`, `hardening.rs`, `clipboard.rs`, `capture.rs`, `hotkey.rs`, `lib.rs`, `main.rs`（20 件） |
+| **Phase R27** | `feature/r27-audit-frontend-ui` | `f0eb77c` | `App.tsx`, `ImageEditor.tsx`, `SettingsPanel.tsx`, `UnmaskViewer.tsx`, `SecureInput.tsx`, `messages.ts`, `styles.css`（18 件） |
+| **Phase R28** | `feature/r28-audit-90-release-evidence` | 本コミット | 全体静的・単体・統合テスト再検証、単一リリースバイナリ生成、`--self-check-hardening` 実測、証跡記録 |
