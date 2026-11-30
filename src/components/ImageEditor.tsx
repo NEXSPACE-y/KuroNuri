@@ -38,6 +38,7 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
   const [dragCurrent, setDragCurrent] = useState<{ x: number; y: number } | null>(null);
   const [imgLoadedTick, setImgLoadedTick] = useState(0);
   const [busy, setBusy] = useState(false);
+  const [captureBusy, setCaptureBusy] = useState(false);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const loadedImgRef = useRef<HTMLImageElement | null>(null);
@@ -246,7 +247,7 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
       }
       loadedImgRef.current = null;
       clearCanvasBacking();
-      onStatusMessage("画像プレビューのデコードに失敗しました", true);
+      onStatusMessage(t.editorPreviewDecodeFailed, true);
     };
     img.src = preview.png_data_url;
     return () => {
@@ -258,7 +259,7 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
         loadedImgRef.current = null;
       }
     };
-  }, [preview, clearCanvasBacking, onStatusMessage]);
+  }, [preview, clearCanvasBacking, onStatusMessage, t.editorPreviewDecodeFailed]);
 
   useEffect(() => {
     drawCanvas();
@@ -505,6 +506,22 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [preview, busy, handleCommit, handleDiscard, handleUndo]);
 
+  const handleStartCapture = async () => {
+    if (captureBusy) return;
+    setCaptureBusy(true);
+    try {
+      await invoke("start_native_capture");
+    } catch (e) {
+      if (mountedRef.current) {
+        onStatusMessage(String(e), true);
+      }
+    } finally {
+      if (mountedRef.current) {
+        setCaptureBusy(false);
+      }
+    }
+  };
+
   return (
     <section className="panel">
       <div className="panel-header">
@@ -517,7 +534,8 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
           <p>{t.editorEmpty}</p>
           <button
             className="btn btn-primary"
-            onClick={() => void invoke("start_native_capture").catch((e) => onStatusMessage(String(e), true))}
+            disabled={captureBusy}
+            onClick={() => void handleStartCapture()}
           >
             {t.editorStartCapture}
           </button>
@@ -542,7 +560,7 @@ export default function ImageEditor({ t, config, onStatusMessage }: Props) {
                 disabled={busy}
                 value={solidColorHex}
                 onChange={(e) => setSolidColorHex(e.target.value)}
-                aria-label="Fill Color"
+                aria-label={t.editorFillColorLabel}
               />
             )}
             <button

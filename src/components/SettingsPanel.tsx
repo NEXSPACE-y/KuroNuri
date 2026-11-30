@@ -14,6 +14,23 @@ interface Props {
   onWarningsUpdated: () => void;
 }
 
+function rgbaToHex(rgba: [number, number, number, number]): string {
+  const toHex = (n: number) =>
+    Math.max(0, Math.min(255, Math.round(n)))
+      .toString(16)
+      .padStart(2, "0");
+  return `#${toHex(rgba[0])}${toHex(rgba[1])}${toHex(rgba[2])}`;
+}
+
+function hexToOpaqueRgba(hex: string): [number, number, number, number] {
+  const clean = hex.replace("#", "");
+  if (clean.length !== 6) return [0, 0, 0, 255];
+  const r = parseInt(clean.slice(0, 2), 16) || 0;
+  const g = parseInt(clean.slice(2, 4), 16) || 0;
+  const b = parseInt(clean.slice(4, 6), 16) || 0;
+  return [r, g, b, 255];
+}
+
 export default function SettingsPanel({
   t,
   config,
@@ -104,7 +121,7 @@ export default function SettingsPanel({
   }, [refreshDict]);
 
   const validateDraft = (d: AppConfig): string | null => {
-    const isEn = d.language === "en";
+    const isEn = config.language === "en";
     if (!Number.isInteger(d.vault_ttl_secs) || d.vault_ttl_secs < 1 || d.vault_ttl_secs > 86400) {
       return isEn
         ? "RAM Vault TTL must be an integer between 1 and 86400."
@@ -126,11 +143,11 @@ export default function SettingsPanel({
     }
     if (
       !Number.isFinite(d.ai_caution_threshold) ||
-      d.ai_caution_threshold <= 0.0 ||
+      d.ai_caution_threshold < 0.01 ||
       d.ai_caution_threshold > 1.0
     ) {
       return isEn
-        ? "Detector AI Caution Threshold must be within (0.01 - 1.0]."
+        ? "Detector AI Caution Threshold must be between 0.01 and 1.0."
         : "判定AI Caution 閾値は 0.01〜1.0 の有限値で指定してください。";
     }
     if (
@@ -389,6 +406,21 @@ export default function SettingsPanel({
               <option value="solid">{t.editorModeSolid}</option>
               <option value="dummy_mosaic">{t.editorModeMosaic}</option>
             </select>
+          </label>
+          <label>
+            <span>{t.settingsSolidFillColor}</span>
+            <input
+              type="color"
+              disabled={busy}
+              value={rgbaToHex(draft.solid_fill_rgba)}
+              onChange={(e) =>
+                updateDraft((prev) => ({
+                  ...prev,
+                  solid_fill_rgba: hexToOpaqueRgba(e.target.value),
+                }))
+              }
+              aria-label={t.settingsSolidFillColor}
+            />
           </label>
           <label>
             <span>{t.settingsBlockSize}</span>
