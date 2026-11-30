@@ -1,4 +1,4 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -97,6 +97,37 @@ pub enum InputValidation {
     PhysicalAllowed,
     IgnoredNonClickMove,
     RejectedInjected,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+pub struct ClientButtonRect {
+    pub left: f64,
+    pub top: f64,
+    pub right: f64,
+    pub bottom: f64,
+    pub device_pixel_ratio: f64,
+}
+
+/// WebView クライアント領域のボタン矩形（CSS ピクセル × DPR）内に物理クリックがあるか検証する
+pub fn is_point_in_client_rect(client_x: i32, client_y: i32, rect: ClientButtonRect) -> bool {
+    let dpr = rect.device_pixel_ratio;
+    if !dpr.is_finite()
+        || !(0.25..=16.0).contains(&dpr)
+        || !rect.left.is_finite()
+        || !rect.top.is_finite()
+        || !rect.right.is_finite()
+        || !rect.bottom.is_finite()
+        || rect.right <= rect.left
+        || rect.bottom <= rect.top
+    {
+        return false;
+    }
+    let cx = client_x as f64;
+    let cy = client_y as f64;
+    cx >= rect.left * dpr - 2.0
+        && cx <= rect.right * dpr + 2.0
+        && cy >= rect.top * dpr - 2.0
+        && cy <= rect.bottom * dpr + 2.0
 }
 
 /// 低レベルキーボードフックのフラグ検証（SendInput / keybd_event 等の注入入力を完全拒否）
@@ -226,14 +257,29 @@ impl PhysicalInputGuard {
         require_hooks_active: bool,
         hwnd_raw: isize,
     ) -> Result<(), String> {
-        self.consume_physical_inner(max_age_ms, require_hooks_active, Some(hwnd_raw))
+        self.consume_physical_click_in_window_rect(max_age_ms, require_hooks_active, hwnd_raw, None)
+    }
+
+    /// 対象ウィンドウクライアント領域・最前面Zオーダー・ボタン矩形内への直近物理クリックであることを検証してワンタイム消費する
+    pub fn consume_physical_click_in_window_rect(
+        &self,
+        max_age_ms: u64,
+        require_hooks_active: bool,
+        hwnd_raw: isize,
+        button_rect: Option<ClientButtonRect>,
+    ) -> Result<(), String> {
+        self.consume_physical_inner(
+            max_age_ms,
+            require_hooks_active,
+            Some((hwnd_raw, button_rect)),
+        )
     }
 
     fn consume_physical_inner(
         &self,
         max_age_ms: u64,
         require_hooks_active: bool,
-        hwnd_check: Option<isize>,
+        hwnd_check: Option<(isize, Option<ClientButtonRect>)>,
     ) -> Result<(), String> {
         if require_hooks_active && !self.hooks_active.load(Ordering::SeqCst) {
             self.last_physical_click_ms.store(0, Ordering::SeqCst);
@@ -279,19 +325,19 @@ impl PhysicalInputGuard {
             return Err("物理クリックの確認有効期限が切れました。再度クリックしてください".to_string());
         }
 
-        if let Some(hwnd_raw) = hwnd_check {
+        if let Some((hwnd_raw, button_rect)) = hwnd_check {
             #[cfg(windows)]
             {
                 let (x, y) = unpack_xy(click_xy);
-                if !is_point_in_window(hwnd_raw, x, y) {
+                if !is_point_in_window_rect(hwnd_raw, x, y, button_rect) {
                     return Err(
-                        "KuroNuri クライアント領域外のクリックまたはオーバーレイ越しクリックであったため安全側で拒否しました"
+                        "KuroNuri 対象ボタン・クライアント領域外のクリックまたはオーバーレイ越しクリックであったため安全側で拒否しました"
                             .to_string(),
                     );
                 }
             }
             #[cfg(not(windows))]
-            let _ = (hwnd_raw, click_xy);
+            let _ = (hwnd_raw, button_rect, click_xy);
         }
         Ok(())
     }
@@ -358,7 +404,12 @@ pub fn is_window_foreground(hwnd_raw: isize) -> bool {
 }
 
 #[cfg(windows)]
-fn is_point_in_window(hwnd_raw: isize, x: i32, y: i32) -> bool {
+fn is_point_in_window_rect(
+    hwnd_raw: isize,
+    x: i32,
+    y: i32,
+    button_rect: Option<ClientButtonRect>,
+) -> bool {
     if hwnd_raw == 0 {
         return false;
     }
@@ -382,6 +433,11 @@ fn is_point_in_window(hwnd_raw: isize, x: i32, y: i32) -> bool {
         }
         if x < tl.x || x >= br.x || y < tl.y || y >= br.y {
             return false;
+        }
+        if let Some(rect) = button_rect {
+            if !is_point_in_client_rect(x - tl.x, y - tl.y, rect) {
+                return false;
+            }
         }
         // 最前面オーバーレイウィンドウ越しのクリック遮断（Zオーダー検査）
         let hit = WindowFromPoint(POINT { x, y });
@@ -1334,5 +1390,53 @@ mod tests {
             "readonly instance.lock must return OsError, got {:?}",
             res_ro.err()
         );
+    }
+
+    #[test]
+    fn r17_34_physical_click_enforces_800ms_window_and_button_rect() {
+        let rect = ClientButtonRect {
+            left: 100.0,
+            top: 200.0,
+            right: 220.0,
+            bottom: 240.0,
+            device_pixel_ratio: 1.5,
+        };
+        // HiDPI 1.5倍時の論理範囲: x in [150..=330], y in [300..=360] (±2px許容)
+        assert!(is_point_in_client_rect(240, 330, rect));
+        assert!(is_point_in_client_rect(149, 299, rect));
+        assert!(!is_point_in_client_rect(100, 330, rect));
+        assert!(!is_point_in_client_rect(240, 400, rect));
+
+        // 異常矩形・NaN・不正DPRは必ず拒否
+        assert!(!is_point_in_client_rect(
+            240,
+            330,
+            ClientButtonRect {
+                left: 220.0,
+                right: 100.0,
+                ..rect
+            }
+        ));
+        assert!(!is_point_in_client_rect(
+            240,
+            330,
+            ClientButtonRect {
+                device_pixel_ratio: f64::NAN,
+                ..rect
+            }
+        ));
+
+        // 経過時間が 800ms 等の期限を超過したクリックは拒否されること
+        let guard = PhysicalInputGuard::new();
+        guard.set_hooks_active(true);
+        assert_eq!(
+            guard.record_mouse_event(MOUSE_MSG_LBUTTONUP, 0),
+            InputValidation::PhysicalAllowed
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let err = guard
+            .consume_physical_confirmation(5, true)
+            .expect_err("expired click outside time window must fail");
+        assert!(err.contains("有効期限"), "err={err}");
     }
 }

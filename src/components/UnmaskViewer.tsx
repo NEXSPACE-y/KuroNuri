@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { type MouseEvent, useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { UiMessages } from "../i18n/messages";
@@ -120,14 +120,27 @@ export default function UnmaskViewer({
     };
   }, [clearViewer]);
 
-  const handleReveal = async () => {
+  const extractButtonRect = (e: MouseEvent<HTMLButtonElement>) => {
+    const r = e.currentTarget.getBoundingClientRect();
+    return {
+      left: r.left,
+      top: r.top,
+      right: r.right,
+      bottom: r.bottom,
+      device_pixel_ratio: window.devicePixelRatio || 1,
+    };
+  };
+
+  const handleReveal = async (e: MouseEvent<HTMLButtonElement>) => {
     if (!maskedInput.trim() || !oneTimeConfirmed || busy) return;
+    const buttonRect = extractButtonRect(e);
     const epoch = clearEpochRef.current;
     setBusy(true);
     try {
       const restored = await invoke<string>("unmask_text_in_viewer", {
         maskedText: maskedInput,
         oneTimeConfirmed,
+        buttonRect,
       });
       if (
         clearEpochRef.current !== epoch ||
@@ -140,27 +153,29 @@ export default function UnmaskViewer({
       setViewerCountdown(VIEWER_AUTO_CLEAR_SECS);
       setOneTimeConfirmed(false);
       onVaultUpdated();
-    } catch (e) {
+    } catch (err) {
       clearViewer(false);
-      onStatusMessage(String(e), true);
+      onStatusMessage(String(err), true);
     } finally {
       setBusy(false);
     }
   };
 
-  const handleCopy = async () => {
+  const handleCopy = async (e: MouseEvent<HTMLButtonElement>) => {
     if (!maskedInput.trim() || !oneTimeConfirmed || busy) return;
+    const buttonRect = extractButtonRect(e);
     setBusy(true);
     try {
       const secs = await invoke<number>("copy_unmasked_with_auto_clear", {
         maskedText: maskedInput,
         oneTimeConfirmed,
+        buttonRect,
       });
       setOneTimeConfirmed(false);
       setCountdown(secs);
       onVaultUpdated();
-    } catch (e) {
-      onStatusMessage(String(e), true);
+    } catch (err) {
+      onStatusMessage(String(err), true);
     } finally {
       setBusy(false);
     }
@@ -200,14 +215,14 @@ export default function UnmaskViewer({
         <button
           className="btn btn-primary"
           disabled={busy || !oneTimeConfirmed}
-          onClick={() => void handleReveal()}
+          onClick={(e) => void handleReveal(e)}
         >
           {t.unmaskRevealBtn}
         </button>
         <button
           className="btn btn-warning"
           disabled={busy || !oneTimeConfirmed}
-          onClick={() => void handleCopy()}
+          onClick={(e) => void handleCopy(e)}
         >
           {t.unmaskCopyBtn}
         </button>

@@ -15,10 +15,10 @@ use os::clipboard::{
     write_clean_image, write_protected_text,
 };
 use os::hardening::{
-    ActivationListenerHandle, HardeningReport, PhysicalInputGuard, PhysicalInputMonitorHandle,
-    apply_cpu_affinity_only, apply_exclude_from_capture, apply_process_hardening_once,
-    global_physical_guard, is_window_capture_excluded_live, start_activation_listener,
-    start_physical_input_monitor,
+    ActivationListenerHandle, ClientButtonRect, HardeningReport, PhysicalInputGuard,
+    PhysicalInputMonitorHandle, apply_cpu_affinity_only, apply_exclude_from_capture,
+    apply_process_hardening_once, global_physical_guard, is_window_capture_excluded_live,
+    start_activation_listener, start_physical_input_monitor,
 };
 use os::hotkey::{HotkeyAction, HotkeyHandle, start_global_hotkeys};
 use os::tray::{
@@ -776,36 +776,35 @@ fn mask_clipboard_text_now(app: AppHandle) -> Result<TextMaskResponse, String> {
     mask_clipboard_text_internal(&app)
 }
 
-#[tauri::command]
-fn unmask_text_in_viewer(
-    app: AppHandle,
-    state: tauri::State<'_, AppState>,
-    masked_text: String,
+fn verify_protected_unmask_request(
+    app: &AppHandle,
+    state: &AppState,
     one_time_confirmed: bool,
-) -> Result<String, String> {
+    button_rect: ClientButtonRect,
+    action_label: &str,
+) -> Result<(), String> {
     if !one_time_confirmed {
         return Err("ワンタイム確認が選択されていません".to_string());
     }
     let excluded = state
         .hardening_report
         .lock()
-        .map(|r| r.window_capture_excluded)
-        .unwrap_or(false);
+        .map_err(|_| "要塞化状態ロック取得に失敗しました".to_string())?
+        .window_capture_excluded;
     if !excluded {
-        return Err(
-            "画面盗撮防止(WDA_EXCLUDEFROMCAPTURE)が適用されていないため表示を安全側で拒否しました"
-                .to_string(),
-        );
+        return Err(format!(
+            "画面盗撮防止(WDA_EXCLUDEFROMCAPTURE)が適用されていないため{action_label}を安全側で拒否しました"
+        ));
     }
 
     let win = app
         .get_webview_window("main")
-        .ok_or_else(|| "KuroNuri ウィンドウが取得できないためアンマスクを拒否しました".to_string())?;
+        .ok_or_else(|| format!("KuroNuri ウィンドウが取得できないため{action_label}を拒否しました"))?;
     #[cfg(windows)]
     let hwnd_raw: isize = win
         .hwnd()
         .map(|h| h.0 as isize)
-        .map_err(|e| format!("ウィンドウハンドル取得失敗のためアンマスクを拒否しました: {e}"))?;
+        .map_err(|e| format!("ウィンドウハンドル取得失敗のため{action_label}を拒否しました: {e}"))?;
     #[cfg(not(windows))]
     let hwnd_raw: isize = 0;
 
@@ -814,20 +813,33 @@ fn unmask_text_in_viewer(
         if let Ok(mut rep) = state.hardening_report.lock() {
             rep.window_capture_excluded = false;
         }
-        return Err(
-            "画面盗撮防止(WDA_EXCLUDEFROMCAPTURE)が現在ウィンドウで無効なため、表示を安全側で拒否しました"
-                .to_string(),
-        );
+        return Err(format!(
+            "画面盗撮防止(WDA_EXCLUDEFROMCAPTURE)が現在ウィンドウで無効なため、{action_label}を安全側で拒否しました"
+        ));
     }
 
     #[cfg(windows)]
     if !os::hardening::is_window_foreground(hwnd_raw) {
-        return Err("KuroNuri ウィンドウがアクティブではないためアンマスクを拒否しました".to_string());
+        return Err(format!(
+            "KuroNuri ウィンドウがアクティブではないため{action_label}を拒否しました"
+        ));
     }
-    // ウィンドウ矩形内の物理マウスクリック直前確認（移動・キー打鍵・領域外・偽装入力・フック未稼働はすべて拒否）
+    // ウィンドウ＋対象ボタン矩形内の直近 800ms 以内物理クリック確認（移動・キー打鍵・領域外・偽装入力・矩形外クリックを拒否）
     state
         .physical_guard
-        .consume_physical_click_in_window(2_000, true, hwnd_raw)?;
+        .consume_physical_click_in_window_rect(800, true, hwnd_raw, Some(button_rect))?;
+    Ok(())
+}
+
+#[tauri::command]
+fn unmask_text_in_viewer(
+    app: AppHandle,
+    state: tauri::State<'_, AppState>,
+    masked_text: String,
+    one_time_confirmed: bool,
+    button_rect: ClientButtonRect,
+) -> Result<String, String> {
+    verify_protected_unmask_request(&app, &state, one_time_confirmed, button_rect, "表示")?;
 
     let mut vault = state.vault.lock().map_err(|_| "Vaultロック失敗".to_string())?;
     let restored = vault.unmask_text(&masked_text)?;
@@ -840,28 +852,9 @@ fn copy_unmasked_with_auto_clear(
     state: tauri::State<'_, AppState>,
     masked_text: String,
     one_time_confirmed: bool,
+    button_rect: ClientButtonRect,
 ) -> Result<u64, String> {
-    if !one_time_confirmed {
-        return Err("ワンタイム確認が選択されていません".to_string());
-    }
-    let win = app
-        .get_webview_window("main")
-        .ok_or_else(|| "KuroNuri ウィンドウが取得できないためコピーを拒否しました".to_string())?;
-    #[cfg(windows)]
-    let hwnd_raw: isize = win
-        .hwnd()
-        .map(|h| h.0 as isize)
-        .map_err(|e| format!("ウィンドウハンドル取得失敗のためコピーを拒否しました: {e}"))?;
-    #[cfg(not(windows))]
-    let hwnd_raw: isize = 0;
-
-    #[cfg(windows)]
-    if !os::hardening::is_window_foreground(hwnd_raw) {
-        return Err("KuroNuri ウィンドウがアクティブではないためコピーを拒否しました".to_string());
-    }
-    state
-        .physical_guard
-        .consume_physical_click_in_window(2_000, true, hwnd_raw)?;
+    verify_protected_unmask_request(&app, &state, one_time_confirmed, button_rect, "コピー")?;
 
     let auto_clear_secs = state
         .config
