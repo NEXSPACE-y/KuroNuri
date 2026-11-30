@@ -571,9 +571,11 @@ fn update_config_inner(
         }
 
         *cfg = new_config.clone();
-        if let Ok(mut vault) = state.vault.lock() {
-            vault.set_ttl_secs(new_config.vault_ttl_secs);
-        }
+        let vault_purged = if let Ok(mut vault) = state.vault.lock() {
+            vault.set_ttl_secs(new_config.vault_ttl_secs)
+        } else {
+            false
+        };
         if let Ok(watch_opt) = state.watch_handle.lock() {
             if let Some(w) = watch_opt.as_ref() {
                 w.set_enabled(new_config.snipping_watch_enabled);
@@ -581,6 +583,9 @@ fn update_config_inner(
         }
         if let Ok(mut warnings) = state.startup_warnings.lock() {
             prune_startup_warnings_on_config_update(&mut warnings, hotkeys_changed);
+        }
+        if vault_purged {
+            let _ = app.emit("kuronuri://vault-cleared", ());
         }
     }
 

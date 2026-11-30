@@ -58,4 +58,5 @@ windows = { version = "0.58", features = [
 strip = "symbols"
 lto = true
 codegen-units = 1
+overflow-checks = true
 panic = "unwind"

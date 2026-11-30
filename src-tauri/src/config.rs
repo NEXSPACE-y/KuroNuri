@@ -125,7 +125,8 @@ impl AppConfig {
         }
         let raw = String::from_utf8(buf)
             .map_err(|e| format!("config.toml の UTF-8 デコードに失敗しました: {e}"))?;
-        let parsed: Self = toml::from_str(&raw)
+        let body = raw.strip_prefix('\u{FEFF}').unwrap_or(&raw);
+        let parsed: Self = toml::from_str(body)
             .map_err(|e| format!("config.toml のパースに失敗しました: {e}"))?;
         parsed.validate()?;
         Ok(parsed)
@@ -255,10 +256,12 @@ fn write_new_file_atomically(path: &Path, bytes: &[u8], label: &str) -> Result<(
         .open(path)
         .map_err(|e| format!("{label}ファイル作成に失敗しました: {e}"))?;
     if let Err(e) = f.write_all(bytes) {
+        drop(f);
         let _ = fs::remove_file(path);
         return Err(format!("{label}書き込みに失敗しました: {e}"));
     }
     if let Err(e) = f.sync_all() {
+        drop(f);
         let _ = fs::remove_file(path);
         return Err(format!("{label} の sync_all に失敗しました: {e}"));
     }
@@ -352,12 +355,8 @@ pub fn default_config_dir() -> PathBuf {
     } else {
         safe_user
     };
-    if let Some(base) = std::env::var_os("ProgramData").filter(|v| !v.is_empty()) {
-        return PathBuf::from(base).join("KuroNuri-User").join(suffix);
-    }
-    std::env::current_dir()
-        .unwrap_or_else(|_| PathBuf::from("."))
-        .join(format!(".kuronuri-{suffix}"))
+    // 共有フォルダ(%ProgramData%)や任意カレントディレクトリへのフォールバックを禁止し、ユーザー領域の一時配下のみを使う
+    std::env::temp_dir().join(format!("kuronuri-cfg-{suffix}"))
 }
 
 #[cfg(test)]
@@ -564,5 +563,28 @@ mod tests {
             toml::from_str::<AppConfig>(unknown_toml).is_err(),
             "unknown field must be rejected by deny_unknown_fields"
         );
+    }
+
+    #[test]
+    fn r30_aud2_config_bom_and_non_shared_fallback() {
+        let dir = std::env::temp_dir().join(format!(
+            "kuronuri_cfg_r30_bom_{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("config.toml");
+        fs::write(&path, "\u{FEFF}vault_ttl_secs = 420\n").expect("write BOM config");
+
+        let loaded = AppConfig::load_or_default(&path).expect("load UTF-8 BOM config.toml");
+        assert_eq!(loaded.vault_ttl_secs, 420);
+
+        let dir_resolved = default_config_dir();
+        assert!(
+            !dir_resolved.to_string_lossy().to_ascii_lowercase().contains("programdata"),
+            "default_config_dir must not use shared ProgramData: {:?}",
+            dir_resolved
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
