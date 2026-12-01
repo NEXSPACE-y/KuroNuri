@@ -175,8 +175,8 @@ $env:UV_THREADPOOL_SIZE = "4"
 npx.cmd tauri build --no-bundle
 ```
 
-* 生成バイナリ実測：`src-tauri\target\release\kuronuri.exe`（`12,476,928 bytes`）
-* 自動テスト実測：Rust 単体・統合 `117` 件 PASS（警告 `0` 件）＋ 静的セキュリティ監査 `7` 件 PASS（計 `124` 件）、`npm.cmd run build` 0 エラー、禁止パターン（新規 `unwrap_or(false)`・`#[allow`・`style=`・`.blur(` 等）新規 `0` 件
+* 生成バイナリ実測：`src-tauri\target\release\kuronuri.exe`（`12,507,136 bytes`）
+* 自動テスト実測：Rust 単体・統合 `123` 件 PASS（警告 `0` 件）＋ 静的セキュリティ監査 `8` 件 PASS（計 `131` 件）、`npm.cmd run build` 0 エラー、禁止パターン（新規 `unwrap_or(false)`・`#[allow`・`style=`・`.blur(` 等）新規 `0` 件
 * 要塞化自己診断（`--self-check-hardening`）：`cpu_affinity_applied: true`（`4/6 cores`）、`dynamic_code_acg: true`、`signature_policy: true`、`extension_point_disable: true`、`image_load_policy: true`、`process_dacl_hardened: true`、`d3d11_after_hardening_ok: true`（`2` アダプタ）、`ocr_after_hardening_ok: true`、`vault_lock_after_hardening_ok: true`、`notes: []`（実行前後とも残存 `kuronuri` プロセス `0` 件）
   * ※ 非対話シェル環境ではデスクトップセッション権限制約により `capture_after_hardening_ok: false`（DXGI `DuplicateOutput` / GDI `BitBlt` ともに `0x80070005`、今回はマルチモニター `0/2` を検出）となり、`AUD-89` で厳格化した自己診断の終了コード判定により期待通り終了コード `1` を返却しました（通常デスクトップセッションでの起動・キャプチャ・UI 操作・自己診断再実行等の対話 GUI E2E は未検証です）。
 
@@ -236,9 +236,10 @@ npx.cmd tauri build --no-bundle
 
 ## 変更差分監査（Phase R35〜R38 対象）25 件是正サマリ（Phase R40〜R42）
 
-Phase R35〜R38 の変更差分に対する敵対的コード監査で検出した 25 件（重大 1 / 高 9 / 中 8 / 低 7）の是正を順次実施しています。
+Phase R35〜R38 の変更差分に対する敵対的コード監査で検出した 25 件（重大 1 / 高 9 / 中 8 / 低 7）の是正を全 3 フェーズで完了しています（自動テスト・静的監査・リリースビルド実測済み／実デスクトップ GUI E2E は未検証）。
 
 | Phase | ブランチ | 統合コミット | 対象ファイル・是正件数 |
 | :--- | :--- | :--- | :--- |
 | **Phase R40** | `feature/r40-diff-audit-os-core` | `ef5fa77` | `clipboard.rs`, `lib.rs`, `capture.rs`, `text_masker.rs`, `detector_ai.rs`, `ocr_detector.rs`（12 件 / Rust テスト `122 + 7` 件 PASS） |
-| **Phase R41** | `feature/r41-diff-audit-config-t08-frontend` | 本コミット | `config.rs`, `encrypted_dict.rs`, `security_audit.rs`, `App.tsx`, `SettingsPanel.tsx`, `ImageEditor.tsx`（13 件 / `npm.cmd run build` + Rust テスト `123 + 8` 件 PASS） |
+| **Phase R41** | `feature/r41-diff-audit-config-t08-frontend` | `a836143` | `config.rs`, `encrypted_dict.rs`, `security_audit.rs`, `App.tsx`, `SettingsPanel.tsx`, `ImageEditor.tsx`（13 件 / `npm.cmd run build` + Rust テスト `123 + 8` 件 PASS） |
+| **Phase R42** | `feature/r42-diff-audit-release-evidence` | 本コミット | 最終検証（`123 + 8 = 131` 件 PASS / 禁止パターン新規 0 件）・`kuronuri.exe`（`12,507,136 bytes`）再ビルド・`--self-check-hardening` 実測・証跡更新 |
