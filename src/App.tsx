@@ -1,4 +1,11 @@
-import { type KeyboardEvent as ReactKeyboardEvent, useCallback, useEffect, useRef, useState } from "react";
+import {
+  type KeyboardEvent as ReactKeyboardEvent,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import ImageEditor from "./components/ImageEditor";
@@ -47,7 +54,8 @@ export default function App() {
   const [snippingModalError, setSnippingModalError] = useState<string | null>(null);
   const [snippingModalBusy, setSnippingModalBusy] = useState(false);
   const [quickBusy, setQuickBusy] = useState(false);
-  const [settingsBusy, setSettingsBusy] = useState(false);
+  const [configSaveCount, setConfigSaveCount] = useState(0);
+  const configSaveBusy = configSaveCount > 0;
 
   const configReqSeqRef = useRef(0);
   const vaultStatsSeqRef = useRef(0);
@@ -216,7 +224,7 @@ export default function App() {
     }
   }, [activeTab, fetchLatestConfig, refreshHardening, refreshStartupWarnings]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!showSnippingModal) return;
     prevFocusedElRef.current = document.activeElement as HTMLElement | null;
     modalAckBtnRef.current?.focus();
@@ -267,16 +275,27 @@ export default function App() {
     return () => window.removeEventListener("keydown", onModalKeyDown);
   }, [showSnippingModal, snippingModalBusy]);
 
+  const runConfigUpdate = useCallback(
+    async (newConfig: AppConfig): Promise<AppConfig> => {
+      setConfigSaveCount((c) => c + 1);
+      try {
+        const saved = await invoke<AppConfig>("update_config", { newConfig });
+        handleConfigUpdated(saved);
+        void refreshStartupWarnings();
+        return saved;
+      } finally {
+        setConfigSaveCount((c) => Math.max(0, c - 1));
+      }
+    },
+    [handleConfigUpdated, refreshStartupWarnings]
+  );
+
   const handleQuickToggleLang = async () => {
-    if (quickBusy || settingsBusy || !configLoaded) return;
+    if (quickBusy || configSaveBusy || !configLoaded) return;
     const nextLang = config.language === "jp" ? "en" : "jp";
     setQuickBusy(true);
     try {
-      const saved = await invoke<AppConfig>("update_config", {
-        newConfig: { ...config, language: nextLang },
-      });
-      handleConfigUpdated(saved);
-      void refreshStartupWarnings();
+      await runConfigUpdate({ ...config, language: nextLang });
     } catch (e) {
       showStatus(String(e), true);
     } finally {
@@ -404,7 +423,7 @@ export default function App() {
           </button>
           <button
             className="btn btn-secondary btn-sm"
-            disabled={quickBusy || settingsBusy || !configLoaded}
+            disabled={quickBusy || configSaveBusy || !configLoaded}
             onClick={() => void handleQuickToggleLang()}
           >
             {t.langToggle}
@@ -427,7 +446,7 @@ export default function App() {
             id={`tab-${tab}`}
             role="tab"
             aria-selected={activeTab === tab}
-            aria-controls={`tabpanel-${tab}`}
+            aria-controls={activeTab === tab ? `tabpanel-${tab}` : undefined}
             tabIndex={activeTab === tab ? 0 : -1}
             className={`tab-btn ${activeTab === tab ? "active" : ""}`}
             onClick={() => setActiveTab(tab)}
@@ -466,58 +485,58 @@ export default function App() {
         </div>
       )}
 
-      <main
-        className="main-content"
-        role="tabpanel"
-        id={`tabpanel-${activeTab}`}
-        aria-labelledby={`tab-${activeTab}`}
-        aria-hidden={showSnippingModal || undefined}
-      >
-        {activeTab === "editor" && (
-          <ImageEditor
-            t={t}
-            config={config}
-            captureBusy={quickBusy}
-            onStartCapture={() => void handleQuickNativeCapture()}
-            onStatusMessage={showStatus}
-          />
-        )}
-        {activeTab === "secure_input" && (
-          <SecureInput
-            t={t}
-            vaultClearSeq={vaultClearSeq}
-            onStatusMessage={showStatus}
-            onVaultUpdated={() => void refreshVaultStats()}
-          />
-        )}
-        {activeTab === "unmask" && (
-          <UnmaskViewer
-            t={t}
-            vaultStats={vaultStats}
-            vaultClearSeq={vaultClearSeq}
-            onStatusMessage={showStatus}
-            onVaultUpdated={() => void refreshVaultStats()}
-          />
-        )}
-        {activeTab === "settings" && (
-          <SettingsPanel
-            t={t}
-            config={config}
-            configLoaded={configLoaded}
-            configLoadError={configLoadError}
-            quickBusy={quickBusy}
-            hardening={hardening}
-            onBusyChange={setSettingsBusy}
-            onConfigUpdated={handleConfigUpdated}
-            onRetryLoadConfig={() => void fetchLatestConfig()}
-            onStatusMessage={showStatus}
-            onShowSnippingWarning={() => {
-              setSnippingModalError(null);
-              setShowSnippingModal(true);
-            }}
-            onWarningsUpdated={() => void refreshStartupWarnings()}
-          />
-        )}
+      <main className="main-content" aria-hidden={showSnippingModal || undefined}>
+        <div
+          role="tabpanel"
+          id={`tabpanel-${activeTab}`}
+          aria-labelledby={`tab-${activeTab}`}
+        >
+          {activeTab === "editor" && (
+            <ImageEditor
+              t={t}
+              config={config}
+              captureBusy={quickBusy}
+              onStartCapture={() => void handleQuickNativeCapture()}
+              onStatusMessage={showStatus}
+            />
+          )}
+          {activeTab === "secure_input" && (
+            <SecureInput
+              t={t}
+              vaultClearSeq={vaultClearSeq}
+              onStatusMessage={showStatus}
+              onVaultUpdated={() => void refreshVaultStats()}
+            />
+          )}
+          {activeTab === "unmask" && (
+            <UnmaskViewer
+              t={t}
+              vaultStats={vaultStats}
+              vaultClearSeq={vaultClearSeq}
+              onStatusMessage={showStatus}
+              onVaultUpdated={() => void refreshVaultStats()}
+            />
+          )}
+          {activeTab === "settings" && (
+            <SettingsPanel
+              t={t}
+              config={config}
+              configLoaded={configLoaded}
+              configLoadError={configLoadError}
+              quickBusy={quickBusy}
+              configSaveBusy={configSaveBusy}
+              hardening={hardening}
+              onSaveConfig={runConfigUpdate}
+              onRetryLoadConfig={() => void fetchLatestConfig()}
+              onStatusMessage={showStatus}
+              onShowSnippingWarning={() => {
+                setSnippingModalError(null);
+                setShowSnippingModal(true);
+              }}
+              onWarningsUpdated={() => void refreshStartupWarnings()}
+            />
+          )}
+        </div>
       </main>
 
       {showSnippingModal && (

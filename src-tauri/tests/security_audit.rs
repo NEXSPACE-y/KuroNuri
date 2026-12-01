@@ -60,6 +60,153 @@ fn has_ident_paren_or_opt_call(text: &str, ident: &str) -> bool {
     false
 }
 
+fn has_js_forbidden_call_or_ref(text: &str, ident: &str) -> bool {
+    let bytes = text.as_bytes();
+    for (idx, _) in text.match_indices(ident) {
+        let prev_ok = idx == 0 || {
+            let b = bytes[idx - 1];
+            !b.is_ascii_alphanumeric() && b != b'_' && b != b'$'
+        };
+        if !prev_ok {
+            continue;
+        }
+        let prev_non_ws = text[..idx].trim_end().as_bytes().last().copied();
+        let after = text[idx + ident.len()..].trim_start();
+        let after_ok = after.starts_with('(')
+            || after.starts_with("?.")
+            || after.starts_with('`')
+            || after.starts_with(".call")
+            || after.starts_with(".apply")
+            || after.starts_with(".bind")
+            || (matches!(prev_non_ws, Some(b'(' | b',')) && after.starts_with(')'));
+        if after_ok {
+            return true;
+        }
+    }
+    false
+}
+
+fn try_skip_rust_char_literal(src: &str, bytes: &[u8], i: usize) -> Option<usize> {
+    let len = bytes.len();
+    if bytes[i] != b'\'' || i + 2 >= len || bytes[i + 1] == b'\n' {
+        return None;
+    }
+    if bytes[i + 1] == b'\\' {
+        let esc_len = src[i + 2..].chars().next().map_or(1, char::len_utf8);
+        let mut scan = (i + 2 + esc_len).min(len);
+        let limit = (i + 20).min(len);
+        while scan < limit && bytes[scan] != b'\n' {
+            if bytes[scan] == b'\'' {
+                return Some(scan + 1);
+            }
+            let ch_len = src[scan..].chars().next().map_or(1, char::len_utf8);
+            scan += ch_len;
+        }
+        return None;
+    }
+    if let Some(ch) = src[i + 1..].chars().next() {
+        let after_ch = i + 1 + ch.len_utf8();
+        if after_ch < len && bytes[after_ch] == b'\'' {
+            return Some(after_ch + 1);
+        }
+    }
+    None
+}
+
+fn is_cfg_test_attribute(compact_attr: &str) -> bool {
+    if compact_attr == "cfg(test)" {
+        return true;
+    }
+    let Some(inner) = compact_attr
+        .strip_prefix("cfg(all(")
+        .and_then(|s| s.strip_suffix("))"))
+    else {
+        return false;
+    };
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (idx, ch) in inner.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                if &inner[start..idx] == "test" {
+                    return true;
+                }
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    &inner[start..] == "test"
+}
+
+fn parse_cfg_test_attr_end(rust_code: &str, bytes: &[u8], start: usize) -> Option<usize> {
+    let len = bytes.len();
+    if start + 1 >= len || bytes[start] != b'#' || bytes[start + 1] != b'[' {
+        return None;
+    }
+    let mut j = start + 2;
+    let mut depth = 1usize;
+    let mut compact_inner = String::new();
+    while j < len && depth > 0 {
+        if bytes[j] == b'"' {
+            let s_start = j;
+            j += 1;
+            while j < len {
+                if bytes[j] == b'\\' && j + 1 < len {
+                    let nl = rust_code[j + 1..].chars().next().map_or(1, char::len_utf8);
+                    j = (j + 1 + nl).min(len);
+                    continue;
+                }
+                if bytes[j] == b'"' {
+                    j += 1;
+                    break;
+                }
+                j += rust_code[j..].chars().next().map_or(1, char::len_utf8);
+            }
+            compact_inner.push_str(&rust_code[s_start..j]);
+            continue;
+        }
+        let mut raw_tmp = String::new();
+        if let Some(nr) = try_skip_rust_raw_string(rust_code, bytes, j, &mut raw_tmp) {
+            compact_inner.push_str(&raw_tmp);
+            j = nr;
+            continue;
+        }
+        if let Some(nc) = try_skip_rust_char_literal(rust_code, bytes, j) {
+            compact_inner.push_str(&rust_code[j..nc]);
+            j = nc;
+            continue;
+        }
+        if bytes[j] == b'[' {
+            depth += 1;
+            compact_inner.push('[');
+            j += 1;
+            continue;
+        }
+        if bytes[j] == b']' {
+            depth -= 1;
+            if depth == 0 {
+                let end = j + 1;
+                if is_cfg_test_attribute(&compact_inner) {
+                    return Some(end);
+                }
+                return None;
+            }
+            compact_inner.push(']');
+            j += 1;
+            continue;
+        }
+        let ch = rust_code[j..].chars().next().unwrap();
+        if !ch.is_ascii_whitespace() {
+            compact_inner.push(ch);
+        }
+        j += ch.len_utf8();
+    }
+    None
+}
+
 fn strip_cfg_test_module(rust_code: &str) -> String {
     let bytes = rust_code.as_bytes();
     let len = bytes.len();
@@ -89,10 +236,22 @@ fn strip_cfg_test_module(rust_code: &str) -> String {
             i = next_i;
             continue;
         }
-        if rust_code[i..].starts_with("#[cfg(test)]") {
-            let mut scan = i + "#[cfg(test)]".len();
+        if let Some(next_i) = try_skip_rust_char_literal(rust_code, bytes, i) {
+            out.push_str(&rust_code[i..next_i]);
+            i = next_i;
+            continue;
+        }
+        if let Some(attr_end) = parse_cfg_test_attr_end(rust_code, bytes, i) {
+            for ch in rust_code[i..attr_end].chars() {
+                if ch == '\n' {
+                    out.push('\n');
+                }
+            }
+            let mut scan = attr_end;
             let mut brace_depth = 0usize;
             let mut started_braces = false;
+            let mut paren_depth = 0usize;
+            let mut bracket_depth = 0usize;
             while scan < len {
                 if bytes[scan] == b'"' {
                     scan += 1;
@@ -121,8 +280,39 @@ fn strip_cfg_test_module(rust_code: &str) -> String {
                     scan = next_r;
                     continue;
                 }
+                if let Some(next_c) = try_skip_rust_char_literal(rust_code, bytes, scan) {
+                    for ch in rust_code[scan..next_c].chars() {
+                        if ch == '\n' {
+                            out.push('\n');
+                        }
+                    }
+                    scan = next_c;
+                    continue;
+                }
                 if bytes[scan] == b'\n' {
                     out.push('\n');
+                }
+                if !started_braces {
+                    if bytes[scan] == b'(' {
+                        paren_depth += 1;
+                        scan += 1;
+                        continue;
+                    }
+                    if bytes[scan] == b')' {
+                        paren_depth = paren_depth.saturating_sub(1);
+                        scan += 1;
+                        continue;
+                    }
+                    if bytes[scan] == b'[' {
+                        bracket_depth += 1;
+                        scan += 1;
+                        continue;
+                    }
+                    if bytes[scan] == b']' {
+                        bracket_depth = bracket_depth.saturating_sub(1);
+                        scan += 1;
+                        continue;
+                    }
                 }
                 if bytes[scan] == b'{' {
                     brace_depth += 1;
@@ -138,7 +328,11 @@ fn strip_cfg_test_module(rust_code: &str) -> String {
                     }
                     continue;
                 }
-                if bytes[scan] == b';' && !started_braces {
+                if bytes[scan] == b';'
+                    && !started_braces
+                    && paren_depth == 0
+                    && bracket_depth == 0
+                {
                     scan += 1;
                     break;
                 }
@@ -605,7 +799,7 @@ fn t08_security_audit_passes_all_static_checks() {
     );
     let styles_css_raw =
         fs::read_to_string(repo_root.join("src/styles.css")).expect("read styles.css");
-    let styles_css = strip_comments_preserving_lines(&styles_css_raw, true);
+    let styles_css = strip_css_comments_preserving_lines(&styles_css_raw);
     let styles_compact = strip_ascii_whitespace(&styles_css.to_ascii_lowercase());
     assert!(
         styles_css.contains("@media print") && styles_compact.contains("display:none"),
@@ -743,12 +937,13 @@ fn t08_security_audit_passes_all_static_checks() {
     assert!(!web_files.is_empty(), "Web ソースファイルが走査されていません");
     for path in &web_files {
         let content = fs::read_to_string(path).expect("read web source");
-        let is_css = matches!(
-            path.extension().and_then(|e| e.to_str()),
-            Some("css" | "scss")
-        );
+        let ext = path.extension().and_then(|e| e.to_str());
+        let is_css = matches!(ext, Some("css" | "scss"));
+        let is_html = matches!(ext, Some("html" | "htm"));
         let stripped = if is_css {
             strip_css_comments_preserving_lines(&content)
+        } else if is_html {
+            strip_comments_preserving_lines_with_mode(&content, CommentStripMode::Html)
         } else {
             strip_comments_preserving_lines(&content, true)
         };
@@ -862,11 +1057,42 @@ fn has_rust_attr_link(compact: &str) -> bool {
     let len = bytes.len();
     let mut i = 0usize;
     while i + 1 < len {
-        if bytes[i] == b'#' && bytes[i + 1] == b'[' {
-            let start = i + 2;
+        let start_opt = if bytes[i] == b'#' && bytes[i + 1] == b'[' {
+            Some(i + 2)
+        } else if bytes[i] == b'#' && i + 2 < len && bytes[i + 1] == b'!' && bytes[i + 2] == b'[' {
+            Some(i + 3)
+        } else {
+            None
+        };
+        if let Some(start) = start_opt {
             let mut depth = 1usize;
             let mut j = start;
             while j < len && depth > 0 {
+                if bytes[j] == b'"' {
+                    j += 1;
+                    while j < len {
+                        if bytes[j] == b'\\' && j + 1 < len {
+                            let nl = compact[j + 1..].chars().next().map_or(1, char::len_utf8);
+                            j = (j + 1 + nl).min(len);
+                            continue;
+                        }
+                        if bytes[j] == b'"' {
+                            j += 1;
+                            break;
+                        }
+                        j += compact[j..].chars().next().map_or(1, char::len_utf8);
+                    }
+                    continue;
+                }
+                let mut dummy = String::new();
+                if let Some(nr) = try_skip_rust_raw_string(compact, bytes, j, &mut dummy) {
+                    j = nr;
+                    continue;
+                }
+                if let Some(nc) = try_skip_rust_char_literal(compact, bytes, j) {
+                    j = nc;
+                    continue;
+                }
                 if bytes[j] == b'[' {
                     depth += 1;
                 } else if bytes[j] == b']' {
@@ -1076,9 +1302,12 @@ fn check_forbidden_web_source(stripped: &str, is_css: bool, path: &Path) {
     let compact = strip_ascii_whitespace(stripped);
     if !is_css {
         assert!(
-            !has_ident_paren_or_opt_call(&collapsed, "fetch")
-                && !has_ident_paren_or_opt_call(&collapsed, "Function")
-                && !has_ident_paren_or_opt_call(&collapsed, "eval")
+            !has_js_forbidden_call_or_ref(&collapsed, "fetch")
+                && !has_js_forbidden_call_or_ref(&collapsed, "Function")
+                && !has_js_forbidden_call_or_ref(&collapsed, "eval")
+                && !has_js_forbidden_call_or_ref(&compact, "fetch")
+                && !has_js_forbidden_call_or_ref(&compact, "Function")
+                && !has_js_forbidden_call_or_ref(&compact, "eval")
                 && !has_ident_paren_or_opt_call(&collapsed, "import")
                 && !has_compact_call(&compact, "fetch(")
                 && !has_compact_call(&compact, "fetch?.(")
@@ -1088,15 +1317,15 @@ fn check_forbidden_web_source(stripped: &str, is_css: bool, path: &Path) {
             path.display()
         );
         for forbidden_compact in [
-            "window[\"fetch\"]",
-            "window['fetch']",
-            "window[`fetch`]",
-            "globalThis[\"fetch\"]",
-            "globalThis['fetch']",
-            "globalThis[`fetch`]",
-            "self[\"fetch\"]",
-            "self['fetch']",
-            "self[`fetch`]",
+            "[\"fetch\"]",
+            "['fetch']",
+            "[`fetch`]",
+            "[\"eval\"]",
+            "['eval']",
+            "[`eval`]",
+            "[\"Function\"]",
+            "['Function']",
+            "[`Function`]",
             ",eval)(",
             "eval?.(",
             "XMLHttpRequest",
@@ -1139,11 +1368,6 @@ fn check_forbidden_web_source(stripped: &str, is_css: bool, path: &Path) {
             );
         }
     }
-    assert!(
-        !has_rust_attr_link(&compact),
-        "cfg_attr 等を介した禁止 Rust FFI #[...link(...)] 属性が {} に存在します",
-        path.display()
-    );
     let compact_lower = compact.to_ascii_lowercase();
     for forbidden_blur in ["blur(", "gaussian", "ctx.filter"] {
         assert!(
@@ -1200,12 +1424,71 @@ fn try_skip_rust_raw_string(src: &str, bytes: &[u8], i: usize, out: &mut String)
     Some(len)
 }
 
-fn is_js_regex_start_context(out: &str) -> bool {
+fn is_jsx_closing_slash(src: &str, i: usize, out: &str) -> bool {
+    if !out.trim_end().ends_with('<') {
+        return false;
+    }
+    let bytes = src.as_bytes();
+    let mut k = i + 1;
+    while k < bytes.len() {
+        let b = bytes[k];
+        if b == b'>' {
+            return true;
+        }
+        if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$' | b'.' | b'-' | b':') {
+            k += 1;
+            continue;
+        }
+        return false;
+    }
+    false
+}
+
+fn is_control_paren_close(out: &str) -> bool {
+    let trimmed = out.trim_end();
+    if !trimmed.ends_with(')') {
+        return false;
+    }
+    let bytes = trimmed.as_bytes();
+    let mut depth = 0usize;
+    let mut open_idx = None;
+    for idx in (0..bytes.len()).rev() {
+        match bytes[idx] {
+            b')' => depth += 1,
+            b'(' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    open_idx = Some(idx);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some(oi) = open_idx else {
+        return false;
+    };
+    let before = trimmed[..oi].trim_end();
+    if let Some(word) = before
+        .rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .next()
+    {
+        return matches!(word, "if" | "while" | "for" | "with");
+    }
+    false
+}
+
+fn is_js_regex_start_context(src: &str, i: usize, out: &str) -> bool {
     let trimmed = out.trim_end();
     let Some(last) = trimmed.chars().next_back() else {
         return true;
     };
-    // `'<'` の直後は JSX/TSX 閉じタグ `</tag>` の可能性があるため正規表現開始トリガーに含めない
+    if last == '<' {
+        return !is_jsx_closing_slash(src, i, out);
+    }
+    if last == ')' {
+        return is_control_paren_close(out);
+    }
     if matches!(
         last,
         '=' | '(' | ',' | ':' | '[' | '!' | '&' | '|' | '?' | ';' | '{' | '}' | '+' | '-' | '*' | '%' | '^' | '~' | '>'
@@ -1216,7 +1499,22 @@ fn is_js_regex_start_context(out: &str) -> bool {
         .rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_')
         .next()
     {
-        return matches!(word, "return" | "throw" | "case" | "typeof" | "void" | "delete" | "await" | "yield" | "in" | "instanceof");
+        return matches!(
+            word,
+            "return"
+                | "throw"
+                | "case"
+                | "typeof"
+                | "void"
+                | "delete"
+                | "await"
+                | "yield"
+                | "in"
+                | "instanceof"
+                | "else"
+                | "do"
+                | "of"
+        );
     }
     false
 }
@@ -1226,7 +1524,7 @@ fn try_scan_js_regex_literal(src: &str, bytes: &[u8], i: usize, out: &mut String
     if i + 1 >= len || bytes[i] != b'/' || matches!(bytes[i + 1], b'/' | b'*') {
         return None;
     }
-    if !is_js_regex_start_context(out) {
+    if !is_js_regex_start_context(src, i, out) {
         return None;
     }
     let mut scan = i + 1;
@@ -1276,6 +1574,7 @@ enum CommentStripMode {
     Rust,
     JsTs,
     Css,
+    Html,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1285,12 +1584,48 @@ enum ScanCtx {
     Template,
 }
 
+fn strip_html_comments_preserving_lines(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0usize;
+    let mut in_comment = false;
+    while i < len {
+        if in_comment {
+            if src[i..].starts_with("-->") {
+                in_comment = false;
+                i += 3;
+                continue;
+            }
+            if bytes[i] == b'\n' {
+                out.push('\n');
+            }
+            i += src[i..].chars().next().map_or(1, char::len_utf8);
+            continue;
+        }
+        if src[i..].starts_with("<!--") {
+            in_comment = true;
+            i += 4;
+            continue;
+        }
+        let ch = src[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 fn strip_comments_preserving_lines_with_mode(src: &str, mode: CommentStripMode) -> String {
+    if mode == CommentStripMode::Html {
+        return strip_html_comments_preserving_lines(src);
+    }
     let bytes = src.as_bytes();
     let len = bytes.len();
     let mut out = String::with_capacity(len);
     let mut i = 0usize;
     let mut block_depth = 0usize;
+    let mut block_start = 0usize;
+    let mut out_len_at_block_start = 0usize;
     let mut in_line = false;
     let mut ctx_stack = vec![ScanCtx::Code {
         expr_brace_depth: 0,
@@ -1395,6 +1730,8 @@ fn strip_comments_preserving_lines_with_mode(src: &str, mode: CommentStripMode) 
                 }
                 if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
                     block_depth = 1;
+                    block_start = i;
+                    out_len_at_block_start = out.len();
                     i += 2;
                     continue;
                 }
@@ -1442,41 +1779,11 @@ fn strip_comments_preserving_lines_with_mode(src: &str, mode: CommentStripMode) 
                 }
                 if b == b'\'' {
                     if mode == CommentStripMode::Rust {
-                        // Rust のライフタイム ('a, 'de, 'static) を文字列誤認識しないよう、同一行内の短い文字リテラルのみ処理
-                        if i + 2 < len && bytes[i + 1] != b'\n' {
-                            if bytes[i + 1] == b'\\' {
-                                let esc_len =
-                                    src[i + 2..].chars().next().map_or(1, char::len_utf8);
-                                let mut scan = (i + 2 + esc_len).min(len);
-                                let limit = (i + 20).min(len);
-                                let mut end_q = None;
-                                while scan < limit && bytes[scan] != b'\n' {
-                                    if bytes[scan] == b'\'' {
-                                        end_q = Some(scan + 1);
-                                        break;
-                                    }
-                                    let ch_len =
-                                        src[scan..].chars().next().map_or(1, char::len_utf8);
-                                    scan += ch_len;
-                                }
-                                if let Some(eq) = end_q {
-                                    out.push_str(&src[i..eq]);
-                                    i = eq;
-                                    continue;
-                                }
-                            } else if let Some(ch) = src[i + 1..].chars().next() {
-                                let after_ch = i + 1 + ch.len_utf8();
-                                if after_ch < len && bytes[after_ch] == b'\'' {
-                                    let eq = after_ch + 1;
-                                    out.push_str(&src[i..eq]);
-                                    i = eq;
-                                    continue;
-                                }
-                            }
+                        if let Some(eq) = try_skip_rust_char_literal(src, bytes, i) {
+                            out.push_str(&src[i..eq]);
+                            i = eq;
+                            continue;
                         }
-                        out.push('\'');
-                        i += 1;
-                        continue;
                     } else {
                         ctx_stack.push(ScanCtx::Quote(b'\''));
                         out.push('\'');
@@ -1489,6 +1796,11 @@ fn strip_comments_preserving_lines_with_mode(src: &str, mode: CommentStripMode) 
                 i += ch.len_utf8();
             }
         }
+    }
+    if block_depth > 0 {
+        // 未閉鎖ブロックコメントによる EOF までの飲み込みを構造的に遮断（フェイルクローズ）
+        out.truncate(out_len_at_block_start);
+        out.push_str(&src[block_start..]);
     }
     out
 }
@@ -1599,4 +1911,73 @@ fn r36_aud3_security_audit_parser_and_checks_fixes() {
     assert!(has_rust_attr_link(&strip_ascii_whitespace("#[cfg_attr(windows, link(name = \"winhttp\"))]")));
     assert!(!has_rust_attr_link(&strip_ascii_whitespace("fn my_link(x: i32) {}")));
     assert!(strip_ascii_whitespace("(0, eval)(\"x\")").contains(",eval)("));
+}
+
+#[test]
+fn r41_diff_audit_security_audit_bypasses_blocked() {
+    // [B-1]: HTML 本文の /*・// で後続 script を消さないこと / 未閉鎖 /* はフェイルクローズ復元されること
+    let html_trick = "<p>/* http://example.com</p>\n<script>fetch(\"https://evil.example\");</script>";
+    let h1 = strip_comments_preserving_lines_with_mode(html_trick, CommentStripMode::Html);
+    assert!(h1.contains("fetch("), "HTML body swallowed script: {h1}");
+
+    let jsx_unclosed = "const el = <div>/*</div>;\nfetch(\"https://evil.example\");";
+    let h2 = strip_comments_preserving_lines(jsx_unclosed, true);
+    assert!(h2.contains("fetch("), "Unclosed /* swallowed EOF: {h2}");
+
+    // [B-1]: < / if (...) / else 後の正規表現リテラル内 /* をブロックコメントと誤認しないこと
+    for js_regex_case in [
+        "const ok = 0 < /[/*]/.source.length;\nfetch(\"https://evil.example\");",
+        "if (true) /[/*]/.test(\"a\");\nfetch(\"https://evil.example\");",
+        "if (false) {} else /[/*]/.test(\"a\");\nfetch(\"https://evil.example\");",
+    ] {
+        let s = strip_comments_preserving_lines(js_regex_case, true);
+        assert!(s.contains("fetch("), "Regex /* swallowed fetch: {s}");
+    }
+
+    // [B-2]: 文字リテラル '{'/'}/'"'・配列長 [u8; 4]・複合 #[cfg(all(test, windows))] を正しく切除/保持すること
+    let rust_complex = "\
+const Q: char = '\"';
+#[cfg(all(test, windows))]
+mod tests {
+    fn fake_helper(buf: [u8; 4]) {
+        let _a = '{';
+        let _b = '}';
+        CryptProtectData();
+        CryptUnprotectData();
+    }
+}
+pub fn prod_only() { let ok = 1; }";
+    let prod = strip_cfg_test_module(rust_complex);
+    assert!(!prod.contains("CryptProtectData"), "Test DPAPI leaked into prod: {prod}");
+    assert!(prod.contains("prod_only"), "Prod function truncated: {prod}");
+
+    // [B-5]: 文字列リテラル内 ']' や #![...] 内属性でも #[cfg_attr(..., link(...))] を検知すること
+    assert!(has_rust_attr_link(&strip_ascii_whitespace(
+        "#[cfg_attr(not(feature = \"]\"), link(name = \"winhttp\"))]"
+    )));
+    assert!(has_rust_attr_link(&strip_ascii_whitespace(
+        "#![cfg_attr(windows, link(name = \"wininet\"))]"
+    )));
+
+    // [B-6]: (eval)(...) / (0, fetch)(...) / タグ付きテンプレート fetch`...` / .call / 任意ブラケット参照
+    for call_expr in [
+        "(eval)(\"1\")",
+        "(0, fetch)(\"https://evil.example\")",
+        "fetch`https://evil.example`",
+        "fetch.call(globalThis, \"https://evil.example\")",
+    ] {
+        let collapsed = collapse_ascii_whitespace(call_expr);
+        assert!(
+            has_js_forbidden_call_or_ref(&collapsed, "fetch")
+                || has_js_forbidden_call_or_ref(&collapsed, "eval"),
+            "Bypassed call detection: {call_expr}"
+        );
+    }
+    let bracket_expr = strip_ascii_whitespace("window?.[\"fetch\"](\"x\")");
+    assert!(bracket_expr.contains("[\"fetch\"]"));
+
+    // [B-8]: CSS url(//...) が @media print 判定に影響しないこと
+    let css = ".x { background: url(//a); } @media print { body { display: none; } }";
+    let stripped_css = strip_css_comments_preserving_lines(css);
+    assert!(stripped_css.contains("@media print") && stripped_css.contains("display: none"));
 }

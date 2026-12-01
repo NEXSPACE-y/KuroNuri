@@ -10,9 +10,9 @@ interface Props {
   configLoaded: boolean;
   configLoadError: string | null;
   quickBusy: boolean;
+  configSaveBusy: boolean;
   hardening: HardeningReport | null;
-  onBusyChange?: (busy: boolean) => void;
-  onConfigUpdated: (cfg: AppConfig) => void;
+  onSaveConfig: (nextConfig: AppConfig) => Promise<AppConfig>;
   onRetryLoadConfig: () => void;
   onStatusMessage: (msg: string, isError?: boolean) => void;
   onShowSnippingWarning: () => void;
@@ -108,9 +108,9 @@ export default function SettingsPanel({
   configLoaded,
   configLoadError,
   quickBusy,
+  configSaveBusy,
   hardening,
-  onBusyChange,
-  onConfigUpdated,
+  onSaveConfig,
   onRetryLoadConfig,
   onStatusMessage,
   onShowSnippingWarning,
@@ -135,16 +135,6 @@ export default function SettingsPanel({
   const dictEpochRef = useRef(0);
   const dirtyKeysRef = useRef<Set<keyof AppConfig>>(new Set());
   const prevConfigRef = useRef<AppConfig>(config);
-
-  useEffect(() => {
-    onBusyChange?.(busy);
-  }, [busy, onBusyChange]);
-
-  useEffect(() => {
-    return () => {
-      onBusyChange?.(false);
-    };
-  }, [onBusyChange]);
 
   const patchDraft = <K extends keyof AppConfig>(key: K, value: AppConfig[K]) => {
     if (isConfigFieldEqual(value, config[key])) {
@@ -302,7 +292,7 @@ export default function SettingsPanel({
   };
 
   const handleSaveConfig = async () => {
-    if (busy || quickBusy || !configLoaded) return;
+    if (busy || quickBusy || configSaveBusy || !configLoaded) return;
     const { next, error } = validateAndBuildDraft(draft);
     if (error || !next) {
       onStatusMessage(error ?? t.valAiThreshold, true);
@@ -310,7 +300,7 @@ export default function SettingsPanel({
     }
     setBusy(true);
     try {
-      const saved = await invoke<AppConfig>("update_config", { newConfig: next });
+      const saved = await onSaveConfig(next);
       dirtyKeysRef.current.clear();
       if (mountedRef.current) {
         setDraft(saved);
@@ -320,7 +310,6 @@ export default function SettingsPanel({
         setThresholdInput(String(saved.ai_caution_threshold));
         setBlockSizeInput(String(saved.dummy_mosaic_block_size));
       }
-      onConfigUpdated(saved);
       onWarningsUpdated();
       if (saved.snipping_watch_enabled && !saved.snipping_autosave_warned) {
         onShowSnippingWarning();
@@ -377,7 +366,7 @@ export default function SettingsPanel({
   };
 
   const statusBadge = (ok: boolean) => (ok ? "ACTIVE" : "COMPAT_SKIP");
-  const configEditDisabled = busy || quickBusy || !configLoaded;
+  const configEditDisabled = busy || quickBusy || configSaveBusy || !configLoaded;
   const dictEditDisabled = busy || dictStatus === null || Boolean(dictStatus?.corrupted);
 
   return (
