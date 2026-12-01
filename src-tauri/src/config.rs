@@ -228,7 +228,44 @@ fn open_regular_file_for_read_or_missing(
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(0o400000);
+        #[cfg(any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        ))]
+        const LINUX_O_NOFOLLOW: i32 = 0o100000;
+        #[cfg(any(
+            target_arch = "x86",
+            target_arch = "x86_64",
+            target_arch = "riscv32",
+            target_arch = "riscv64",
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_arch = "sparc",
+            target_arch = "sparc64",
+            target_arch = "s390x",
+            target_arch = "loongarch64"
+        ))]
+        const LINUX_O_NOFOLLOW: i32 = 0o400000;
+        #[cfg(not(any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "x86",
+            target_arch = "x86_64",
+            target_arch = "riscv32",
+            target_arch = "riscv64",
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_arch = "sparc",
+            target_arch = "sparc64",
+            target_arch = "s390x",
+            target_arch = "loongarch64"
+        )))]
+        compile_error!("Unsupported Linux/Android architecture for O_NOFOLLOW");
+        opts.custom_flags(LINUX_O_NOFOLLOW);
     }
     #[cfg(any(
         target_os = "macos",
@@ -338,20 +375,48 @@ pub fn backup_corrupted_config(path: &Path) -> Result<Option<PathBuf>, String> {
     Ok(Some(backup_path))
 }
 
-fn join_homedrive_homepath(hd: &std::ffi::OsStr, hp: &std::ffi::OsStr) -> PathBuf {
+fn join_homedrive_homepath(hd: &std::ffi::OsStr, hp: &std::ffi::OsStr) -> Option<PathBuf> {
     let hd_s = hd.to_string_lossy();
     let hp_s = hp.to_string_lossy();
-    let trimmed_hd = hd_s.trim_end_matches(['\\', '/']);
+    let trimmed_hd = hd_s.trim().trim_end_matches(['\\', '/']);
+    let hd_bytes = trimmed_hd.as_bytes();
+    if hd_bytes.len() != 2 || !hd_bytes[0].is_ascii_alphabetic() || hd_bytes[1] != b':' {
+        return None;
+    }
     let trimmed_hp = hp_s.trim_start_matches(['\\', '/']);
     if trimmed_hp.is_empty() {
-        PathBuf::from(format!("{trimmed_hd}\\"))
+        Some(PathBuf::from(format!("{trimmed_hd}\\")))
     } else {
-        PathBuf::from(format!("{trimmed_hd}\\{trimmed_hp}"))
+        Some(PathBuf::from(format!("{trimmed_hd}\\{trimmed_hp}")))
+    }
+}
+
+fn trim_non_root_trailing_seps(dir: &Path) -> PathBuf {
+    let s = dir.to_string_lossy();
+    let mut trimmed = s.as_ref();
+    while trimmed.len() > 1 && trimmed.ends_with(['\\', '/']) {
+        if trimmed.len() == 3 && trimmed.as_bytes()[1] == b':' {
+            break;
+        }
+        trimmed = &trimmed[..trimmed.len() - 1];
+    }
+    PathBuf::from(trimmed)
+}
+
+fn fail_closed_fallback_dir() -> PathBuf {
+    #[cfg(windows)]
+    {
+        PathBuf::from(r"\\.\NUL\kuronuri-unsafe-fallback")
+    }
+    #[cfg(not(windows))]
+    {
+        PathBuf::from("/dev/null/kuronuri-unsafe-fallback")
     }
 }
 
 fn is_safe_fallback_config_dir(dir: &Path) -> bool {
-    match fs::symlink_metadata(dir) {
+    let target = trim_non_root_trailing_seps(dir);
+    match fs::symlink_metadata(&target) {
         Ok(meta) => {
             if meta.file_type().is_symlink() || !meta.is_dir() {
                 return false;
@@ -388,10 +453,9 @@ pub fn default_config_dir() -> PathBuf {
         std::env::var_os("HOMEDRIVE").filter(|v| !v.is_empty()),
         std::env::var_os("HOMEPATH").filter(|v| !v.is_empty()),
     ) {
-        return join_homedrive_homepath(&hd, &hp)
-            .join("AppData")
-            .join("Roaming")
-            .join("KuroNuri");
+        if let Some(base) = join_homedrive_homepath(&hd, &hp) {
+            return base.join("AppData").join("Roaming").join("KuroNuri");
+        }
     }
     let safe_user: String = std::env::var("USERNAME")
         .unwrap_or_else(|_| "localuser".to_string())
@@ -404,12 +468,19 @@ pub fn default_config_dir() -> PathBuf {
         safe_user
     };
     // 共有フォルダ(%ProgramData%)や任意カレントディレクトリへのフォールバックを禁止し、リパースポイント検証を通過した一時配下のみを使う
-    let base_tmp = std::env::temp_dir();
+    let base_tmp = trim_non_root_trailing_seps(&std::env::temp_dir());
+    if !is_safe_fallback_config_dir(&base_tmp) {
+        return fail_closed_fallback_dir();
+    }
     let candidate = base_tmp.join(format!("kuronuri-cfg-{suffix}"));
-    if is_safe_fallback_config_dir(&base_tmp) && is_safe_fallback_config_dir(&candidate) {
-        candidate
+    if is_safe_fallback_config_dir(&candidate) {
+        return candidate;
+    }
+    let pid_candidate = base_tmp.join(format!("kuronuri-cfg-pid-{}", std::process::id()));
+    if is_safe_fallback_config_dir(&pid_candidate) {
+        pid_candidate
     } else {
-        base_tmp.join(format!("kuronuri-cfg-pid-{}", std::process::id()))
+        fail_closed_fallback_dir()
     }
 }
 
@@ -647,11 +718,11 @@ mod tests {
         use std::ffi::OsStr;
         assert_eq!(
             join_homedrive_homepath(OsStr::new("C:"), OsStr::new("Users\\tester")),
-            PathBuf::from("C:\\Users\\tester")
+            Some(PathBuf::from("C:\\Users\\tester"))
         );
         assert_eq!(
             join_homedrive_homepath(OsStr::new("C:\\"), OsStr::new("\\Users\\tester")),
-            PathBuf::from("C:\\Users\\tester")
+            Some(PathBuf::from("C:\\Users\\tester"))
         );
         let dir = std::env::temp_dir().join(format!(
             "kuronuri_cfg_r36_fb_{}",
@@ -660,5 +731,27 @@ mod tests {
         let _ = fs::create_dir_all(&dir);
         assert!(is_safe_fallback_config_dir(&dir));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r41_diff_audit_homedrive_validation_and_trailing_slash_fallback() {
+        use std::ffi::OsStr;
+        assert_eq!(
+            join_homedrive_homepath(OsStr::new("\\"), OsStr::new("Users\\tester")),
+            None
+        );
+        assert_eq!(
+            join_homedrive_homepath(OsStr::new("relative"), OsStr::new("dir")),
+            None
+        );
+        assert_eq!(
+            join_homedrive_homepath(OsStr::new("\\\\server\\share"), OsStr::new("\\home")),
+            None
+        );
+        assert_eq!(
+            trim_non_root_trailing_seps(Path::new("C:\\Users\\user\\AppData\\Local\\Temp\\")),
+            PathBuf::from("C:\\Users\\user\\AppData\\Local\\Temp")
+        );
+        assert_eq!(trim_non_root_trailing_seps(Path::new("C:\\")), PathBuf::from("C:\\"));
     }
 }

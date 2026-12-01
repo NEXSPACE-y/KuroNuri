@@ -157,7 +157,8 @@ export default function ImageEditor({
       if (
         reqId !== previewReqSeqRef.current ||
         !mountedRef.current ||
-        document.visibilityState === "hidden"
+        document.visibilityState === "hidden" ||
+        previewPendingReloadRef.current
       ) {
         return;
       }
@@ -177,7 +178,11 @@ export default function ImageEditor({
       setOcrSuggestions([]);
       setVisibleTiers(createDefaultVisibleTiers());
     } catch (e) {
-      if (reqId === previewReqSeqRef.current && mountedRef.current) {
+      if (
+        reqId === previewReqSeqRef.current &&
+        mountedRef.current &&
+        !previewPendingReloadRef.current
+      ) {
         onStatusMessage(String(e), true);
       }
     } finally {
@@ -642,9 +647,9 @@ export default function ImageEditor({
       if (!preview || busy || e.isComposing) return;
       if (document.querySelector(".modal-backdrop")) return;
       const targetEl = e.target as HTMLElement | null;
-      const isInputOrControl = Boolean(
+      const isTextEditControl = Boolean(
         targetEl?.closest(
-          "textarea, select, [contenteditable='true'], input:not([type='color']):not([type='checkbox']):not([type='radio']):not([type='button']):not([type='submit'])"
+          "textarea, [contenteditable='true'], input:not([type='color']):not([type='checkbox']):not([type='radio']):not([type='button']):not([type='submit'])"
         )
       );
       const isInteractive = Boolean(
@@ -656,7 +661,7 @@ export default function ImageEditor({
           clearDragState();
           return;
         }
-        if (!isInputOrControl) {
+        if (!isTextEditControl) {
           e.preventDefault();
           void handleDiscard();
         }
@@ -676,7 +681,7 @@ export default function ImageEditor({
         !e.shiftKey &&
         !e.altKey &&
         e.key.toLowerCase() === "z" &&
-        !isInputOrControl
+        !isTextEditControl
       ) {
         e.preventDefault();
         handleUndo();

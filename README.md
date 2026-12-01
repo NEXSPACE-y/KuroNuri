@@ -240,4 +240,5 @@ Phase R35〜R38 の変更差分に対する敵対的コード監査で検出し�
 
 | Phase | ブランチ | 統合コミット | 対象ファイル・是正件数 |
 | :--- | :--- | :--- | :--- |
-| **Phase R40** | `feature/r40-diff-audit-os-core` | 本コミット | `clipboard.rs`, `lib.rs`, `capture.rs`, `text_masker.rs`, `detector_ai.rs`, `ocr_detector.rs`（12 件 / Rust テスト `122 + 7` 件 PASS） |
+| **Phase R40** | `feature/r40-diff-audit-os-core` | `ef5fa77` | `clipboard.rs`, `lib.rs`, `capture.rs`, `text_masker.rs`, `detector_ai.rs`, `ocr_detector.rs`（12 件 / Rust テスト `122 + 7` 件 PASS） |
+| **Phase R41** | `feature/r41-diff-audit-config-t08-frontend` | 本コミット | `config.rs`, `encrypted_dict.rs`, `security_audit.rs`, `App.tsx`, `SettingsPanel.tsx`, `ImageEditor.tsx`（13 件 / `npm.cmd run build` + Rust テスト `123 + 8` 件 PASS） |
