@@ -15,7 +15,8 @@ use windows::Win32::{
     },
     Graphics::Dxgi::Common::{
         DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, DXGI_MODE_ROTATION,
-        DXGI_MODE_ROTATION_ROTATE90, DXGI_MODE_ROTATION_ROTATE180, DXGI_MODE_ROTATION_ROTATE270,
+        DXGI_MODE_ROTATION_IDENTITY, DXGI_MODE_ROTATION_ROTATE90, DXGI_MODE_ROTATION_ROTATE180,
+        DXGI_MODE_ROTATION_ROTATE270,
     },
     Graphics::Dxgi::{
         CreateDXGIFactory1, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_DESC,
@@ -100,7 +101,26 @@ pub fn effective_rotation_code_with_dupl(
     desktop_w: u32,
     desktop_h: u32,
 ) -> u32 {
-    if matches!(dupl_rot_code, 0 | 1) && matches!(output_rot_code, 2..=4) {
+    let candidate_rot = if matches!(dupl_rot_code, 2..=4) {
+        dupl_rot_code
+    } else {
+        output_rot_code
+    };
+    if matches!(candidate_rot, 2 | 4) && desktop_w != desktop_h {
+        if tex_w == desktop_w && tex_h == desktop_h {
+            return 1;
+        }
+        if tex_w == desktop_h && tex_h == desktop_w {
+            return candidate_rot;
+        }
+    }
+    if dupl_rot_code == 1 {
+        return 1;
+    }
+    if matches!(dupl_rot_code, 2..=4) {
+        return dupl_rot_code;
+    }
+    if dupl_rot_code == 0 && output_rot_code == 3 {
         return 1;
     }
     effective_rotation_code(output_rot_code, tex_w, tex_h, desktop_w, desktop_h)
@@ -166,14 +186,16 @@ pub fn capture_virtual_desktop() -> Result<CapturedScreen, String> {
 
 #[cfg(windows)]
 fn rotation_to_code(rot: DXGI_MODE_ROTATION) -> u32 {
-    if rot == DXGI_MODE_ROTATION_ROTATE90 {
+    if rot == DXGI_MODE_ROTATION_IDENTITY {
+        1
+    } else if rot == DXGI_MODE_ROTATION_ROTATE90 {
         2
     } else if rot == DXGI_MODE_ROTATION_ROTATE180 {
         3
     } else if rot == DXGI_MODE_ROTATION_ROTATE270 {
         4
     } else {
-        1
+        0
     }
 }
 
@@ -647,5 +669,18 @@ mod tests {
         assert_eq!(effective_rotation_code_with_dupl(3, 0, 1920, 1080, 1920, 1080), 1);
         // dupl.Rotation が 3 (ROTATE180) のまま未回転テクスチャなら 180° 回転を維持する
         assert_eq!(effective_rotation_code_with_dupl(3, 3, 1920, 1080, 1920, 1080), 3);
+    }
+
+    #[test]
+    fn r40_diff_audit_rotation_unspecified_and_90deg_surface_dims() {
+        // 90°/270° で dupl_rot_code=UNSPECIFIED(0) / IDENTITY(1) でも未回転テクスチャ寸法 (1920x1080 vs 1080x1920) なら回転を補完する
+        assert_eq!(effective_rotation_code_with_dupl(2, 0, 1920, 1080, 1080, 1920), 2);
+        assert_eq!(effective_rotation_code_with_dupl(4, 1, 1920, 1080, 1080, 1920), 4);
+        // 90°/270° で既に縦長サーフェス (1080x1920) の場合は二重回転しない
+        assert_eq!(effective_rotation_code_with_dupl(2, 0, 1080, 1920, 1080, 1920), 1);
+        assert_eq!(effective_rotation_code_with_dupl(4, 4, 1080, 1920, 1080, 1920), 1);
+        // output_rot が 1 でも dupl_rot が 2..=4 を報告した場合は dupl_rot を尊重する
+        assert_eq!(effective_rotation_code_with_dupl(1, 3, 1920, 1080, 1920, 1080), 3);
+        assert_eq!(effective_rotation_code_with_dupl(1, 2, 1920, 1080, 1080, 1920), 2);
     }
 }

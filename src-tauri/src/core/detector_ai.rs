@@ -715,6 +715,28 @@ fn strip_polite_suffix(s: &str) -> Option<&str> {
         .or_else(|| s.strip_suffix("である"))
 }
 
+fn is_unclosed_symmetric_quote_at(prefix: &str, quote_char: char) -> bool {
+    if !matches!(quote_char, '"' | '\'' | '`') {
+        return false;
+    }
+    let mut open = false;
+    let mut escaped = false;
+    for ch in prefix.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == quote_char {
+            open = !open;
+        }
+    }
+    open
+}
+
 fn try_extract_quoted_assignment(
     text: &str,
     span_start: usize,
@@ -747,7 +769,8 @@ fn try_extract_quoted_assignment(
         let q_offset_in_text = span_start + idx + sep_len;
         if is_sensitive_label(clean_lhs) && q_offset_in_text < span_end {
             if let Some(open_q) = text[q_offset_in_text..].chars().next() {
-                if let Some(close_q) = matching_close_quote(open_q) {
+                if !is_unclosed_symmetric_quote_at(&token[..q_offset_in_text - span_start], open_q) {
+                    if let Some(close_q) = matching_close_quote(open_q) {
                     let inner_start = q_offset_in_text + open_q.len_utf8();
                     if let Some(c_pos) =
                         scan_closing_quote(text, inner_start, close_q, start_time, timeout)?
@@ -798,6 +821,7 @@ fn try_extract_quoted_assignment(
                             return Ok(Some((cand, next_state, close_end)));
                         }
                     }
+                }
                 }
             }
         }
@@ -2068,5 +2092,33 @@ mod tests {
             assert!(sp.iter().any(|s| &input[s.start..s.end] == first), "First missing ({input}): {sp:?}");
             assert!(sp.iter().any(|s| &input[s.start..s.end] == second), "Followup leaked ({input}): {sp:?}");
         }
+    }
+
+    #[test]
+    fn r40_diff_audit_closing_quote_does_not_swallow_following_secret() {
+        let detector = BuiltinAiDetector::new();
+        let cfg = DetectorConfig::default();
+
+        // [A-3]: 引用文内の「パスワードは"」を閉じクォートではなく開きクォートと誤認し後続の MyPass99 等を漏らさないこと
+        let s1 = "msg=\"パスワードは\" password=\"MyPass99\"";
+        let sp1 = detector.detect_spans(s1, &cfg).expect("closing quote before secret");
+        assert!(
+            sp1.iter().any(|s| &s1[s.start..s.end] == "MyPass99"),
+            "Secret leaked: {sp1:?}"
+        );
+
+        let s2 = "label=\"氏名は\" 氏名=\"山田太郎\"";
+        let sp2 = detector.detect_spans(s2, &cfg).expect("closing quote before personal info");
+        assert!(
+            sp2.iter().any(|s| &s2[s.start..s.end] == "山田太郎"),
+            "Personal info leaked: {sp2:?}"
+        );
+
+        let s3 = "パスワードは\"SecretValue99\"";
+        let sp3 = detector.detect_spans(s3, &cfg).expect("direct particle quote remains detected");
+        assert!(
+            sp3.iter().any(|s| &s3[s.start..s.end] == "SecretValue99"),
+            "Direct particle secret missing: {sp3:?}"
+        );
     }
 }

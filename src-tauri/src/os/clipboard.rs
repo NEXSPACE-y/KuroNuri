@@ -261,7 +261,7 @@ impl ClipboardLoopGuard {
                 match self.clear_pending_with(|target_seq| {
                     #[cfg(windows)]
                     {
-                        unsafe { try_clear_clipboard_seq(self, target_seq) }
+                        unsafe { try_clear_clipboard_seq_locked(self, target_seq, &write_lock) }
                     }
                     #[cfg(not(windows))]
                     {
@@ -661,14 +661,11 @@ pub fn write_clean_image(
 }
 
 #[cfg(windows)]
-unsafe fn try_clear_clipboard_seq(
+unsafe fn try_clear_clipboard_seq_locked(
     guard: &ClipboardLoopGuard,
     expected_seq: u32,
+    _write_lock: &std::sync::MutexGuard<'_, ()>,
 ) -> Result<bool, String> {
-    if GetClipboardSequenceNumber() != expected_seq {
-        return Ok(false);
-    }
-    let _lock = guard.write_mutex.lock().unwrap_or_else(|e| e.into_inner());
     if GetClipboardSequenceNumber() != expected_seq {
         return Ok(false);
     }
@@ -691,6 +688,18 @@ unsafe fn try_clear_clipboard_seq(
         let _ = CloseClipboard();
         Ok(false)
     }
+}
+
+#[cfg(windows)]
+unsafe fn try_clear_clipboard_seq(
+    guard: &ClipboardLoopGuard,
+    expected_seq: u32,
+) -> Result<bool, String> {
+    if GetClipboardSequenceNumber() != expected_seq {
+        return Ok(false);
+    }
+    let lock = guard.write_mutex.lock().unwrap_or_else(|e| e.into_inner());
+    try_clear_clipboard_seq_locked(guard, expected_seq, &lock)
 }
 
 #[cfg(windows)]
@@ -1403,6 +1412,44 @@ mod tests {
             .ensure_auto_clear_worker_started()
             .expect_err("worker start after shutdown must fail")
             .contains("終了処理"));
+        assert!(guard
+            .auto_clear
+            .state
+            .lock()
+            .expect("state")
+            .pending
+            .is_none());
+    }
+
+    #[test]
+    fn r40_diff_audit_shutdown_and_clear_pending_no_self_deadlock() {
+        let guard = Arc::new(ClipboardLoopGuard::new());
+        // 非ゼロシーケンス登録状態でも shutdown_and_clear_pending() が write_mutex を二重取得せず完了すること
+        let cur_seq = unsafe {
+            #[cfg(windows)]
+            {
+                GetClipboardSequenceNumber()
+            }
+            #[cfg(not(windows))]
+            {
+                0u32
+            }
+        };
+        let non_matching_seq = cur_seq.wrapping_add(1).max(1);
+        assert!(guard.register_pending_auto_clear_locked(non_matching_seq, 10));
+        assert_eq!(guard.pending_auto_clear_seq.load(Ordering::SeqCst), non_matching_seq);
+
+        let guard_clone = Arc::clone(&guard);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let jh = std::thread::spawn(move || {
+            guard_clone.shutdown_and_clear_pending();
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(Duration::from_secs(2))
+            .expect("shutdown_and_clear_pending must not self-deadlock on non-zero seq");
+        jh.join().expect("shutdown thread join");
+        assert!(guard.is_shutdown());
+        assert_eq!(guard.pending_auto_clear_seq.load(Ordering::SeqCst), 0);
         assert!(guard
             .auto_clear
             .state

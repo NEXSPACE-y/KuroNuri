@@ -686,14 +686,15 @@ fn consume_numeric_body(text: &str, start: usize) -> Option<(usize, bool)> {
         let mut cursor = end;
         let mut comma_valid = true;
         while cursor < len && bytes[cursor] == b',' {
+            let has_space = cursor + 1 < len && bytes[cursor + 1] == b' ';
             let d_start = skip_single_ascii_space(bytes, cursor + 1);
             let next_digits = count_ascii_digits(bytes, d_start);
             if next_digits == 0 {
                 // 行末・文区切り・次金額前のカンマは直前で数値本体を正常確定
                 break;
             }
-            if has_comma && cursor + 1 < len && bytes[cursor + 1] == b' ' && next_digits != 3 {
-                // `12,345, 67,890` のようなカンマ+空白列挙でも直前数値を壊さない
+            if has_comma && has_space {
+                // 既にカンマ付き数値が完成している場合、カンマ+空白後の数値は別金額・別項目の列挙境界として分離する
                 break;
             }
             if next_digits == 3 {
@@ -1000,6 +1001,14 @@ fn is_code_trailing_ok(text: &str, end: usize) -> bool {
     !(after.is_ascii_alphanumeric() || matches!(after, '@' | '/' | ':' | '-'))
 }
 
+fn is_url_scheme_prefix(text: &str, colon_end: usize) -> bool {
+    let prefix = &text[..colon_end.saturating_sub(1)];
+    let token_start = prefix
+        .rfind(|c: char| c.is_whitespace())
+        .map_or(0, |idx| idx + text[idx..].chars().next().map_or(1, char::len_utf8));
+    prefix[token_start..].contains("://")
+}
+
 fn try_alnum_prefixed_code(text: &str, pos: usize) -> Option<usize> {
     let bytes = text.as_bytes();
     if !bytes[pos].is_ascii_alphabetic() {
@@ -1009,7 +1018,7 @@ fn try_alnum_prefixed_code(text: &str, pos: usize) -> Option<usize> {
     if prev.is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '/' | '@' | '-' | '_')) {
         return None;
     }
-    if prev == Some(':') && is_url_or_host_port_prefix(text, pos) {
+    if prev == Some(':') && is_url_scheme_prefix(text, pos) {
         return None;
     }
     let alpha_len = count_ascii_alphas(bytes, pos);
@@ -1185,19 +1194,6 @@ const HONORIFIC_BLACKLIST_EXACT: &[&str] = &[
     "殿",
     "皆",
     "みな",
-    "利用",
-    "登録",
-    "購入",
-    "契約",
-    "申込",
-    "お申込",
-    "本人",
-    "家族",
-    "担当",
-    "代理",
-    "個人",
-    "法人",
-    "関係",
     "お父",
     "お母",
     "お兄",
@@ -1215,6 +1211,19 @@ const HONORIFIC_BLACKLIST_SUFFIX: &[&str] = &[
     "貴社",
     "御社",
     "ご担当",
+    "利用",
+    "登録",
+    "購入",
+    "契約",
+    "申込",
+    "お申込",
+    "本人",
+    "家族",
+    "担当",
+    "代理",
+    "個人",
+    "法人",
+    "関係",
     "会員",
     "ご会員",
     "ご利用",
@@ -1298,7 +1307,11 @@ fn is_single_particle_token(part: &str) -> bool {
     )
 }
 
-fn is_honorific_generic_blacklisted(raw_span: &str, honorific_char: char) -> bool {
+fn is_honorific_generic_blacklisted(
+    raw_span: &str,
+    honorific_char: char,
+    has_space_before_honorific: bool,
+) -> bool {
     let mut compact = Zeroizing::new(String::with_capacity(raw_span.len()));
     for ch in raw_span.chars() {
         if !matches!(ch, ' ' | '\u{3000}') {
@@ -1312,10 +1325,17 @@ fn is_honorific_generic_blacklisted(raw_span: &str, honorific_char: char) -> boo
     if s.ends_with("者") || s.ends_with("各位") || s.ends_with("各位様") || s.ends_with("各位殿") {
         return true;
     }
-    if honorific_char == '様' && (s.ends_with("同") || s.ends_with("模")) {
+    if !has_space_before_honorific
+        && honorific_char == '様'
+        && (s.ends_with("同")
+            || s.ends_with("模")
+            || s.ends_with("仕")
+            || s == "馳走"
+            || s == "ご馳走")
+    {
         return true;
     }
-    if honorific_char == '殿' && s.ends_with("宮") {
+    if !has_space_before_honorific && honorific_char == '殿' && s.ends_with("宮") {
         return true;
     }
     if HONORIFIC_BLACKLIST_EXACT.iter().any(|kw| s == *kw) {
@@ -1329,7 +1349,10 @@ fn is_honorific_generic_blacklisted(raw_span: &str, honorific_char: char) -> boo
 fn is_honorific_left_boundary(text: &str, byte_pos: usize, starts_with_kanji: bool) -> bool {
     match prev_char_before(text, byte_pos) {
         None => true,
-        Some(prev) => !is_name_script_char(prev) || (starts_with_kanji && is_hiragana_char(prev)),
+        Some(prev) => {
+            !is_name_script_char(prev)
+                || (starts_with_kanji && matches!(prev, '\u{3041}'..='\u{3096}'))
+        }
     }
 }
 
@@ -1423,7 +1446,8 @@ fn detect_ocr_honorific_name_spans(
                     let p1_is_honorific_or_generic = p1.contains('様')
                         || p1.contains('殿')
                         || p1.ends_with("者")
-                        || HONORIFIC_BLACKLIST_EXACT.iter().any(|kw| p1 == *kw)
+                        || (!matches!(p1, "王" | "奥" | "神" | "姫" | "仏")
+                            && HONORIFIC_BLACKLIST_EXACT.iter().any(|kw| p1 == *kw))
                         || HONORIFIC_BLACKLIST_SUFFIX
                             .iter()
                             .any(|kw| p1 == *kw || p1.ends_with(kw));
@@ -1468,7 +1492,46 @@ fn detect_ocr_honorific_name_spans(
                     kh_cur -= pc.len_utf8();
                     hira_chars += 1;
                 }
+                let hira_start = kh_cur;
                 if (1..=4).contains(&hira_chars) {
+                    let hira_part = &normalized_text[hira_start..name_end];
+                    let non_name_hira = matches!(
+                        hira_part,
+                        "の" | "な"
+                            | "に"
+                            | "で"
+                            | "を"
+                            | "が"
+                            | "は"
+                            | "へ"
+                            | "と"
+                            | "や"
+                            | "も"
+                            | "への"
+                            | "での"
+                            | "との"
+                            | "からの"
+                            | "までの"
+                            | "もの"
+                            | "こと"
+                            | "いう"
+                            | "いうの"
+                            | "ための"
+                            | "する"
+                            | "した"
+                            | "して"
+                            | "され"
+                            | "れる"
+                            | "ない"
+                            | "みな"
+                            | "のみな"
+                    ) || hira_part.ends_with("する")
+                        || hira_part.ends_with("した")
+                        || hira_part.ends_with("して")
+                        || hira_part.ends_with("みな");
+                    let blocked_na_suffix = ch == '様'
+                        && next_char_after(normalized_text, after_honorific)
+                            .is_some_and(|nx| nx == 'な');
                     let mut kanji_chars = 0usize;
                     while kanji_chars < 3 {
                         let Some(pc) = prev_char_before(normalized_text, kh_cur) else {
@@ -1481,7 +1544,9 @@ fn detect_ocr_honorific_name_spans(
                         kanji_chars += 1;
                     }
                     let total_kh = kanji_chars + hira_chars;
-                    if (1..=3).contains(&kanji_chars)
+                    if !non_name_hira
+                        && !blocked_na_suffix
+                        && (1..=3).contains(&kanji_chars)
                         && (3..=6).contains(&total_kh)
                         && is_honorific_left_boundary(normalized_text, kh_cur, true)
                     {
@@ -1513,7 +1578,8 @@ fn detect_ocr_honorific_name_spans(
 
         if let Some(start) = matched_start {
             let candidate_str = &normalized_text[start..name_end];
-            if !is_honorific_generic_blacklisted(candidate_str, ch) {
+            let has_space_before_honorific = name_end < pos;
+            if !is_honorific_generic_blacklisted(candidate_str, ch, has_space_before_honorific) {
                 spans.push(DetectedSpan {
                     start,
                     end: name_end,
@@ -2016,14 +2082,30 @@ fn group_clusters_into_visual_rows(
     Ok(rows)
 }
 
-fn row_looks_like_data_instead_of_header(row: &VisualRow) -> bool {
+fn cell_has_date_slash(t: &str) -> bool {
+    let bytes = t.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'/'
+            && idx > 0
+            && idx + 1 < bytes.len()
+            && bytes[idx - 1].is_ascii_digit()
+            && bytes[idx + 1].is_ascii_digit()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn row_looks_like_data_instead_of_header(row: &VisualRow, check_long_non_sensitive: bool) -> bool {
     row.clusters.iter().any(|c| {
         let t = c.text.trim();
         let ascii_digits = t.bytes().filter(|b| b.is_ascii_digit()).count();
+        let has_currency = t.chars().any(|ch| matches!(ch, '¥' | '￥' | '$' | '€' | '円'));
         ascii_digits >= 4
-            || t.contains('/')
-            || t.chars().any(|ch| matches!(ch, '¥' | '￥' | '$' | '€' | '円'))
-            || (t.chars().count() >= 12 && !is_sensitive_table_header(t))
+            || cell_has_date_slash(t)
+            || (has_currency && ascii_digits >= 1)
+            || (check_long_non_sensitive && t.chars().count() >= 12 && !is_sensitive_table_header(t))
     })
 }
 
@@ -2036,7 +2118,7 @@ fn starts_new_sensitive_table(
     if next_sensitive_count >= 2 || (prev_header_row.clusters.len() < 2 && next_sensitive_count >= 1) {
         return true;
     }
-    if next_sensitive_count != 1 || row_looks_like_data_instead_of_header(candidate_row) {
+    if next_sensitive_count != 1 || row_looks_like_data_instead_of_header(candidate_row, true) {
         return false;
     }
     // 先行テーブルが複数列で、候補行に 1 つだけ機密見出し（「出金」「入金」以外）がある場合、
@@ -2127,7 +2209,9 @@ fn detect_tier3_table_cell_suggestions(
         }
         let header_row = &rows[h_idx];
         let header_sensitive_count = count_sensitive_table_headers(header_row);
-        if header_sensitive_count == 0 || row_looks_like_data_instead_of_header(header_row) {
+        if header_sensitive_count == 0
+            || row_looks_like_data_instead_of_header(header_row, header_sensitive_count == 1)
+        {
             continue;
         }
         if header_row.clusters.len() == 1
@@ -2141,7 +2225,9 @@ fn detect_tier3_table_cell_suggestions(
 
         let cols = build_table_columns(header_row, image_width);
         let max_row_gap = (header_row.height * 9 / 2).max(48);
-        let base_multi_col_gap = (header_row.height * 7 / 2).max(52);
+        let base_multi_col_gap = (header_row.height * 7 / 2)
+            .min(max_row_gap.saturating_sub(4))
+            .max(24);
         let mut observed_pitch_limit = base_multi_col_gap;
         let mut prev_max_y = header_row.max_y;
         let mut data_row_count = 0usize;
@@ -2168,8 +2254,17 @@ fn detect_tier3_table_cell_suggestions(
             }
             consumed_as_data[d_idx] = true;
             data_row_count += 1;
-            observed_pitch_limit =
-                observed_pitch_limit.max(vertical_gap.saturating_add(header_row.height));
+            if data_row_count == 1 {
+                observed_pitch_limit = vertical_gap
+                    .saturating_mul(2)
+                    .saturating_add(header_row.height)
+                    .max(header_row.height.saturating_mul(2))
+                    .min(max_row_gap);
+            } else {
+                observed_pitch_limit = observed_pitch_limit
+                    .max(vertical_gap.saturating_add(header_row.height))
+                    .min(max_row_gap);
+            }
 
             for (c_idx, cell) in data_row.clusters.iter().enumerate() {
                 if c_idx & 1023 == 0 {
@@ -3424,5 +3519,107 @@ mod tests {
         let sug_4k = extract_tiered_suggestions_from_lines(&tb_4k_lines, &dict, &cfg, 3840, 2160)
             .expect("4k taskbar filtered");
         assert!(sug_4k.is_empty(), "4K taskbar digit should be filtered: {sug_4k:?}");
+    }
+
+    #[test]
+    fn r40_diff_audit_ocr_regressions_fixed() {
+        let dict = EncryptedDictionary::new();
+        let cfg = DetectorConfig::default();
+
+        // [A-4]: 複数機密見出し表の (円) / スラッシュ併記 / 12文字以上列名で欠落しないこと
+        let hdr_unit_lines = vec![
+            make_recognized_line(vec![
+                ("支店名", 20, 100, 60, 18),
+                ("口座番号", 100, 100, 70, 18),
+                ("口座種別/科目", 190, 100, 110, 18),
+                ("残高(円)", 320, 100, 80, 18),
+                ("お申込受付時の特記事項欄", 420, 100, 170, 18),
+            ]),
+            make_recognized_line(vec![
+                ("北支店", 20, 130, 60, 18),
+                ("1234567", 100, 130, 70, 18),
+                ("普通", 190, 130, 40, 18),
+                ("500", 320, 130, 40, 18),
+                ("特記あり", 420, 130, 70, 18),
+            ]),
+        ];
+        let sug_hdr = extract_tiered_suggestions_from_lines(&hdr_unit_lines, &dict, &cfg, 650, 300)
+            .expect("header with unit and slash");
+        assert!(
+            sug_hdr.iter().any(|s| s.category == "ocr_table_cell" && s.x <= 25 && s.y >= 125),
+            "Multi-header table skipped: {sug_hdr:?}"
+        );
+
+        // [A-5] & [A-6]: 実在姓(王/奥/神・二宮 殿・田中さくら様)を検出し、一般語(以下の様な/製品仕様/営業担当様/ご本人様)は除外
+        let name_ok_lines = vec![
+            make_recognized_line(vec![("王 明 様", 20, 40, 90, 20)]),
+            make_recognized_line(vec![("二宮 殿", 20, 80, 90, 20)]),
+            make_recognized_line(vec![("田中さくら様", 20, 120, 120, 20)]),
+        ];
+        let sug_ok = extract_tiered_suggestions_from_lines(&name_ok_lines, &dict, &cfg, 500, 300)
+            .expect("honorific real names");
+        assert_eq!(
+            sug_ok.iter().filter(|s| s.category == "ocr_honorific_name").count(),
+            3,
+            "Real names missed: {sug_ok:?}"
+        );
+
+        let name_fp_lines = vec![
+            make_recognized_line(vec![("以下の様な説明", 20, 40, 150, 20)]),
+            make_recognized_line(vec![("確認する様に通知", 20, 80, 160, 20)]),
+            make_recognized_line(vec![("この製品仕様", 20, 120, 130, 20)]),
+            make_recognized_line(vec![("営業担当様", 20, 160, 120, 20)]),
+            make_recognized_line(vec![("会員のみな様", 20, 200, 130, 20)]),
+        ];
+        let sug_fp = extract_tiered_suggestions_from_lines(&name_fp_lines, &dict, &cfg, 500, 300)
+            .expect("honorific false positive suppressed");
+        assert!(
+            !sug_fp.iter().any(|s| s.category == "ocr_honorific_name"),
+            "False positive honorific name: {sug_fp:?}"
+        );
+
+        // [A-7]: URL スキーム内コロン後英数字コードの誤検知抑止
+        let url_lines = vec![make_recognized_line(vec![(
+            "https://api.example.com/v1/items:get12345",
+            20,
+            60,
+            340,
+            18,
+        )])];
+        let sug_url = extract_tiered_suggestions_from_lines(&url_lines, &dict, &cfg, 500, 200)
+            .expect("url scheme colon code ignored");
+        assert!(
+            !sug_url.iter().any(|s| s.category == "ocr_number_code"),
+            "URL method detected as code: {sug_url:?}"
+        );
+
+        // [A-8]: カンマ+空白列挙の分離・ロールバック (consume_numeric_body)
+        assert_eq!(consume_numeric_body("12,345, 678,900", 0), Some((6, true)));
+        assert_eq!(consume_numeric_body("12,345, 100,20", 0), Some((6, true)));
+
+        // [A-9]: 小フォント3列テーブルで狭ピッチ後に45px下の無関係行を取り込まないこと
+        let narrow_tbl_lines = vec![
+            make_recognized_line(vec![
+                ("支店名", 20, 100, 40, 10),
+                ("口座番号", 100, 100, 45, 10),
+                ("残高", 180, 100, 30, 10),
+            ]),
+            make_recognized_line(vec![
+                ("中央支店", 20, 120, 45, 10),
+                ("1234567", 100, 120, 50, 10),
+                ("500", 180, 120, 25, 10),
+            ]),
+            make_recognized_line(vec![
+                ("無関係メモ", 20, 175, 60, 10),
+                ("対象外", 100, 175, 40, 10),
+                ("記載なし", 180, 175, 50, 10),
+            ]),
+        ];
+        let sug_narrow = extract_tiered_suggestions_from_lines(&narrow_tbl_lines, &dict, &cfg, 500, 300)
+            .expect("small font narrow pitch table");
+        assert!(
+            !sug_narrow.iter().any(|s| s.y >= 170),
+            "Unrelated row 45px below narrow small-font table absorbed: {sug_narrow:?}"
+        );
     }
 }
