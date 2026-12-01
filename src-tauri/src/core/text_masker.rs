@@ -316,14 +316,17 @@ where
 {
     let mut pos = 0usize;
     let mut steps = 0usize;
+    let mut scanned_bytes = 0usize;
     while pos < text.len() {
         steps += 1;
-        if steps & 255 == 0 {
+        if steps & 255 == 0 || scanned_bytes >= 1_000_000 {
+            scanned_bytes = 0;
             check_regex_timeout(start_time, timeout)?;
         }
         let Some(m) = regex.find_at(text, pos) else {
             break;
         };
+        scanned_bytes = scanned_bytes.saturating_add(m.end().saturating_sub(pos));
         let boundary_ok = if allow_symbol_prev && m.as_str().starts_with(['(', '+']) {
             !has_next_ascii_alnum(text, m.end())
         } else {
@@ -339,6 +342,18 @@ where
         } else {
             let step = text[m.start()..].chars().next().map_or(1, char::len_utf8);
             let mut next_pos = m.start() + step;
+            if !boundary_ok
+                && !(allow_symbol_prev && m.as_str().starts_with(['(', '+']))
+                && has_prev_ascii_alnum(text, m.start())
+            {
+                let mut skip_end = m.start();
+                while skip_end < text.len() && text.as_bytes()[skip_end].is_ascii_alphanumeric() {
+                    skip_end += 1;
+                }
+                if skip_end > next_pos {
+                    next_pos = skip_end;
+                }
+            }
             if let Some(max_len) = max_valid_match_bytes {
                 if m.len() > max_len {
                     let mut jump = m.end().saturating_sub(max_len);
@@ -613,7 +628,7 @@ fn valid_basic_auth_b64(token: &str) -> bool {
     !user.is_empty() || !pass.is_empty()
 }
 
-fn valid_phone(candidate: &str, full_text: &str, end: usize) -> bool {
+fn valid_phone_basic(candidate: &str, full_text: &str, end: usize) -> bool {
     // 電話番号マッチ直後が `-\d` で分断されている場合は別番号やID誤結合の途中一致として棄却
     let followed_by_dash_digit = full_text[end..]
         .strip_prefix('-')
@@ -622,20 +637,12 @@ fn valid_phone(candidate: &str, full_text: &str, end: usize) -> bool {
     if followed_by_dash_digit {
         return false;
     }
-    // 括弧・国際番号なしの国内形式ではハイフンと空白/タブの混在、および空白/タブ区切りの後続数字継続（例: "001 090 1234 5678"）を拒否
+    // 括弧・国際番号なしの国内形式ではハイフンと空白/タブの混在を拒否
     if !candidate.starts_with('+') && !candidate.contains('(') {
         let has_dash = candidate.contains('-');
         let has_space_or_tab = candidate.contains(' ') || candidate.contains('\t');
         if has_dash && has_space_or_tab {
             return false;
-        }
-        if has_space_or_tab {
-            let rest = full_text[end..].trim_start_matches(|c| matches!(c, ' ' | '\t'));
-            if rest.len() < full_text[end..].len()
-                && rest.as_bytes().first().is_some_and(|b| b.is_ascii_digit())
-            {
-                return false;
-            }
         }
     }
     let digits = candidate.bytes().filter(|b| b.is_ascii_digit()).count();
@@ -644,6 +651,49 @@ fn valid_phone(candidate: &str, full_text: &str, end: usize) -> bool {
     } else {
         digits == 10 || digits == 11
     }
+}
+
+fn valid_phone(
+    candidate: &str,
+    full_text: &str,
+    start: usize,
+    end: usize,
+    phone_regex: &Regex,
+) -> bool {
+    if !valid_phone_basic(candidate, full_text, end) {
+        return false;
+    }
+    // 空白/タブ区切り番号の前に別番号・IDが吸着した場合は、後続位置から開始し end を超えて伸びる有効番号へ譲る
+    if !candidate.starts_with('+')
+        && !candidate.contains('(')
+        && (candidate.contains(' ') || candidate.contains('\t'))
+    {
+        for (rel, ch) in candidate.char_indices() {
+            if !matches!(ch, ' ' | '\t') {
+                continue;
+            }
+            let d_start = start + rel + ch.len_utf8();
+            if d_start >= end
+                || !full_text
+                    .as_bytes()
+                    .get(d_start)
+                    .is_some_and(|b| b.is_ascii_digit())
+            {
+                continue;
+            }
+            if let Some(sub_m) = phone_regex.find_at(full_text, d_start) {
+                if sub_m.start() == d_start
+                    && sub_m.end() > end
+                    && !(ch == ' ' && sub_m.as_str().contains('\t'))
+                    && is_ascii_alnum_boundary(full_text, sub_m.start(), sub_m.end())
+                    && valid_phone_basic(sub_m.as_str(), full_text, sub_m.end())
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }
 
 fn valid_ipv4(candidate: &str) -> bool {
@@ -818,7 +868,7 @@ pub fn detect_regex_spans_checked(
         "regex_phone",
         true,
         Some(32),
-        |cand, _, end| valid_phone(cand, normalized_text, end),
+        |cand, start, end| valid_phone(cand, normalized_text, start, end, &bank.phone),
         &mut spans,
         start_time,
         timeout,
@@ -1549,5 +1599,44 @@ mod tests {
                 res_p.masked_text
             );
         }
+    }
+
+    #[test]
+    fn r40_diff_audit_phone_and_api_secret_linear_time() {
+        let dict = EncryptedDictionary::new();
+        let mut vault = UnmaskVault::new(600);
+        let cfg = DetectorConfig::default();
+
+        // [A-1]: 空白区切り電話番号の直後に別電話番号・日付・金額・郵便番号が続いても漏洩しないこと
+        for (input, leaked_part) in [
+            ("090 1234 5678 080 9876 5432", "090"),
+            ("090 1234 5678\t2026/11/30", "5678"),
+            ("03 1234 5678 5000円", "1234"),
+            ("090 1234 5678 100-0001", "5678"),
+            ("001 090 1234 5678 2026-11-30", "5678"),
+        ] {
+            let res = mask_text(input, &dict, &cfg, &mut vault).expect("spaced phone with trailing digits");
+            assert!(
+                !res.masked_text.contains(leaked_part),
+                "Phone leaked ({input}): {}",
+                res.masked_text
+            );
+        }
+
+        // [A-2]: x + "AIza".repeat(50_000) が O(N^2) 劣化せず短時間でタイムアウトせず完了すること
+        let repeated_aiza = format!("x{}", "AIza".repeat(50_000));
+        let fast_cfg = DetectorConfig {
+            timeout_ms: 2000,
+            ..DetectorConfig::default()
+        };
+        let started = std::time::Instant::now();
+        let res = mask_text(&repeated_aiza, &dict, &fast_cfg, &mut vault)
+            .expect("repeated AIza with prefix must not quadratic-timeout");
+        assert_eq!(res.masked_count, 0);
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(1500),
+            "took {:?}",
+            started.elapsed()
+        );
     }
 }

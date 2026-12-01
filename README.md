@@ -230,4 +230,14 @@ npx.cmd tauri build --no-bundle
 | **Phase R36** | `feature/r36-audit3-vault-dict-config-t08` | `e89d155` | `unmask_vault.rs`, `encrypted_dict.rs`, `config.rs`, `security_audit.rs`（10 件 / Rust テスト `114 + 7` 件 PASS） |
 | **Phase R37** | `feature/r37-audit3-os-clipboard-capture-ipc` | `d547aa1` | `clipboard.rs`, `capture.rs`, `hardening.rs`, `main.rs`, `lib.rs`（12 件 / Rust テスト `117 + 7` 件 PASS） |
 | **Phase R38** | `feature/r38-audit3-frontend-ui` | `789cc8f` | `styles.css`, `messages.ts`, `App.tsx`, `SettingsPanel.tsx`, `ImageEditor.tsx`, `SecureInput.tsx`, `UnmaskViewer.tsx`（9 件 / `npm.cmd run build` + 静的監査 `7` 件 PASS） |
-| **Phase R39** | `feature/r39-audit3-44-release-evidence` | 本コミット | 最終検証（`117 + 7 = 124` 件 PASS / 禁止パターン新規 0 件）・`kuronuri.exe`（`12,476,928 bytes`）実測・`--self-check-hardening` 実測・証跡更新 |
+| **Phase R39** | `feature/r39-audit3-44-release-evidence` | `9134fba` | 最終検証（`117 + 7 = 124` 件 PASS / 禁止パターン新規 0 件）・`kuronuri.exe`（`12,476,928 bytes`）実測・`--self-check-hardening` 実測・証跡更新 |
+
+---
+
+## 変更差分監査（Phase R35〜R38 対象）25 件是正サマリ（Phase R40〜R42）
+
+Phase R35〜R38 の変更差分に対する敵対的コード監査で検出した 25 件（重大 1 / 高 9 / 中 8 / 低 7）の是正を順次実施しています。
+
+| Phase | ブランチ | 統合コミット | 対象ファイル・是正件数 |
+| :--- | :--- | :--- | :--- |
+| **Phase R40** | `feature/r40-diff-audit-os-core` | 本コミット | `clipboard.rs`, `lib.rs`, `capture.rs`, `text_masker.rs`, `detector_ai.rs`, `ocr_detector.rs`（12 件 / Rust テスト `122 + 7` 件 PASS） |

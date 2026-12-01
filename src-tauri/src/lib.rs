@@ -40,6 +40,7 @@ pub struct ActiveImageSession {
 
 pub struct AppState {
     pub config: Mutex<AppConfig>,
+    pub config_notify_mutex: Mutex<()>,
     pub config_path: PathBuf,
     pub config_corrupted: Mutex<bool>,
     pub dict: Mutex<EncryptedDictionary>,
@@ -630,12 +631,16 @@ fn cleanup_on_exit(app_handle: &AppHandle) {
 }
 
 #[tauri::command]
-fn get_config(state: tauri::State<'_, AppState>) -> Result<AppConfig, String> {
-    state
-        .config
-        .lock()
-        .map(|g| g.clone())
-        .map_err(|_| "設定ロック取得に失敗しました".to_string())
+async fn get_config(app: AppHandle) -> Result<AppConfig, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<AppState>()
+            .config
+            .lock()
+            .map(|g| g.clone())
+            .map_err(|_| "設定ロック取得に失敗しました".to_string())
+    })
+    .await
+    .map_err(|e| format!("設定取得タスク実行に失敗しました: {e}"))?
 }
 
 #[tauri::command]
@@ -654,8 +659,12 @@ fn update_config_inner(
 ) -> Result<AppConfig, String> {
     new_config.validate()?;
     let state = app.state::<AppState>();
+    let _notify_guard = state
+        .config_notify_mutex
+        .lock()
+        .map_err(|_| "設定通知ロック失敗".to_string())?;
 
-    {
+    let (hotkeys_changed, vault_purged) = {
         let mut cfg = state.config.lock().map_err(|_| "設定ロック失敗".to_string())?;
         let prev_cfg = cfg.clone();
         if new_config.snipping_watch_enabled && !prev_cfg.snipping_watch_enabled {
@@ -721,12 +730,16 @@ fn update_config_inner(
         if let Ok(mut warnings) = state.startup_warnings.lock() {
             prune_startup_warnings_on_config_update(&mut warnings, hotkeys_changed);
         }
-        if vault_purged {
-            let _ = app.emit("kuronuri://vault-cleared", true);
-        }
-        refresh_tray_menu(app, new_config.language, new_config.snipping_watch_enabled);
-        let _ = app.emit("kuronuri://config-updated", &new_config);
+        (hotkeys_changed, vault_purged)
+    };
+    let _ = hotkeys_changed;
+
+    // state.config ロック解放後にメインスレッド待機のトレイ更新・イベント通知を行う（AB-BA デッドロック回避）
+    if vault_purged {
+        let _ = app.emit("kuronuri://vault-cleared", true);
     }
+    refresh_tray_menu(app, new_config.language, new_config.snipping_watch_enabled);
+    let _ = app.emit("kuronuri://config-updated", &new_config);
 
     Ok(new_config)
 }
@@ -1396,27 +1409,34 @@ fn toggle_snipping_watch_apply(
     requested: Option<bool>,
 ) -> Result<ToggleSnippingResponse, String> {
     let state = app.state::<AppState>();
-    let mut cfg = state.config.lock().map_err(|_| "設定ロック失敗".to_string())?;
-    let next_enabled = requested.unwrap_or(!cfg.snipping_watch_enabled);
-    {
-        let watch_opt = state
-            .watch_handle
-            .lock()
-            .map_err(|_| "クリップボード監視ロック失敗".to_string())?;
-        let listener_active = watch_opt.as_ref().is_some_and(|w| w.is_listener_active());
-        validate_snipping_watch_enable(next_enabled, listener_active)?;
-    }
-
-    let mut next_cfg = cfg.clone();
-    next_cfg.snipping_watch_enabled = next_enabled;
-    save_config_with_corrupt_backup(&state, &next_cfg)?;
-    *cfg = next_cfg.clone();
-    let show_warning = next_enabled && !cfg.snipping_autosave_warned;
-    if let Ok(watch_opt) = state.watch_handle.lock() {
-        if let Some(w) = watch_opt.as_ref() {
-            w.set_enabled(next_enabled);
+    let _notify_guard = state
+        .config_notify_mutex
+        .lock()
+        .map_err(|_| "設定通知ロック失敗".to_string())?;
+    let (next_cfg, next_enabled, show_warning) = {
+        let mut cfg = state.config.lock().map_err(|_| "設定ロック失敗".to_string())?;
+        let next_enabled = requested.unwrap_or(!cfg.snipping_watch_enabled);
+        {
+            let watch_opt = state
+                .watch_handle
+                .lock()
+                .map_err(|_| "クリップボード監視ロック失敗".to_string())?;
+            let listener_active = watch_opt.as_ref().is_some_and(|w| w.is_listener_active());
+            validate_snipping_watch_enable(next_enabled, listener_active)?;
         }
-    }
+
+        let mut next_cfg = cfg.clone();
+        next_cfg.snipping_watch_enabled = next_enabled;
+        save_config_with_corrupt_backup(&state, &next_cfg)?;
+        *cfg = next_cfg.clone();
+        let show_warning = next_enabled && !cfg.snipping_autosave_warned;
+        if let Ok(watch_opt) = state.watch_handle.lock() {
+            if let Some(w) = watch_opt.as_ref() {
+                w.set_enabled(next_enabled);
+            }
+        }
+        (next_cfg, next_enabled, show_warning)
+    };
     refresh_tray_menu(app, next_cfg.language, next_enabled);
     let _ = app.emit("kuronuri://config-updated", &next_cfg);
     Ok(ToggleSnippingResponse {
@@ -1440,11 +1460,18 @@ fn toggle_snipping_watch_atomic_flip(app: &AppHandle) -> Result<ToggleSnippingRe
 async fn acknowledge_snipping_warning(app: AppHandle) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
-        let mut cfg = state.config.lock().map_err(|_| "設定ロック失敗".to_string())?;
-        let mut next_cfg = cfg.clone();
-        next_cfg.snipping_autosave_warned = true;
-        save_config_with_corrupt_backup(&state, &next_cfg)?;
-        *cfg = next_cfg.clone();
+        let _notify_guard = state
+            .config_notify_mutex
+            .lock()
+            .map_err(|_| "設定通知ロック失敗".to_string())?;
+        let next_cfg = {
+            let mut cfg = state.config.lock().map_err(|_| "設定ロック失敗".to_string())?;
+            let mut next_cfg = cfg.clone();
+            next_cfg.snipping_autosave_warned = true;
+            save_config_with_corrupt_backup(&state, &next_cfg)?;
+            *cfg = next_cfg.clone();
+            next_cfg
+        };
         let _ = app.emit("kuronuri://config-updated", &next_cfg);
         Ok(())
     })
@@ -1661,6 +1688,7 @@ pub fn run() {
 
     let app_state = AppState {
         config: Mutex::new(config.clone()),
+        config_notify_mutex: Mutex::new(()),
         config_path,
         config_corrupted: Mutex::new(config_corrupted),
         dict: Mutex::new(dict),
