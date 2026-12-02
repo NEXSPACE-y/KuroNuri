@@ -34,6 +34,7 @@ interface Props {
   config: AppConfig;
   captureBusy: boolean;
   onStartCapture: () => void;
+  onImportClipboardImage: () => void;
   onStatusMessage: (msg: string, isError?: boolean) => void;
 }
 
@@ -50,11 +51,13 @@ export default function ImageEditor({
   config,
   captureBusy,
   onStartCapture,
+  onImportClipboardImage,
   onStatusMessage,
 }: Props) {
   const configSolidHex = rgbaToHex(config.solid_fill_rgba);
 
   const [preview, setPreview] = useState<ImagePreviewResponse | null>(null);
+  const [fitToView, setFitToView] = useState(true);
   const [mode, setMode] = useState<ImageMaskMode>(config.default_image_mask_mode);
   const [solidColorHex, setSolidColorHex] = useState<string>(configSolidHex);
   const [tool, setTool] = useState<"redact" | "crop">("redact");
@@ -712,102 +715,153 @@ export default function ImageEditor({
         <p className="muted">{t.editorDesc}</p>
       </div>
 
+      <div className="step-guide">
+        <span className="step-chip">{t.editorStep1}</span>
+        <span className="step-arrow" aria-hidden="true">→</span>
+        <span className="step-chip">{t.editorStep2}</span>
+        <span className="step-arrow" aria-hidden="true">→</span>
+        <span className="step-chip">{t.editorStep3}</span>
+      </div>
+
       {!preview ? (
         <div className="empty-state">
           <p>{t.editorEmpty}</p>
-          <button
-            className="btn btn-primary"
-            disabled={captureBusy}
-            onClick={onStartCapture}
-          >
-            {t.editorStartCapture}
-          </button>
+          <div className="empty-actions">
+            <button
+              className="btn btn-primary"
+              disabled={captureBusy}
+              onClick={onStartCapture}
+            >
+              {t.editorStartCapture} ({config.capture_hotkey})
+            </button>
+            <button
+              className="btn btn-secondary"
+              disabled={captureBusy}
+              onClick={onImportClipboardImage}
+            >
+              {t.editorImportClipboardBtn}
+            </button>
+          </div>
+          <p className="hint-line">{t.editorOfflineNote}</p>
         </div>
       ) : (
         <div className="editor-workspace">
-          <div className="toolbar">
-            <select
-              aria-label={t.editorMaskModeLabel}
-              disabled={busy}
-              value={mode}
-              onChange={(e) => {
-                setMode(e.target.value as ImageMaskMode);
-              }}
-            >
-              <option value="solid">{t.editorModeSolid}</option>
-              <option value="dummy_mosaic">{t.editorModeMosaic}</option>
-            </select>
-            {mode === "solid" && (
-              <input
-                type="color"
-                disabled={busy}
-                value={solidColorHex}
-                onChange={(e) => setSolidColorHex(e.target.value)}
-                aria-label={t.editorFillColorLabel}
-              />
-            )}
-            <button
-              className={`btn ${tool === "redact" ? "btn-primary" : "btn-secondary"}`}
-              disabled={busy}
-              onClick={() => {
-                setTool("redact");
-              }}
-            >
-              {t.editorToolRedact}
-            </button>
-            <button
-              className={`btn ${tool === "crop" ? "btn-primary" : "btn-secondary"}`}
-              disabled={busy}
-              onClick={() => {
-                setTool("crop");
-              }}
-            >
-              {t.editorToolCrop}
-            </button>
-            {cropRect && (
+          <div className="toolbar-groups">
+            <div className="toolbar-group">
+              <span className="toolbar-group-label">{t.editorGroupTools}</span>
               <button
-                className="btn btn-secondary"
+                className={`btn btn-sm ${tool === "redact" ? "btn-primary" : "btn-secondary"}`}
                 disabled={busy}
                 onClick={() => {
-                  cropVersionRef.current += 1;
-                  setCropRect(null);
-                  setRects([]);
-                  commitUndoStack([]);
-                  setOcrSuggestions([]);
-                  setVisibleTiers(createDefaultVisibleTiers());
+                  setTool("redact");
                 }}
               >
-                {t.editorResetCrop}
+                {t.editorToolRedact}
               </button>
-            )}
-            <button
-              className="btn btn-secondary"
-              disabled={busy}
-              onClick={() => {
-                void handleRunOcr();
-              }}
-            >
-              {t.editorRunOcr}
-            </button>
-            <button
-              className="btn btn-secondary"
-              disabled={busy || (undoStack.length === 0 && rects.length === 0)}
-              onClick={() => {
-                handleUndo();
-              }}
-            >
-              {t.editorUndo}
-            </button>
-            <button className="btn btn-primary" disabled={busy} onClick={() => void handleCommit()}>
-              {t.editorCommit}
-            </button>
-            <button className="btn btn-danger" disabled={busy} onClick={() => void handleDiscard()}>
-              {t.editorDiscard}
-            </button>
+              <button
+                className={`btn btn-sm ${tool === "crop" ? "btn-primary" : "btn-secondary"}`}
+                disabled={busy}
+                onClick={() => {
+                  setTool("crop");
+                }}
+              >
+                {t.editorToolCrop}
+              </button>
+              {cropRect && (
+                <button
+                  className="btn btn-sm btn-secondary"
+                  disabled={busy}
+                  onClick={() => {
+                    cropVersionRef.current += 1;
+                    setCropRect(null);
+                    setRects([]);
+                    commitUndoStack([]);
+                    setOcrSuggestions([]);
+                    setVisibleTiers(createDefaultVisibleTiers());
+                  }}
+                >
+                  {t.editorResetCrop}
+                </button>
+              )}
+              <select
+                aria-label={t.editorMaskModeLabel}
+                disabled={busy}
+                value={mode}
+                onChange={(e) => {
+                  setMode(e.target.value as ImageMaskMode);
+                }}
+              >
+                <option value="solid">{t.editorModeSolid}</option>
+                <option value="dummy_mosaic">{t.editorModeMosaic}</option>
+              </select>
+              {mode === "solid" && (
+                <input
+                  type="color"
+                  disabled={busy}
+                  value={solidColorHex}
+                  onChange={(e) => setSolidColorHex(e.target.value)}
+                  aria-label={t.editorFillColorLabel}
+                />
+              )}
+              <button
+                className="btn btn-sm btn-secondary"
+                disabled={busy}
+                onClick={() => setFitToView((prev) => !prev)}
+              >
+                {fitToView ? t.editorZoomFit : t.editorZoomActual}
+              </button>
+            </div>
+
+            <div className="toolbar-group">
+              <span className="toolbar-group-label">{t.editorGroupDetect}</span>
+              <button
+                className="btn btn-sm btn-primary"
+                disabled={busy}
+                onClick={() => {
+                  void handleRunOcr();
+                }}
+              >
+                {t.editorRunOcr}
+              </button>
+            </div>
+
+            <div className="toolbar-group">
+              <span className="toolbar-group-label">{t.editorGroupFinish}</span>
+              <button
+                className="btn btn-sm btn-secondary"
+                disabled={busy || (undoStack.length === 0 && rects.length === 0)}
+                onClick={() => {
+                  handleUndo();
+                }}
+              >
+                {t.editorUndo}
+              </button>
+              <button
+                className="btn btn-sm btn-danger"
+                disabled={busy}
+                onClick={() => void handleDiscard()}
+              >
+                {t.editorDiscard}
+              </button>
+              <button
+                className="btn btn-sm btn-success"
+                disabled={busy}
+                onClick={() => void handleCommit()}
+              >
+                {t.editorCommit}
+              </button>
+            </div>
           </div>
 
           {ocrSuggestions.length > 0 && (
             <div className="ocr-tier-bar">
+              <button
+                className="btn btn-sm btn-warning"
+                disabled={busy || visibleSuggestionCount === 0}
+                onClick={handleApplyVisibleOcr}
+              >
+                {t.editorApplyVisibleOcr} ({visibleSuggestionCount})
+              </button>
               {OCR_TIERS.map((tier) => (
                 <div
                   key={tier}
@@ -835,13 +889,6 @@ export default function ImageEditor({
                   </button>
                 </div>
               ))}
-              <button
-                className="btn btn-sm btn-warning"
-                disabled={busy || visibleSuggestionCount === 0}
-                onClick={handleApplyVisibleOcr}
-              >
-                {t.editorApplyVisibleOcr} ({visibleSuggestionCount})
-              </button>
             </div>
           )}
 
@@ -853,7 +900,7 @@ export default function ImageEditor({
             <canvas
               ref={canvasRef}
               tabIndex={-1}
-              className="redactor-canvas"
+              className={fitToView ? "redactor-canvas canvas-fit" : "redactor-canvas"}
               onMouseDown={handleMouseDown}
             />
           </div>

@@ -8,12 +8,21 @@ const SECURE_INPUT_IDLE_CLEAR_MS = 60_000;
 
 interface Props {
   t: UiMessages;
+  clipBusy: boolean;
   vaultClearSeq: number;
+  onMaskClipboard: () => void;
   onStatusMessage: (msg: string, isError?: boolean) => void;
   onVaultUpdated: () => void;
 }
 
-export default function SecureInput({ t, vaultClearSeq, onStatusMessage, onVaultUpdated }: Props) {
+export default function SecureInput({
+  t,
+  clipBusy,
+  vaultClearSeq,
+  onMaskClipboard,
+  onStatusMessage,
+  onVaultUpdated,
+}: Props) {
   const [rawInput, setRawInput] = useState("");
   const [result, setResult] = useState<TextMaskResponse | null>(null);
   const [busy, setBusy] = useState(false);
@@ -138,6 +147,28 @@ export default function SecureInput({ t, vaultClearSeq, onStatusMessage, onVault
         <p className="muted">{t.secureDesc}</p>
       </div>
 
+      <div className="step-guide">
+        <span className="step-chip">{t.secureStep1}</span>
+        <span className="step-arrow" aria-hidden="true">→</span>
+        <span className="step-chip">{t.secureStep2}</span>
+        <span className="step-arrow" aria-hidden="true">→</span>
+        <span className="step-chip">{t.secureStep3}</span>
+      </div>
+
+      <div className="quick-clip-card">
+        <div>
+          <strong>{t.secureQuickClipTitle}</strong>
+          <p className="muted">{t.secureQuickClipDesc}</p>
+        </div>
+        <button
+          className="btn btn-secondary"
+          disabled={busy || clipBusy}
+          onClick={onMaskClipboard}
+        >
+          {t.quickMaskClipBtn}
+        </button>
+      </div>
+
       <textarea
         className="text-box"
         aria-label={t.secureInputLabel}
@@ -158,18 +189,18 @@ export default function SecureInput({ t, vaultClearSeq, onStatusMessage, onVault
 
       <div className="action-row">
         <button
-          className="btn btn-secondary"
-          disabled={busy || !rawInput.trim()}
-          onClick={() => void runMask(false)}
-        >
-          {t.secureRunMask}
-        </button>
-        <button
           className="btn btn-primary"
           disabled={busy || !rawInput.trim()}
           onClick={() => void runMask(true)}
         >
           {t.secureRunAndCopy}
+        </button>
+        <button
+          className="btn btn-secondary"
+          disabled={busy || !rawInput.trim()}
+          onClick={() => void runMask(false)}
+        >
+          {t.secureRunMask}
         </button>
         <button
           className="btn btn-danger"
