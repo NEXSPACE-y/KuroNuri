@@ -73,7 +73,23 @@ fn should_insert_space(
         return gap > (char_h * 45 / 100).max(6);
     }
     if is_contact_or_id_separator(last) || is_contact_or_id_separator(first) {
-        let sep_limit = if last == ',' || first == ',' {
+        let prev_single_num_comma = last == ','
+            && prev_word.len() >= 2
+            && !prev_word[..prev_word.len() - 1].contains(',')
+            && prev_word[..prev_word.len() - 1]
+                .bytes()
+                .all(|b| b.is_ascii_digit());
+        let next_3digits_after_comma = next_word.len() >= 4
+            && first == ','
+            && next_word.as_bytes()[1..4].iter().all(|b| b.is_ascii_digit())
+            && !next_word.as_bytes().get(4).is_some_and(|b| b.is_ascii_digit());
+        let sep_limit = if (prev_single_num_comma && count_ascii_digits(next_word.as_bytes(), 0) == 3)
+            || (prev_word.bytes().all(|b| b.is_ascii_digit())
+                && (1..=3).contains(&prev_word.len())
+                && next_3digits_after_comma)
+        {
+            (char_h / 2).max(5)
+        } else if last == ',' || first == ',' {
             (char_h / 4).max(3)
         } else {
             (char_h / 2).max(4)
@@ -685,9 +701,20 @@ fn consume_numeric_body(text: &str, start: usize) -> Option<(usize, bool)> {
     if first_digits <= 3 {
         let mut cursor = end;
         let mut comma_valid = true;
-        while cursor < len && bytes[cursor] == b',' {
-            let has_space = cursor + 1 < len && bytes[cursor + 1] == b' ';
-            let d_start = skip_single_ascii_space(bytes, cursor + 1);
+        while cursor < len {
+            let comma_pos = if bytes[cursor] == b',' {
+                cursor
+            } else if !has_comma
+                && bytes[cursor] == b' '
+                && cursor + 1 < len
+                && bytes[cursor + 1] == b','
+            {
+                cursor + 1
+            } else {
+                break;
+            };
+            let has_space = comma_pos + 1 < len && bytes[comma_pos + 1] == b' ';
+            let d_start = skip_single_ascii_space(bytes, comma_pos + 1);
             let next_digits = count_ascii_digits(bytes, d_start);
             if next_digits == 0 {
                 // 行末・文区切り・次金額前のカンマは直前で数値本体を正常確定
@@ -743,8 +770,19 @@ fn consume_currency_dot_comma_body(text: &str, start: usize) -> Option<usize> {
     }
     let mut cursor = start + first_digits;
     let mut has_sep = false;
-    while cursor < len && matches!(bytes[cursor], b',' | b'.') {
-        let d_start = skip_single_ascii_space(bytes, cursor + 1);
+    while cursor < len {
+        let sep_pos = if matches!(bytes[cursor], b',' | b'.') {
+            cursor
+        } else if !has_sep
+            && bytes[cursor] == b' '
+            && cursor + 1 < len
+            && matches!(bytes[cursor + 1], b',' | b'.')
+        {
+            cursor + 1
+        } else {
+            break;
+        };
+        let d_start = skip_single_ascii_space(bytes, sep_pos + 1);
         if count_ascii_digits(bytes, d_start) == 3 {
             let after = d_start + 3;
             if after < len && bytes[after].is_ascii_digit() {
@@ -1594,6 +1632,77 @@ fn detect_ocr_honorific_name_spans(
     Ok(spans)
 }
 
+/// 第1層補助2: アスタリスク等で一部伏字化されたメールアドレス (`**xx**@domain`) を線形抽出する
+fn detect_ocr_masked_email_spans(
+    normalized_text: &str,
+    start_time: Instant,
+    timeout: Duration,
+) -> Result<Vec<DetectedSpan>, String> {
+    let mut spans = Vec::new();
+    let bytes = normalized_text.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut steps = 0usize;
+
+    while i < len {
+        steps += 1;
+        if steps & 1023 == 0 {
+            check_ocr_timeout(start_time, timeout)?;
+        }
+        if bytes[i] != b'@' {
+            i += normalized_text[i..].chars().next().map_or(1, char::len_utf8);
+            continue;
+        }
+        let mut l_start = i;
+        while l_start > 0 {
+            let b = bytes[l_start - 1];
+            if b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'%' | b'+' | b'-' | b'*') {
+                l_start -= 1;
+            } else {
+                break;
+            }
+        }
+        let local = &normalized_text[l_start..i];
+        let local_has_star = local.contains('*');
+        let local_len_ok = local.len() >= 2;
+        if local_len_ok && local_has_star {
+            let mut r_end = i + 1;
+            while r_end < len {
+                let b = bytes[r_end];
+                if b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-') {
+                    r_end += 1;
+                } else {
+                    break;
+                }
+            }
+            let domain = &normalized_text[i + 1..r_end];
+            if !domain.starts_with(['.', '-']) && !domain.ends_with(['.', '-']) {
+                if let Some((_, tld)) = domain.rsplit_once('.') {
+                    let labels_valid = domain
+                        .split('.')
+                        .all(|l| !l.is_empty() && !l.starts_with('-') && !l.ends_with('-'));
+                    if labels_valid
+                        && tld.len() >= 2
+                        && tld.bytes().all(|b| b.is_ascii_alphabetic())
+                        && !bytes.get(r_end).is_some_and(|b| b.is_ascii_alphanumeric())
+                    {
+                        spans.push(DetectedSpan {
+                            start: l_start,
+                            end: r_end,
+                            category: "ocr_masked_email",
+                        });
+                        i = r_end;
+                        continue;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+
+    Ok(spans)
+}
+
 fn match_line_words_to_suggestions_with_deadline(
     line_text: &str,
     words: &[WordBox],
@@ -1642,6 +1751,7 @@ fn match_line_words_to_suggestions_with_deadline(
         .detect_spans(norm, &rem_cfg)
         .map_err(|e| format!("OCR 判定AIフェイルクローズ: {e}"))?;
     let honorific_spans = detect_ocr_honorific_name_spans(norm, start_time, timeout)?;
+    let masked_email_spans = detect_ocr_masked_email_spans(norm, start_time, timeout)?;
 
     let date_spans = detect_date_spans(norm, start_time, timeout)?;
     let tier2_spans = detect_tier2_numeric_spans(norm, &date_spans, start_time, timeout)?;
@@ -1652,6 +1762,7 @@ fn match_line_words_to_suggestions_with_deadline(
         .chain(dict_spans.into_iter())
         .chain(ai_spans.into_iter())
         .chain(honorific_spans.into_iter())
+        .chain(masked_email_spans.into_iter())
     {
         if let Some(sug) = span_to_suggestion(
             line_text,
@@ -1807,6 +1918,13 @@ const SENSITIVE_TABLE_HEADERS: &[&str] = &[
     "ご利用可能額",
     "利用残高",
     "ご利用残高",
+    "ご利用可能枠",
+    "利用可能枠",
+    "カード利用可能枠",
+    "ショッピング枠",
+    "キャッシング枠",
+    "金融機関名",
+    "銀行名",
     "評価額",
     "時価評価額",
     "評価損益",
@@ -1829,11 +1947,21 @@ const SENSITIVE_TABLE_HEADERS: &[&str] = &[
     "氏名",
     "名前",
     "お名前",
+    "フリガナ",
+    "ふりがな",
+    "カナ",
+    "お名前カナ",
+    "生年月日",
+    "口座種別",
     "顧客名",
     "担当者",
     "住所",
     "電話番号",
     "メール",
+    "メールアドレス",
+    "登録メールアドレス",
+    "ご登録のメールアドレス",
+    "前回ログイン",
     "個人番号",
     "マイナンバー",
     "会員番号",
@@ -2188,7 +2316,43 @@ fn build_table_columns(row: &VisualRow, image_width: u32) -> Vec<TableColumnBoun
     cols
 }
 
-/// 第3層（表見出し直下のセル文脈）を 2 次元配置から抽出する
+fn is_kv_sensitive_header(raw: &str) -> bool {
+    let norm = normalize_table_header_text(raw);
+    let trimmed = norm.trim_end_matches([':', '：']);
+    !matches!(trimmed, "出金" | "入金") && SENSITIVE_TABLE_HEADERS.contains(&trimmed)
+}
+
+fn is_kv_ui_button_token(raw: &str) -> bool {
+    let norm = normalize_table_header_text(raw);
+    let s = norm.as_str();
+    matches!(
+        s,
+        "変更"
+            | "変更する"
+            | "編集"
+            | "編集する"
+            | "確認"
+            | "確認する"
+            | "詳細"
+            | "開く"
+            | "開く+"
+            | "閉じる"
+            | "ヘルプ"
+            | "戻る"
+            | "詳しくはこちら"
+            | "設定"
+            | "おまとめ設定"
+            | "my安心設定"
+            | "表示する"
+            | "ログイン"
+            | "ログアウト"
+            | "再設定"
+            | "解約"
+            | "削除"
+    )
+}
+
+/// 第3層（表見出し直下のセル文脈＋横並び2列KV項目）を 2 次元配置から抽出する
 fn detect_tier3_table_cell_suggestions(
     lines: &[OcrRecognizedLine],
     image_width: u32,
@@ -2200,6 +2364,7 @@ fn detect_tier3_table_cell_suggestions(
     let clusters = extract_cell_clusters(lines, start_time, timeout)?;
     let rows = group_clusters_into_visual_rows(clusters, start_time, timeout)?;
     let mut consumed_as_data = vec![false; rows.len()];
+    let mut consumed_as_header = vec![false; rows.len()];
     let mut out = Vec::new();
 
     for h_idx in 0..rows.len() {
@@ -2253,6 +2418,7 @@ fn detect_tier3_table_cell_suggestions(
                 break;
             }
             consumed_as_data[d_idx] = true;
+            consumed_as_header[h_idx] = true;
             data_row_count += 1;
             if data_row_count == 1 {
                 observed_pitch_limit = vertical_gap
@@ -2302,6 +2468,324 @@ fn detect_tier3_table_cell_suggestions(
         }
     }
 
+    // 縦型表ヘッダ・データ行として消費されなかった行のうち、左に見出し・右に値が並ぶ横型 KV 項目を抽出する
+    for r_idx in 0..rows.len() {
+        check_ocr_timeout(start_time, timeout)?;
+        if consumed_as_data[r_idx] || consumed_as_header[r_idx] {
+            continue;
+        }
+        let row = &rows[r_idx];
+        if row.clusters.len() < 2 {
+            continue;
+        }
+        let mut idx = 0usize;
+        while idx + 1 < row.clusters.len() {
+            if !is_kv_sensitive_header(row.clusters[idx].text.as_str()) {
+                idx += 1;
+                continue;
+            }
+            let hdr_x = row.clusters[idx].max_x;
+            let mut val_idx = idx + 1;
+            while val_idx < row.clusters.len() {
+                let cell = &row.clusters[val_idx];
+                if is_kv_sensitive_header(cell.text.as_str()) {
+                    break;
+                }
+                let dist = cell.min_x.saturating_sub(hdr_x);
+                let max_kv_dist = (image_width / 2).max(row.height.saturating_mul(24)).max(320);
+                if dist <= max_kv_dist
+                    && cell_has_meaningful_content(cell.text.as_str())
+                    && !is_kv_ui_button_token(cell.text.as_str())
+                {
+                    if let Some((x, y, width, height)) = clamp_padded_box(
+                        cell.min_x,
+                        cell.min_y,
+                        cell.max_x,
+                        cell.max_y,
+                        image_width,
+                        image_height,
+                    ) {
+                        out.push(OcrSuggestion {
+                            x,
+                            y,
+                            width,
+                            height,
+                            category: "ocr_table_cell".to_string(),
+                            tier: 3,
+                        });
+                    }
+                }
+                val_idx += 1;
+            }
+            idx = val_idx;
+        }
+    }
+
+    Ok(out)
+}
+
+fn line_has_cjk_or_jp_punct(s: &str) -> bool {
+    s.chars().any(|c| {
+        matches!(
+            c,
+            '\u{3040}'..='\u{30FF}'
+                | '\u{3400}'..='\u{9FFF}'
+                | '\u{F900}'..='\u{FAFF}'
+                | '\u{3001}'..='\u{303F}'
+                | '\u{FF01}'..='\u{FF60}'
+        )
+    })
+}
+
+fn starts_wrapped_secret_prefix(line_str: &str, wb_idx: usize, boxes: &[WordBox]) -> bool {
+    let wb = &boxes[wb_idx];
+    if wb.byte_start >= wb.byte_end || wb.byte_end > line_str.len() {
+        return false;
+    }
+    let w = &line_str[wb.byte_start..wb.byte_end];
+    const PREFIXES: &[&str] = &[
+        "sk-proj-",
+        "sk-ant-",
+        "sk-live-",
+        "sk-test-",
+        "sk-svcacct-",
+        "github_pat_",
+        "ghp_",
+        "gho_",
+        "glpat-",
+        "xoxb-",
+        "xoxp-",
+        "xapp-",
+        "hf_",
+        "AKIA",
+        "ASIA",
+        "AIza",
+    ];
+    if PREFIXES.iter().any(|p| w.starts_with(p)) {
+        return true;
+    }
+    if w.starts_with("sk-") && w.len() >= 18 {
+        return true;
+    }
+    // OCR が `sk-proj-...` の先頭ハイフンを空白に誤読したケース（`sk` + `proj-...`）
+    if w == "sk" && wb_idx + 1 < boxes.len() {
+        let nb = &boxes[wb_idx + 1];
+        if nb.byte_start < nb.byte_end && nb.byte_end <= line_str.len() {
+            let nw = &line_str[nb.byte_start..nb.byte_end];
+            let gap = nb.x.saturating_sub(wb.x.saturating_add(wb.width));
+            let h = wb.height.max(nb.height).max(1);
+            if gap <= (h * 2).max(16)
+                && ["proj-", "ant-", "live-", "test-", "svcacct-"]
+                    .iter()
+                    .any(|p| nw.starts_with(p))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn line_looks_like_wrapped_secret_continuation(
+    line: &OcrRecognizedLine,
+    prev_word_count: usize,
+) -> Option<(u32, u32, u32, u32, usize)> {
+    let text = line.joined_line.as_str().trim();
+    if text.is_empty() || line_has_cjk_or_jp_punct(text) {
+        return None;
+    }
+    if line.word_boxes.is_empty() || line.word_boxes.len() > 4 {
+        return None;
+    }
+    for (idx, _) in line.word_boxes.iter().enumerate() {
+        if starts_wrapped_secret_prefix(line.joined_line.as_str(), idx, &line.word_boxes) {
+            return None;
+        }
+    }
+    let alnum_count = text.bytes().filter(|b| b.is_ascii_alphanumeric()).count();
+    if alnum_count < 4 {
+        return None;
+    }
+    let has_upper = text.bytes().any(|b| b.is_ascii_uppercase());
+    let has_lower = text.bytes().any(|b| b.is_ascii_lowercase());
+    let has_digit = text.bytes().any(|b| b.is_ascii_digit());
+    let has_sym = text.bytes().any(|b| matches!(b, b'_' | b'-'));
+    let class_count =
+        usize::from(has_upper) + usize::from(has_lower) + usize::from(has_digit) + usize::from(has_sym);
+    // 通常の英文と区別するため、大文字・小文字・数字・_/- の2種以上混在かつ空白トークンが少数の断片のみ継続とみなす
+    if class_count < 2 || (line.word_boxes.len() >= 3 && !has_digit && !has_sym) {
+        return None;
+    }
+    if prev_word_count == 0 {
+        return None;
+    }
+    let mut min_x = u32::MAX;
+    let mut min_y = u32::MAX;
+    let mut max_x = 0u32;
+    let mut max_y = 0u32;
+    let mut valid_words = 0usize;
+    for wb in &line.word_boxes {
+        if wb.byte_start >= wb.byte_end || wb.byte_end > line.joined_line.len() {
+            continue;
+        }
+        let w = &line.joined_line[wb.byte_start..wb.byte_end];
+        if !w
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'='))
+        {
+            return None;
+        }
+        min_x = min_x.min(wb.x);
+        min_y = min_y.min(wb.y);
+        max_x = max_x.max(wb.x.saturating_add(wb.width));
+        max_y = max_y.max(wb.y.saturating_add(wb.height));
+        valid_words += 1;
+    }
+    if valid_words == 0 || min_x >= max_x || min_y >= max_y {
+        return None;
+    }
+    Some((min_x, min_y, max_x, max_y, alnum_count))
+}
+
+/// 第1層補助3: 画面幅で複数行に折り返された長大 API キー・トークン断片を連続行から追跡して候補化する
+fn detect_ocr_wrapped_secret_suggestions(
+    lines: &[OcrRecognizedLine],
+    image_width: u32,
+    image_height: u32,
+    start_time: Instant,
+    timeout: Duration,
+) -> Result<Vec<OcrSuggestion>, String> {
+    check_ocr_timeout(start_time, timeout)?;
+    let mut ordered: Vec<(usize, u32, u32, u32, u32, u32)> = Vec::with_capacity(lines.len());
+    for (idx, line) in lines.iter().enumerate() {
+        let mut min_x = u32::MAX;
+        let mut min_y = u32::MAX;
+        let mut max_x = 0u32;
+        let mut max_y = 0u32;
+        let mut max_h = 0u32;
+        for wb in &line.word_boxes {
+            if wb.width == 0 || wb.height == 0 {
+                continue;
+            }
+            min_x = min_x.min(wb.x);
+            min_y = min_y.min(wb.y);
+            max_x = max_x.max(wb.x.saturating_add(wb.width));
+            max_y = max_y.max(wb.y.saturating_add(wb.height));
+            max_h = max_h.max(wb.height);
+        }
+        if min_x < max_x && min_y < max_y {
+            ordered.push((idx, min_x, min_y, max_x, max_y, max_h.max(1)));
+        }
+    }
+    ordered.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| a.1.cmp(&b.1)));
+
+    let mut out = Vec::new();
+    let mut consumed_cont = vec![false; ordered.len()];
+
+    for ord_idx in 0..ordered.len() {
+        check_ocr_timeout(start_time, timeout)?;
+        if consumed_cont[ord_idx] {
+            continue;
+        }
+        let (line_idx, _, _, _, _, line_h) = ordered[ord_idx];
+        let line = &lines[line_idx];
+        let line_str = line.joined_line.as_str();
+        let Some(start_wb_idx) = (0..line.word_boxes.len())
+            .find(|&wi| starts_wrapped_secret_prefix(line_str, wi, &line.word_boxes))
+        else {
+            continue;
+        };
+
+        let first_wb = &line.word_boxes[start_wb_idx];
+        let start_x = first_wb.x;
+        let mut s_min_x = first_wb.x;
+        let mut s_min_y = first_wb.y;
+        let mut s_max_x = first_wb.x.saturating_add(first_wb.width);
+        let mut s_max_y = first_wb.y.saturating_add(first_wb.height);
+        let mut total_secret_chars = first_wb.byte_end.saturating_sub(first_wb.byte_start);
+        let mut prev_wx1 = s_max_x;
+
+        for wi in (start_wb_idx + 1)..line.word_boxes.len() {
+            let wb = &line.word_boxes[wi];
+            if wb.byte_start >= wb.byte_end || wb.byte_end > line_str.len() {
+                continue;
+            }
+            let w = &line_str[wb.byte_start..wb.byte_end];
+            if line_has_cjk_or_jp_punct(w) {
+                break;
+            }
+            let gap = wb.x.saturating_sub(prev_wx1);
+            if gap > line_h.saturating_mul(3).max(24) {
+                break;
+            }
+            if !w
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'=' | b'/' | b'+'))
+            {
+                break;
+            }
+            s_min_x = s_min_x.min(wb.x);
+            s_min_y = s_min_y.min(wb.y);
+            s_max_x = s_max_x.max(wb.x.saturating_add(wb.width));
+            s_max_y = s_max_y.max(wb.y.saturating_add(wb.height));
+            prev_wx1 = wb.x.saturating_add(wb.width);
+            total_secret_chars =
+                total_secret_chars.saturating_add(wb.byte_end.saturating_sub(wb.byte_start));
+        }
+
+        if let Some((x, y, width, height)) =
+            clamp_padded_box(s_min_x, s_min_y, s_max_x, s_max_y, image_width, image_height)
+        {
+            out.push(OcrSuggestion {
+                x,
+                y,
+                width,
+                height,
+                category: "ocr_wrapped_secret".to_string(),
+                tier: 1,
+            });
+        }
+
+        let mut prev_max_y = s_max_y;
+        let mut prev_chars = total_secret_chars;
+        for next_ord in (ord_idx + 1)..ordered.len().min(ord_idx + 9) {
+            check_ocr_timeout(start_time, timeout)?;
+            if consumed_cont[next_ord] {
+                break;
+            }
+            let (n_line_idx, _, n_min_y, _, _, _) = ordered[next_ord];
+            let v_gap = n_min_y.saturating_sub(prev_max_y);
+            if v_gap > (line_h * 9 / 5).max(18) {
+                break;
+            }
+            let Some((cx0, cy0, cx1, cy1, cont_alnum)) =
+                line_looks_like_wrapped_secret_continuation(&lines[n_line_idx], prev_chars)
+            else {
+                break;
+            };
+            if cx0 > start_x.saturating_add(line_h.saturating_mul(6).max(60))
+                || cx1 < start_x.saturating_sub(line_h.saturating_mul(2))
+            {
+                break;
+            }
+            consumed_cont[next_ord] = true;
+            if let Some((x, y, width, height)) =
+                clamp_padded_box(cx0, cy0, cx1, cy1, image_width, image_height)
+            {
+                out.push(OcrSuggestion {
+                    x,
+                    y,
+                    width,
+                    height,
+                    category: "ocr_wrapped_secret".to_string(),
+                    tier: 1,
+                });
+            }
+            prev_max_y = cy1;
+            prev_chars = cont_alnum;
+        }
+    }
+
     Ok(out)
 }
 
@@ -2347,6 +2831,15 @@ fn extract_tiered_suggestions_from_lines(
         )?;
         all_suggestions.extend(matched);
     }
+
+    let wrapped_secrets = detect_ocr_wrapped_secret_suggestions(
+        lines,
+        image_width,
+        image_height,
+        start_time,
+        timeout,
+    )?;
+    all_suggestions.extend(wrapped_secrets);
 
     let table_cells = detect_tier3_table_cell_suggestions(
         lines,
@@ -3620,6 +4113,103 @@ mod tests {
         assert!(
             !sug_narrow.iter().any(|s| s.y >= 170),
             "Unrelated row 45px below narrow small-font table absorbed: {sug_narrow:?}"
+        );
+    }
+
+    #[test]
+    fn r44_ocr_realworld_kv_wrapped_secret_and_masked_email() {
+        let dict = EncryptedDictionary::new();
+        let cfg = DetectorConfig::default();
+
+        // 1. 横並び 2 列 KV 表の値セル抽出・ボタン語除外・利用可能枠表 + カンマ前後空白分断金額
+        let kv_lines = vec![
+            make_recognized_line(vec![
+                ("金融機関名", 20, 40, 80, 16),
+                ("架空中央銀行", 140, 40, 96, 16),
+                ("変更する", 360, 40, 70, 16),
+            ]),
+            make_recognized_line(vec![
+                ("支店名", 20, 70, 50, 16),
+                ("テスト支店", 140, 70, 80, 16),
+            ]),
+            make_recognized_line(vec![
+                ("項目", 20, 120, 40, 16),
+                ("ご利用可能枠", 160, 120, 96, 16),
+            ]),
+            make_recognized_line(vec![
+                ("総枠(額)", 20, 150, 70, 16),
+                ("300,", 160, 150, 32, 16),
+                ("000円", 196, 150, 44, 16),
+            ]),
+        ];
+        let sug_kv = extract_tiered_suggestions_from_lines(&kv_lines, &dict, &cfg, 600, 300)
+            .expect("kv and spaced comma amount");
+        assert!(
+            sug_kv.iter().any(|s| s.category == "ocr_table_cell" && s.x >= 135 && s.x <= 145 && s.y <= 45),
+            "Horizontal KV bank name missed: {sug_kv:?}"
+        );
+        assert!(
+            sug_kv.iter().any(|s| s.category == "ocr_table_cell" && s.x >= 135 && s.x <= 145 && s.y >= 65 && s.y <= 75),
+            "Horizontal KV branch name missed: {sug_kv:?}"
+        );
+        assert!(
+            !sug_kv.iter().any(|s| s.x >= 355 && s.y <= 45),
+            "KV UI action button should not be flagged: {sug_kv:?}"
+        );
+        assert!(
+            sug_kv.iter().any(|s| s.category == "ocr_amount" && s.x <= 165 && s.x + s.width >= 235),
+            "Amount 300,000 split left digits dropped: {sug_kv:?}"
+        );
+        assert_eq!(consume_numeric_body("300 ,000円", 0), Some((8, true)));
+
+        // 2. 複数行折り返しダミー API キー + 空白誤読 sk proj- + 日本語文章への非誤爆
+        let wrapped_lines = vec![
+            make_recognized_line(vec![("API", 40, 40, 30, 16)]),
+            make_recognized_line(vec![("sk-proj-DummyPart01_AbCdEf", 40, 80, 260, 16)]),
+            make_recognized_line(vec![("GhIjKlMnOpQrStUvWxYz_12345", 40, 102, 260, 16)]),
+            make_recognized_line(vec![("e7EE1", 40, 124, 50, 16)]),
+            make_recognized_line(vec![
+                ("sk", 40, 160, 20, 16),
+                ("proj-DummyPart02_9876543210", 66, 160, 240, 16),
+            ]),
+            make_recognized_line(vec![("これは通常の日本語メモ文章です", 40, 210, 260, 16)]),
+        ];
+        let sug_wrap = extract_tiered_suggestions_from_lines(&wrapped_lines, &dict, &cfg, 600, 300)
+            .expect("wrapped api keys");
+        assert!(
+            sug_wrap.iter().any(|s| s.tier == 1 && s.y >= 75 && s.y <= 85),
+            "Wrapped key line 1 missed: {sug_wrap:?}"
+        );
+        assert!(
+            sug_wrap.iter().any(|s| s.tier == 1 && s.y >= 98 && s.y <= 106),
+            "Wrapped key line 2 missed: {sug_wrap:?}"
+        );
+        assert!(
+            sug_wrap.iter().any(|s| s.tier == 1 && s.y >= 120 && s.y <= 128),
+            "Wrapped key line 3 tail missed: {sug_wrap:?}"
+        );
+        assert!(
+            sug_wrap.iter().any(|s| s.tier == 1 && s.y >= 156 && s.y <= 165),
+            "Space-misread sk proj- key missed: {sug_wrap:?}"
+        );
+        assert!(
+            !sug_wrap.iter().any(|s| s.y >= 205),
+            "Japanese note falsely matched as wrapped secret: {sug_wrap:?}"
+        );
+
+        // 3. 伏字メールアドレス検出
+        let email_lines = vec![make_recognized_line(vec![(
+            "連絡先: **aa**bb*@example.test",
+            20,
+            50,
+            280,
+            16,
+        )])];
+        let sug_em = extract_tiered_suggestions_from_lines(&email_lines, &dict, &cfg, 500, 150)
+            .expect("masked email detection");
+        assert!(
+            sug_em.iter().any(|s| s.tier == 1 && s.category == "ocr_masked_email"),
+            "Masked email missed: {sug_em:?}"
         );
     }
 }

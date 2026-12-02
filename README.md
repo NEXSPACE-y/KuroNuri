@@ -250,4 +250,5 @@ Phase R35〜R38 の変更差分に対する敵対的コード監査で検出し�
 
 | Phase | ブランチ | 統合コミット | 主な改修内容・検証実測 |
 | :--- | :--- | :--- | :--- |
-| **Phase R43** | `feature/r43-ux-friendly-ui-redesign` | 本コミット | 文言の全面日常語化・3 ステップ導線・上部バー整理・画像フィット表示切替・クリップボード画像取込・設定画面階層化（`npm.cmd run build` + Rust テスト `123 + 8` 件 PASS） |
+| **Phase R43** | `feature/r43-ux-friendly-ui-redesign` | `8f74976` | 文言の全面日常語化・3 ステップ導線・上部バー整理・画像フィット表示切替・クリップボード画像取込・設定画面階層化（`npm.cmd run build` + Rust テスト `123 + 8` 件 PASS） |
+| **Phase R44** | `feature/r44-ocr-realworld-kv-wrapped-secrets` | 本コミット | 横並び KV 表値セル抽出・複数行折り返し API キー追跡・金額カンマ前後空白分断＆伏字メール検出（`ocr_detector.rs` / Rust テスト `124 + 8` 件 PASS） |
