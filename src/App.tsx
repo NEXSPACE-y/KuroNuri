@@ -329,6 +329,18 @@ export default function App() {
     }
   };
 
+  const handleImportClipboardImage = async () => {
+    if (quickBusy) return;
+    setQuickBusy(true);
+    try {
+      await invoke("import_clipboard_image_now");
+    } catch (e) {
+      showStatus(String(e), true);
+    } finally {
+      setQuickBusy(false);
+    }
+  };
+
   const handleClearVault = async () => {
     if (quickBusy) return;
     setQuickBusy(true);
@@ -401,25 +413,11 @@ export default function App() {
             {t.vaultEntriesLabel}: {vaultStats?.entry_count ?? 0}
           </span>
           <button
-            className="btn btn-danger btn-sm"
+            className="btn btn-secondary btn-sm"
             disabled={quickBusy}
             onClick={() => void handleClearVault()}
           >
             {t.clearVaultBtn}
-          </button>
-          <button
-            className="btn btn-secondary btn-sm"
-            disabled={quickBusy}
-            onClick={() => void handleQuickMaskClipboard()}
-          >
-            {t.quickMaskClipBtn}
-          </button>
-          <button
-            className="btn btn-primary btn-sm"
-            disabled={quickBusy}
-            onClick={() => void handleQuickNativeCapture()}
-          >
-            {t.quickCaptureBtn}
           </button>
           <button
             className="btn btn-secondary btn-sm"
@@ -497,13 +495,16 @@ export default function App() {
               config={config}
               captureBusy={quickBusy}
               onStartCapture={() => void handleQuickNativeCapture()}
+              onImportClipboardImage={() => void handleImportClipboardImage()}
               onStatusMessage={showStatus}
             />
           )}
           {activeTab === "secure_input" && (
             <SecureInput
               t={t}
+              clipBusy={quickBusy}
               vaultClearSeq={vaultClearSeq}
+              onMaskClipboard={() => void handleQuickMaskClipboard()}
               onStatusMessage={showStatus}
               onVaultUpdated={() => void refreshVaultStats()}
             />

@@ -1183,6 +1183,17 @@ async fn start_native_capture(app: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn import_clipboard_image_now(app: AppHandle) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let image = os::clipboard::read_clipboard_image()?;
+        store_new_image_session(&app, image, "clipboard");
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("クリップボード画像取込タスク実行に失敗しました: {e}"))?
+}
+
+#[tauri::command]
 async fn get_active_image_preview(app: AppHandle) -> Result<Option<ImagePreviewResponse>, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
@@ -1964,6 +1975,7 @@ pub fn run() {
             unmask_text_in_viewer,
             copy_unmasked_with_auto_clear,
             start_native_capture,
+            import_clipboard_image_now,
             get_active_image_preview,
             run_local_ocr_suggestions,
             commit_image_redaction,

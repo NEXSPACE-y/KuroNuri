@@ -270,6 +270,18 @@ export default function UnmaskViewer({
         <p className="muted">{t.unmaskDesc}</p>
       </div>
 
+      <div className="step-guide">
+        <span className="step-chip">{t.unmaskStep1}</span>
+        <span className="step-arrow" aria-hidden="true">→</span>
+        <span className="step-chip">{t.unmaskStep2}</span>
+        <span className="step-arrow" aria-hidden="true">→</span>
+        <span className="step-chip">{t.unmaskStep3}</span>
+      </div>
+
+      {vaultStats !== null && vaultStats.entry_count === 0 && (
+        <div className="info-banner">{t.unmaskEmptyVaultHint}</div>
+      )}
+
       <div className="warning-banner">{t.unmaskWarningBanner}</div>
 
       <textarea

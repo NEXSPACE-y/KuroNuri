@@ -242,4 +242,12 @@ Phase R35〜R38 の変更差分に対する敵対的コード監査で検出し�
 | :--- | :--- | :--- | :--- |
 | **Phase R40** | `feature/r40-diff-audit-os-core` | `ef5fa77` | `clipboard.rs`, `lib.rs`, `capture.rs`, `text_masker.rs`, `detector_ai.rs`, `ocr_detector.rs`（12 件 / Rust テスト `122 + 7` 件 PASS） |
 | **Phase R41** | `feature/r41-diff-audit-config-t08-frontend` | `a836143` | `config.rs`, `encrypted_dict.rs`, `security_audit.rs`, `App.tsx`, `SettingsPanel.tsx`, `ImageEditor.tsx`（13 件 / `npm.cmd run build` + Rust テスト `123 + 8` 件 PASS） |
-| **Phase R42** | `feature/r42-diff-audit-release-evidence` | 本コミット | 最終検証（`123 + 8 = 131` 件 PASS / 禁止パターン新規 0 件）・`kuronuri.exe`（`12,507,136 bytes`）再ビルド・`--self-check-hardening` 実測・証跡更新 |
+| **Phase R42** | `feature/r42-diff-audit-release-evidence` | `0b4412c` | 最終検証（`123 + 8 = 131` 件 PASS / 禁止パターン新規 0 件）・`kuronuri.exe`（`12,507,136 bytes`）再ビルド・`--self-check-hardening` 実測・証跡更新 |
+
+---
+
+## 一般ユーザー向け UI 全面刷新・実画面 OCR 3 課題改善（Phase R43〜R45）
+
+| Phase | ブランチ | 統合コミット | 主な改修内容・検証実測 |
+| :--- | :--- | :--- | :--- |
+| **Phase R43** | `feature/r43-ux-friendly-ui-redesign` | 本コミット | 文言の全面日常語化・3 ステップ導線・上部バー整理・画像フィット表示切替・クリップボード画像取込・設定画面階層化（`npm.cmd run build` + Rust テスト `123 + 8` 件 PASS） |
