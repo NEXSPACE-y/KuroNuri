@@ -175,10 +175,10 @@ $env:UV_THREADPOOL_SIZE = "4"
 npx.cmd tauri build --no-bundle
 ```
 
-* 生成バイナリ実測：`src-tauri\target\release\kuronuri.exe`（`12,507,136 bytes`）
-* 自動テスト実測：Rust 単体・統合 `123` 件 PASS（警告 `0` 件）＋ 静的セキュリティ監査 `8` 件 PASS（計 `131` 件）、`npm.cmd run build` 0 エラー、禁止パターン（新規 `unwrap_or(false)`・`#[allow`・`style=`・`.blur(` 等）新規 `0` 件
+* 生成バイナリ実測：`src-tauri\target\release\kuronuri.exe`（`12,559,872 bytes`）
+* 自動テスト実測：Rust 単体・統合 `124` 件 PASS（警告 `0` 件）＋ 静的セキュリティ監査 `8` 件 PASS（計 `132` 件）、`npm.cmd run build` 0 エラー、禁止パターン（新規 `unwrap_or(false)`・`#[allow`・`style=`・`.blur(` 等）新規 `0` 件
 * 要塞化自己診断（`--self-check-hardening`）：`cpu_affinity_applied: true`（`4/6 cores`）、`dynamic_code_acg: true`、`signature_policy: true`、`extension_point_disable: true`、`image_load_policy: true`、`process_dacl_hardened: true`、`d3d11_after_hardening_ok: true`（`2` アダプタ）、`ocr_after_hardening_ok: true`、`vault_lock_after_hardening_ok: true`、`notes: []`（実行前後とも残存 `kuronuri` プロセス `0` 件）
-  * ※ 非対話シェル環境ではデスクトップセッション権限制約により `capture_after_hardening_ok: false`（DXGI `DuplicateOutput` / GDI `BitBlt` ともに `0x80070005`、今回はマルチモニター `0/2` を検出）となり、`AUD-89` で厳格化した自己診断の終了コード判定により期待通り終了コード `1` を返却しました（通常デスクトップセッションでの起動・キャプチャ・UI 操作・自己診断再実行等の対話 GUI E2E は未検証です）。
+  * ※ 非対話シェル環境ではデスクトップセッション権限制約により `capture_after_hardening_ok: false`（DXGI `DuplicateOutput` / GDI `BitBlt` ともに `0x80070005`、今回は `0/1` 出力・`d3d11_adapters_ok: 2` を検出）となり、`AUD-89` で厳格化した自己診断の終了コード判定により期待通り終了コード `1` を返却しました（通常デスクトップセッションでの起動・キャプチャ・UI 操作・自己診断再実行等の対話 GUI E2E は未検証です）。
 
 ---
 
@@ -248,7 +248,10 @@ Phase R35〜R38 の変更差分に対する敵対的コード監査で検出し�
 
 ## 一般ユーザー向け UI 全面刷新・実画面 OCR 3 課題改善（Phase R43〜R45）
 
+自動テスト・静的監査・リリースビルド実測済み／実デスクトップ GUI E2E は未検証です。
+
 | Phase | ブランチ | 統合コミット | 主な改修内容・検証実測 |
 | :--- | :--- | :--- | :--- |
 | **Phase R43** | `feature/r43-ux-friendly-ui-redesign` | `8f74976` | 文言の全面日常語化・3 ステップ導線・上部バー整理・画像フィット表示切替・クリップボード画像取込・設定画面階層化（`npm.cmd run build` + Rust テスト `123 + 8` 件 PASS） |
-| **Phase R44** | `feature/r44-ocr-realworld-kv-wrapped-secrets` | 本コミット | 横並び KV 表値セル抽出・複数行折り返し API キー追跡・金額カンマ前後空白分断＆伏字メール検出（`ocr_detector.rs` / Rust テスト `124 + 8` 件 PASS） |
+| **Phase R44** | `feature/r44-ocr-realworld-kv-wrapped-secrets` | `489cff3` | 横並び KV 表値セル抽出・複数行折り返し API キー追跡・金額カンマ前後空白分断＆伏字メール検出（`ocr_detector.rs` / Rust テスト `124 + 8` 件 PASS） |
+| **Phase R45** | `feature/r45-ux-ocr-release-evidence` | 本コミット | 最終検証・リリースビルド・証跡更新（`npm.cmd run build` 0 エラー / Rust `124 + 8 = 132` 件 PASS・警告 `0` 件 / `kuronuri.exe` `12,559,872 bytes` / `--self-check-hardening` 実測・残存プロセス `0` 件） |
